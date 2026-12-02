@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/loom-crypto",
     "crates/loom-adapter",
+    "crates/loom-core",
+    "crates/loom-net",
 ]
 
 [workspace.package]

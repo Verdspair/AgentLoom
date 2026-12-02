@@ -1,0 +1,671 @@
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{CoreError, Result};
+use crate::uhl::{UhlBatch, format_utc_millis};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub record_id: String,
+    pub kind: String,
+    pub workspace_id: String,
+    pub checkpoint_ref: String,
+    pub adapter_id: String,
+    pub device_id: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineItem {
+    pub event_id: String,
+    pub workspace_id: String,
+    pub device_id: String,
+    pub adapter_id: String,
+    pub kind: String,
+    pub summary: String,
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyProgressReport {
+    pub date: String,
+    pub workspace_filter: Option<String>,
+    pub total_events: usize,
+    pub items: Vec<TimelineItem>,
+    pub unsynced_gaps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageFootprint {
+    pub device_id: String,
+    pub workspace_id: String,
+    pub adapter_id: String,
+    pub category: String,
+    pub item_id: String,
+    pub bytes: u64,
+    pub protected_reason: Option<String>,
+    pub stale: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPreview {
+    pub retain_snapshots: usize,
+    pub reclaimable_bytes: u64,
+    pub protected_bytes: u64,
+    pub reclaimable_items: Vec<StorageFootprint>,
+    pub protected_items: Vec<StorageFootprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPublishMeta {
+    pub adapter_id: String,
+    pub device_id: String,
+    pub published_at: DateTime<Utc>,
+}
+
+pub struct CatalogIndex {
+    conn: Connection,
+}
+
+impl CatalogIndex {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let index = Self { conn };
+        index.init_schema()?;
+        Ok(index)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let index = Self { conn };
+        index.init_schema()?;
+        Ok(index)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS uhl_batches (
+                 workspace_id TEXT NOT NULL,
+                 checkpoint_ref TEXT NOT NULL,
+                 adapter_id TEXT NOT NULL,
+                 device_id TEXT NOT NULL,
+                 published_at TEXT NOT NULL,
+                 PRIMARY KEY (workspace_id, checkpoint_ref)
+             );
+             CREATE TABLE IF NOT EXISTS uhl_records (
+                 record_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 workspace_id TEXT NOT NULL,
+                 checkpoint_ref TEXT NOT NULL,
+                 adapter_id TEXT NOT NULL,
+                 device_id TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 PRIMARY KEY (workspace_id, checkpoint_ref, kind, record_id)
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+                 record_id UNINDEXED,
+                 kind UNINDEXED,
+                 workspace_id,
+                 checkpoint_ref UNINDEXED,
+                 adapter_id,
+                 device_id,
+                 summary
+             );
+             CREATE TABLE IF NOT EXISTS timeline_events (
+                 event_id TEXT PRIMARY KEY,
+                 workspace_id TEXT NOT NULL,
+                 device_id TEXT NOT NULL,
+                 adapter_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 observed_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS unsynced_gaps (
+                 gap_id TEXT PRIMARY KEY,
+                 workspace_id TEXT NOT NULL,
+                 description TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS storage_footprints (
+                 item_id TEXT PRIMARY KEY,
+                 device_id TEXT NOT NULL,
+                 workspace_id TEXT NOT NULL,
+                 adapter_id TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 protected_reason TEXT,
+                 stale INTEGER NOT NULL DEFAULT 0,
+                 updated_at TEXT NOT NULL
+             );",
+        )?;
+        Ok(())
+    }
+
+    pub fn publish_uhl_batch(&mut self, batch: &UhlBatch, meta: &BatchPublishMeta) -> Result<()> {
+        batch.validate()?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO uhl_batches (workspace_id, checkpoint_ref, adapter_id, device_id, published_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                batch.workspace_id,
+                batch.checkpoint_ref,
+                meta.adapter_id,
+                meta.device_id,
+                format_utc_millis(meta.published_at),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM uhl_records WHERE workspace_id = ?1 AND checkpoint_ref = ?2",
+            params![batch.workspace_id, batch.checkpoint_ref],
+        )?;
+        tx.execute(
+            "DELETE FROM sessions_fts WHERE workspace_id = ?1 AND checkpoint_ref = ?2",
+            params![batch.workspace_id, batch.checkpoint_ref],
+        )?;
+
+        for rec in &batch.records {
+            let record_id = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::InvalidInput("missing record id".into()))?;
+            let kind = rec
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::InvalidInput("missing record kind".into()))?;
+            let summary = extract_record_summary(rec);
+            let payload_json = serde_jcs::to_string(rec)
+                .map_err(|err| CoreError::InvalidInput(format!("jcs failed: {err}")))?;
+            tx.execute(
+                "INSERT INTO uhl_records (record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record_id,
+                    kind,
+                    batch.workspace_id,
+                    batch.checkpoint_ref,
+                    meta.adapter_id,
+                    meta.device_id,
+                    summary,
+                    payload_json,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO sessions_fts (record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    record_id,
+                    kind,
+                    batch.workspace_id,
+                    batch.checkpoint_ref,
+                    meta.adapter_id,
+                    meta.device_id,
+                    summary,
+                ],
+            )?;
+        }
+
+        let event_id = format!("batch:{}:{}", batch.workspace_id, batch.checkpoint_ref);
+        tx.execute(
+            "INSERT OR REPLACE INTO timeline_events (event_id, workspace_id, device_id, adapter_id, kind, summary, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event_id,
+                batch.workspace_id,
+                meta.device_id,
+                meta.adapter_id,
+                "checkpoint_published",
+                format!("Published {} UHL records for {}", batch.records.len(), batch.checkpoint_ref),
+                format_utc_millis(meta.published_at),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_uhl_record(
+        &self,
+        workspace_id: &str,
+        checkpoint_ref: &str,
+        kind: &str,
+        record_id: &str,
+    ) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM uhl_records WHERE workspace_id = ?1 AND checkpoint_ref = ?2 AND kind = ?3 AND record_id = ?4",
+                params![workspace_id, checkpoint_ref, kind, record_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_uhl_records(
+        &self,
+        workspace_id: &str,
+        checkpoint_ref: &str,
+        kind_filter: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let offset = offset as i64;
+        let mut records = Vec::new();
+        if let Some(kind) = kind_filter {
+            let mut stmt = self.conn.prepare(
+                "SELECT payload_json FROM uhl_records
+                 WHERE workspace_id = ?1 AND checkpoint_ref = ?2 AND kind = ?3
+                 ORDER BY kind ASC, record_id ASC
+                 LIMIT ?4 OFFSET ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![workspace_id, checkpoint_ref, kind, limit, offset],
+                |row| row.get::<_, String>(0),
+            )?;
+            for row in rows {
+                records.push(serde_json::from_str(&row?)?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT payload_json FROM uhl_records
+                 WHERE workspace_id = ?1 AND checkpoint_ref = ?2
+                 ORDER BY kind ASC, record_id ASC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![workspace_id, checkpoint_ref, limit, offset],
+                |row| row.get::<_, String>(0),
+            )?;
+            for row in rows {
+                records.push(serde_json::from_str(&row?)?);
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        workspace_filter: Option<&str>,
+        adapter_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let limit = limit.clamp(1, 100) as i64;
+        let trimmed = query.trim();
+        let mut hits = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary
+                 FROM uhl_records
+                 WHERE (?1 IS NULL OR workspace_id = ?1)
+                   AND (?2 IS NULL OR adapter_id = ?2)
+                 ORDER BY checkpoint_ref DESC, record_id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![workspace_filter, adapter_filter, limit], |row| {
+                Ok(SearchHit {
+                    record_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    workspace_id: row.get(2)?,
+                    checkpoint_ref: row.get(3)?,
+                    adapter_id: row.get(4)?,
+                    device_id: row.get(5)?,
+                    summary: row.get(6)?,
+                })
+            })?;
+            for r in rows {
+                hits.push(r?);
+            }
+            return Ok(hits);
+        }
+
+        let safe_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
+        let mut stmt = self.conn.prepare(
+            "SELECT record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary
+             FROM sessions_fts
+             WHERE sessions_fts MATCH ?1
+               AND (?2 IS NULL OR workspace_id = ?2)
+               AND (?3 IS NULL OR adapter_id = ?3)
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![safe_query, workspace_filter, adapter_filter, limit],
+            |row| {
+                Ok(SearchHit {
+                    record_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    workspace_id: row.get(2)?,
+                    checkpoint_ref: row.get(3)?,
+                    adapter_id: row.get(4)?,
+                    device_id: row.get(5)?,
+                    summary: row.get(6)?,
+                })
+            },
+        )?;
+        for r in rows {
+            hits.push(r?);
+        }
+        Ok(hits)
+    }
+
+    pub fn record_timeline_event(&self, item: &TimelineItem) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO timeline_events (event_id, workspace_id, device_id, adapter_id, kind, summary, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                item.event_id,
+                item.workspace_id,
+                item.device_id,
+                item.adapter_id,
+                item.kind,
+                item.summary,
+                item.observed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_unsynced_gap(
+        &self,
+        gap_id: &str,
+        workspace_id: &str,
+        description: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO unsynced_gaps (gap_id, workspace_id, description) VALUES (?1, ?2, ?3)",
+            params![gap_id, workspace_id, description],
+        )?;
+        Ok(())
+    }
+
+    pub fn build_daily_report(
+        &self,
+        date_prefix: &str,
+        workspace_filter: Option<&str>,
+    ) -> Result<DailyProgressReport> {
+        let like_pattern = format!("{date_prefix}%");
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, workspace_id, device_id, adapter_id, kind, summary, observed_at
+             FROM timeline_events
+             WHERE observed_at LIKE ?1
+               AND (?2 IS NULL OR workspace_id = ?2)
+             ORDER BY observed_at ASC, event_id ASC",
+        )?;
+        let items: Vec<TimelineItem> = stmt
+            .query_map(params![like_pattern, workspace_filter], |row| {
+                Ok(TimelineItem {
+                    event_id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    device_id: row.get(2)?,
+                    adapter_id: row.get(3)?,
+                    kind: row.get(4)?,
+                    summary: row.get(5)?,
+                    observed_at: row.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut gap_stmt = self.conn.prepare(
+            "SELECT description FROM unsynced_gaps
+             WHERE (?1 IS NULL OR workspace_id = ?1)
+             ORDER BY gap_id ASC",
+        )?;
+        let unsynced_gaps: Vec<String> = gap_stmt
+            .query_map(params![workspace_filter], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(DailyProgressReport {
+            date: date_prefix.to_string(),
+            workspace_filter: workspace_filter.map(ToString::to_string),
+            total_events: items.len(),
+            items,
+            unsynced_gaps,
+        })
+    }
+
+    pub fn record_storage_footprint(&self, item: &StorageFootprint) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO storage_footprints (item_id, device_id, workspace_id, adapter_id, category, bytes, protected_reason, stale, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                item.item_id,
+                item.device_id,
+                item.workspace_id,
+                item.adapter_id,
+                item.category,
+                item.bytes as i64,
+                item.protected_reason,
+                i32::from(item.stale),
+                item.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn preview_cleanup(&self, retain_snapshots: usize) -> Result<CleanupPreview> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, device_id, workspace_id, adapter_id, category, bytes, protected_reason, stale, updated_at
+             FROM storage_footprints
+             ORDER BY bytes DESC, item_id ASC",
+        )?;
+        let all: Vec<StorageFootprint> = stmt
+            .query_map([], |row| {
+                Ok(StorageFootprint {
+                    item_id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    workspace_id: row.get(2)?,
+                    adapter_id: row.get(3)?,
+                    category: row.get(4)?,
+                    bytes: row.get::<_, i64>(5)?.max(0) as u64,
+                    protected_reason: row.get(6)?,
+                    stale: row.get::<_, i32>(7)? != 0,
+                    updated_at: row.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut reclaimable_items = Vec::new();
+        let mut protected_items = Vec::new();
+        let mut reclaimable_bytes = 0u64;
+        let mut protected_bytes = 0u64;
+        for item in all {
+            if item.protected_reason.is_some() || item.stale {
+                protected_bytes = protected_bytes.saturating_add(item.bytes);
+                protected_items.push(item);
+            } else {
+                reclaimable_bytes = reclaimable_bytes.saturating_add(item.bytes);
+                reclaimable_items.push(item);
+            }
+        }
+        Ok(CleanupPreview {
+            retain_snapshots,
+            reclaimable_bytes,
+            protected_bytes,
+            reclaimable_items,
+            protected_items,
+        })
+    }
+
+    pub fn rebuild_from_batches(&mut self, batches: &[(UhlBatch, BatchPublishMeta)]) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM uhl_batches;
+             DELETE FROM uhl_records;
+             DELETE FROM sessions_fts;
+             DELETE FROM timeline_events;",
+        )?;
+        for (batch, meta) in batches {
+            self.publish_uhl_batch(batch, meta)?;
+        }
+        Ok(())
+    }
+}
+
+fn extract_record_summary(rec: &Value) -> String {
+    let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("Record");
+    match kind {
+        "SessionDigest" => {
+            let goal = rec
+                .pointer("/goal/text")
+                .and_then(Value::as_str)
+                .unwrap_or("session digest");
+            let session = rec.get("sessionRef").and_then(Value::as_str).unwrap_or("");
+            format!("{session}: {goal}")
+        }
+        "TaskGraph" => {
+            let graph = rec.get("graphRef").and_then(Value::as_str).unwrap_or("");
+            let count = rec
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("{graph} ({count} tasks)")
+        }
+        "WorkspaceCheckpoint" => {
+            let cp = rec
+                .get("checkpointRef")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let quality = rec
+                .pointer("/capture/quality")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            format!("checkpoint {cp} ({quality})")
+        }
+        "EnvFingerprint" => {
+            let os = rec.get("os").and_then(Value::as_str).unwrap_or("unknown");
+            let arch = rec.get("arch").and_then(Value::as_str).unwrap_or("unknown");
+            format!("env {os}/{arch}")
+        }
+        _ => kind.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uhl::seal_uhl_record;
+    use serde_json::json;
+
+    fn sample_batch() -> (UhlBatch, BatchPublishMeta) {
+        let digest = seal_uhl_record(json!({
+            "kind": "SessionDigest",
+            "version": "1.0",
+            "workspaceId": "demo-app",
+            "checkpointRef": "cp-100",
+            "derivation": {"recipeId": "demo", "recipeVersion": "1.0.0", "policyRef": "pol-1"},
+            "completeness": "complete",
+            "provenance": [{"sourceRef": "src-1", "origin": "observed", "completeness": "complete"}],
+            "sessionRef": "sess-alpha",
+            "branchHeads": [],
+            "goal": {
+                "text": "Refactor websocket reconnect queue",
+                "provenance": {"sourceRef": "src-1", "origin": "user_declared", "completeness": "complete"}
+            },
+            "decisions": [],
+            "taskRefs": [],
+            "evidence": [],
+            "unresolved": [],
+            "privacyLabels": ["workspace"]
+        }))
+        .unwrap();
+        let batch = UhlBatch {
+            workspace_id: "demo-app".into(),
+            checkpoint_ref: "cp-100".into(),
+            records: vec![digest],
+        };
+        let meta = BatchPublishMeta {
+            adapter_id: "demo-cli".into(),
+            device_id: "alice-mac".into(),
+            published_at: DateTime::parse_from_rfc3339("2026-12-02T10:15:00.000Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        };
+        (batch, meta)
+    }
+
+    #[test]
+    fn publishes_searches_reports_cleans_and_rebuilds_consistently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("catalog.sqlite");
+        let (batch, meta) = sample_batch();
+
+        let mut catalog = CatalogIndex::open(&db_path).unwrap();
+        catalog.publish_uhl_batch(&batch, &meta).unwrap();
+        catalog
+            .record_unsynced_gap("gap-1", "demo-app", "alice-win offline since 09:00Z")
+            .unwrap();
+
+        let hits = catalog
+            .search("websocket", Some("demo-app"), None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].workspace_id, "demo-app");
+
+        let report = catalog
+            .build_daily_report("2026-12-02", Some("demo-app"))
+            .unwrap();
+        assert_eq!(report.total_events, 1);
+        assert_eq!(report.unsynced_gaps.len(), 1);
+
+        catalog
+            .record_storage_footprint(&StorageFootprint {
+                item_id: "snap-old".into(),
+                device_id: "alice-mac".into(),
+                workspace_id: "demo-app".into(),
+                adapter_id: "demo-cli".into(),
+                category: "rollback_snapshot".into(),
+                bytes: 4096,
+                protected_reason: None,
+                stale: false,
+                updated_at: "2026-12-02T10:15:00.000Z".into(),
+            })
+            .unwrap();
+        catalog
+            .record_storage_footprint(&StorageFootprint {
+                item_id: "sole-unsynced".into(),
+                device_id: "alice-mac".into(),
+                workspace_id: "demo-app".into(),
+                adapter_id: "demo-cli".into(),
+                category: "session_archive".into(),
+                bytes: 8192,
+                protected_reason: Some("sole_unsynced_copy".into()),
+                stale: false,
+                updated_at: "2026-12-02T10:15:00.000Z".into(),
+            })
+            .unwrap();
+
+        let preview = catalog.preview_cleanup(10).unwrap();
+        assert_eq!(preview.reclaimable_bytes, 4096);
+        assert_eq!(preview.protected_bytes, 8192);
+
+        drop(catalog);
+        std::fs::remove_file(&db_path).unwrap();
+
+        let mut rebuilt = CatalogIndex::open(&db_path).unwrap();
+        rebuilt.rebuild_from_batches(&[(batch, meta)]).unwrap();
+        let rebuilt_hits = rebuilt
+            .search("websocket", Some("demo-app"), None, 10)
+            .unwrap();
+        assert_eq!(rebuilt_hits, hits);
+    }
+}
