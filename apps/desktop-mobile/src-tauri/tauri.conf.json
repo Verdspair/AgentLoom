@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "AgentLoom Console",
+        "title": "AgentLoom",
         "width": 1280,
         "height": 820,
         "minWidth": 380,
@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:"
+      "csp": "default-src 'self' tauri: asset:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: tauri:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ipc: http://ipc.localhost https://ipc.localhost tauri:"
     }
   },
   "bundle": {
