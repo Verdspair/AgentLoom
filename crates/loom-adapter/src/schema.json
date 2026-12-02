@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentloom.example/schemas/adapter-v1.json",
+  "title": "AgentLoom Adapter YAML v1",
+  "oneOf": [{"$ref": "#/$defs/adapter"}, {"$ref": "#/$defs/settings"}],
+  "$defs": {
+    "slug": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z][a-z0-9-]{0,63}(?![\\s\\S])"},
+    "digest": {"type": "string", "minLength": 1, "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"},
+    "segment": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^/\\\\:\\u0000-\\u001F\\u007F-\\u009F]+(?![\\s\\S])"
+    },
+    "pathRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rootId", "segments"],
+      "properties": {"rootId": {"$ref": "#/$defs/slug"}, "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}, "maxItems": 64}}
+    },
+    "filePathRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rootId", "segments"],
+      "properties": {
+        "rootId": {"$ref": "#/$defs/slug"},
+        "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}, "maxItems": 64, "minItems": 1}
+      }
+    },
+    "glob": {"type": "array", "items": {"$ref": "#/$defs/segment"}, "maxItems": 64, "minItems": 1},
+    "options": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "capture": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxRecordBytes": {"type": "integer", "minimum": 1024, "maximum": 1048576},
+            "maxScanFiles": {"type": "integer", "minimum": 1, "maximum": 100000}
+          }
+        },
+        "retain": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"rollbackSnapshots": {"type": "integer", "minimum": 1, "maximum": 1000}}
+        },
+        "graphEnabled": {"type": "boolean"},
+        "handoffEnabled": {"type": "boolean"}
+      }
+    },
+    "jsonPointer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?:/(?:[^/~\\u0000-\\u001F\\u007F-\\u009F]|~[01])*)+(?![\\s\\S])"
+    },
+    "sqlName": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}(?![\\s\\S])"},
+    "jsonFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "text"],
+      "properties": {
+        "id": {"$ref": "#/$defs/jsonPointer"},
+        "sessionId": {"$ref": "#/$defs/jsonPointer"},
+        "role": {"$ref": "#/$defs/jsonPointer"},
+        "text": {"$ref": "#/$defs/jsonPointer"},
+        "timestamp": {"$ref": "#/$defs/jsonPointer"},
+        "parentSessionId": {"$ref": "#/$defs/jsonPointer"},
+        "taskId": {"$ref": "#/$defs/jsonPointer"},
+        "artifactId": {"$ref": "#/$defs/jsonPointer"}
+      }
+    },
+    "sqlFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionId", "text"],
+      "properties": {
+        "id": {"$ref": "#/$defs/sqlName"},
+        "sessionId": {"$ref": "#/$defs/sqlName"},
+        "role": {"$ref": "#/$defs/sqlName"},
+        "text": {"$ref": "#/$defs/sqlName"},
+        "timestamp": {"$ref": "#/$defs/sqlName"},
+        "parentSessionId": {"$ref": "#/$defs/sqlName"},
+        "taskId": {"$ref": "#/$defs/sqlName"},
+        "artifactId": {"$ref": "#/$defs/sqlName"}
+      }
+    },
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "key", "columns"],
+      "properties": {
+        "name": {"$ref": "#/$defs/sqlName"},
+        "key": {"type": "array", "items": {"$ref": "#/$defs/sqlName"}, "maxItems": 4, "minItems": 1, "uniqueItems": true},
+        "columns": {"$ref": "#/$defs/sqlFields"}
+      }
+    },
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "encoding", "rootId", "glob", "fields"],
+          "properties": {
+            "kind": {"const": "textLog"},
+            "encoding": {"const": "jsonl"},
+            "rootId": {"$ref": "#/$defs/slug"},
+            "glob": {"$ref": "#/$defs/glob"},
+            "expectedFingerprint": {"$ref": "#/$defs/digest"},
+            "fields": {"$ref": "#/$defs/jsonFields"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "encoding", "rootId", "glob"],
+          "properties": {
+            "kind": {"const": "textLog"},
+            "encoding": {"const": "utf8-lines"},
+            "rootId": {"$ref": "#/$defs/slug"},
+            "glob": {"$ref": "#/$defs/glob"},
+            "expectedFingerprint": {"$ref": "#/$defs/digest"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "path", "tables"],
+          "properties": {
+            "kind": {"const": "sqliteSlice"},
+            "path": {"$ref": "#/$defs/filePathRef"},
+            "tables": {"type": "array", "items": {"$ref": "#/$defs/table"}, "maxItems": 32, "minItems": 1},
+            "expectedFingerprint": {"$ref": "#/$defs/digest"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "base", "include"],
+          "properties": {
+            "kind": {"const": "workspaceAssets"},
+            "base": {"$ref": "#/$defs/pathRef"},
+            "include": {"type": "array", "items": {"$ref": "#/$defs/glob"}, "maxItems": 64, "minItems": 1, "uniqueItems": true},
+            "exclude": {"type": "array", "items": {"$ref": "#/$defs/glob"}, "maxItems": 64, "uniqueItems": true},
+            "gitWip": {"type": "boolean"}
+          }
+        }
+      ]
+    },
+    "adapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "kind", "id", "roots", "sources"],
+      "properties": {
+        "version": {"const": 1},
+        "kind": {"const": "Adapter"},
+        "id": {"$ref": "#/$defs/slug"},
+        "roots": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/slug"},
+          "additionalProperties": {"enum": ["agentData", "workspace", "globalAssets"]},
+          "maxProperties": 32,
+          "minProperties": 1
+        },
+        "sources": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/slug"},
+          "additionalProperties": {"$ref": "#/$defs/source"},
+          "maxProperties": 64,
+          "minProperties": 1
+        },
+        "options": {"$ref": "#/$defs/options"}
+      }
+    },
+    "settings": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "kind", "scope", "options"],
+          "properties": {
+            "version": {"const": 1},
+            "kind": {"const": "Settings"},
+            "options": {"$ref": "#/$defs/options"},
+            "scope": {"const": "global"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "kind", "scope", "deviceId", "options"],
+          "properties": {
+            "version": {"const": 1},
+            "kind": {"const": "Settings"},
+            "options": {"$ref": "#/$defs/options"},
+            "scope": {"const": "device"},
+            "deviceId": {"$ref": "#/$defs/slug"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "kind", "scope", "workspaceId", "adapterId", "options"],
+          "properties": {
+            "version": {"const": 1},
+            "kind": {"const": "Settings"},
+            "options": {"$ref": "#/$defs/options"},
+            "scope": {"const": "workspace"},
+            "workspaceId": {"$ref": "#/$defs/slug"},
+            "adapterId": {"$ref": "#/$defs/slug"}
+          }
+        }
+      ]
+    }
+  }
+}
