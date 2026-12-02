@@ -5,7 +5,9 @@ members = [
     "crates/loom-adapter",
     "crates/loom-core",
     "crates/loom-net",
+    "crates/loom-bin",
 ]
+exclude = ["apps/desktop-mobile/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
