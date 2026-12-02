@@ -67,6 +67,8 @@ export interface SyncNowResponse {
   observedAt: string;
 }
 
+export type CompatibilityLevel = "exact_match" | "compatible" | "incompatible";
+
 export interface PeerSummary {
   id: string;
   name: string;
@@ -77,6 +79,10 @@ export interface PeerSummary {
   pulledBundles: number;
   pushedBundles: number;
   lastError: string | null;
+  remoteVersion?: string | null;
+  protocolVersion?: number | null;
+  compatibility?: CompatibilityLevel | null;
+  compatibilityDetail?: string | null;
   addedAt: string;
 }
 
@@ -89,6 +95,8 @@ export interface DiscoveredLanPeer {
   host: string;
   port: number;
   baseUrl: string;
+  deviceId?: string | null;
+  version?: string | null;
 }
 
 export interface DiscoverPeersResponse {
@@ -541,6 +549,7 @@ export interface NetworkResponse {
   localDeviceId: string;
   localDeviceName: string;
   localListenAddr: string;
+  localLanUrls?: string[];
   devices: MeshDevice[];
   edges: MeshEdge[];
   diagnosticTarget: string;

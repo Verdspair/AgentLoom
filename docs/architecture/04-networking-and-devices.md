@@ -142,3 +142,21 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
 - 协议：[DNS-SD RFC 6763](https://www.rfc-editor.org/rfc/rfc6763) · [TLS 1.3 RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) · [SPAKE2 RFC 9382](https://www.rfc-editor.org/rfc/rfc9382) · [Syncthing BEP](https://docs.syncthing.net/specs/bep-v1.html) · [Syncthing Device IDs](https://docs.syncthing.net/dev/device-ids.html)。
 - 实际网络：[Mihomo TUN](https://wiki.metacubex.one/en/config/inbound/tun/) · [Mihomo DNS](https://wiki.metacubex.one/en/config/dns/) · [Surge Enhanced Mode](https://manual.nssurge.com/features/enhanced-mode.html) · [Surge DNS](https://manual.nssurge.com/dns/advanced.html)。
 - 平台：[Apple 本地网络隐私](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) · [Windows Restart Manager](https://learn.microsoft.com/en-us/windows/win32/rstmgr/restart-manager-portal) · [Android 前台服务时限](https://developer.android.com/develop/background-work/services/fgs/timeout) · [Android Keystore](https://developer.android.com/privacy-and-security/keystore) · [Termux](https://github.com/termux/termux-app)。
+
+
+## 同版本即装即通与跨版本兼容
+
+### 1. 同版本开箱即互通
+- 桌面启动器（macOS `AgentLoom.app` / Windows `AgentLoom.exe`）启动内置 `loom` Sidecar 时默认启用：
+  - `--bind 0.0.0.0:18790`（局域网直接可连）；
+  - `--enable-mdns`（同子网 Wi-Fi 下通过 `_agentloom._tcp.local.` 自动发现，携带 `id`/`ver`/`v` TXT 记录并在发现列表里自动过滤本机与 FakeIP）；
+  - `--enable-webui`（Release 打包启用 `embed-webui` 特性内嵌 `apps/web-console/dist`，手机/平板/其他电脑浏览器直访 `http://<本机局域网IP>:18790` 零安装可用）。
+- `loom-net::lan_ip` 自动枚举本机网卡并过滤回环（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`）与 Clash/Mihomo FakeIP（`198.18.0.0/15`），优先输出私有局域网 IPv4 作为可一键复制的真实局域网地址。
+- 用户粘贴 `192.0.2.10:18790` 或 `http://192.0.2.10:18790` 均可自动规范化；单向发起连接即在一次同步周期内完成双向 Push + Pull，跨子网家庭路由同样直接可用。
+
+### 2. 跨版本向前与向后兼容
+- `/api/v1/peer/info` 与请求头（`X-AgentLoom-Protocol`、`X-AgentLoom-Version`）显式通告 `protocolVersion`、`minCompatibleProtocol`、`maxCompatibleProtocol` 与 `capabilities`。
+- 所有在线传输与本地状态 JSON 模型（`PeerInfo`、`SyncBundle`、`PeerConfig` 等）不使用 `deny_unknown_fields`，所有新增字段均带 `#[serde(default)]`：
+  - 旧版本访问新版本时自动忽略未知扩展字段；
+  - 新版本访问旧版本时对缺省字段平滑回退到协议 v1 默认值；
+  - 当协议区间有交集时自动按最高共同协议互通（界面标注「兼容」）；仅当主协议区间无交集时清晰提示版本不兼容并安全跳过该节点，不影响其他设备同步。

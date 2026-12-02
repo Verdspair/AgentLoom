@@ -75,6 +75,14 @@ export function DevicesModule() {
   const devices = network?.devices ?? [];
   const edges = network?.edges ?? [];
   const localListenAddr = network?.localListenAddr ?? "http://127.0.0.1:18790";
+  const alternateLanUrls = (network?.localLanUrls ?? []).filter((u) => u !== localListenAddr);
+
+  const compatibilityLabel = (peer: (typeof peers)[number]) => {
+    if (!peer.remoteVersion) return null;
+    if (peer.compatibility === "incompatible") return `v${peer.remoteVersion} · 版本不兼容`;
+    if (peer.compatibility === "compatible") return `v${peer.remoteVersion} · 兼容`;
+    return `v${peer.remoteVersion}`;
+  };
 
   useEffect(() => {
     if (!diagTarget && network?.diagnosticTarget) {
@@ -221,23 +229,40 @@ export function DevicesModule() {
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {activeTab === "peers" && (
           <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-3 text-[13px]">
-                <span className="text-[var(--loom-text-muted)]">本机地址</span>
-                <code className="font-mono text-[13px] font-medium text-[var(--loom-text)]">
-                  {localListenAddr}
-                </code>
-                <span className="text-xs text-[var(--loom-text-muted)]">
-                  {network?.localDeviceName ?? "alice-mac"}
-                </span>
+            <div className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 text-[13px]">
+                  <span className="text-[var(--loom-text-muted)]">本机地址</span>
+                  <code className="font-mono text-[13px] font-medium text-[var(--loom-text)]">
+                    {localListenAddr}
+                  </code>
+                  <span className="text-xs text-[var(--loom-text-muted)]">
+                    {network?.localDeviceName ?? "本机"}
+                  </span>
+                </div>
+                <CopyActionButton
+                  text={localListenAddr}
+                  label="复制"
+                  size="sm"
+                  variant="secondary"
+                  onCopied={() => pushToast({ tone: "success", title: "已复制本机地址" })}
+                />
               </div>
-              <CopyActionButton
-                text={localListenAddr}
-                label="复制"
-                size="sm"
-                variant="secondary"
-                onCopied={() => pushToast({ tone: "success", title: "已复制本机地址" })}
-              />
+              {alternateLanUrls.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
+                  <span>其他网卡</span>
+                  {alternateLanUrls.map((url) => (
+                    <CopyActionButton
+                      key={url}
+                      text={url}
+                      label={url.replace(/^http:\/\//, "")}
+                      size="sm"
+                      variant="ghost"
+                      onCopied={() => pushToast({ tone: "success", title: `已复制 ${url}` })}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
 
             <form
@@ -248,7 +273,7 @@ export function DevicesModule() {
                 type="text"
                 value={peerUrlInput}
                 onChange={(e) => setPeerUrlInput(e.target.value)}
-                placeholder="http://IP:18790"
+                placeholder="输入对方地址，如 192.0.2.10:18790"
                 className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
               />
               <input
@@ -344,6 +369,17 @@ export function DevicesModule() {
                         <span className="text-xs text-[var(--loom-text-muted)]">
                           {platformText(peer.platform)}
                         </span>
+                        {compatibilityLabel(peer) && (
+                          <span
+                            className={`text-xs ${
+                              peer.compatibility === "incompatible"
+                                ? "text-[var(--loom-danger)]"
+                                : "text-[var(--loom-text-muted)]"
+                            }`}
+                          >
+                            {compatibilityLabel(peer)}
+                          </span>
+                        )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 text-xs text-[var(--loom-text-muted)]">
                         <span className="font-mono">{peer.baseUrl}</span>

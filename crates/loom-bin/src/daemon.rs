@@ -23,7 +23,12 @@ use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
 use loom_net::diagnostics::diagnose_peer;
 use loom_net::discovery::{LanAdvertiser, discover_lan_peers};
-use loom_net::peer::{PeerClient, PeerConfig, PeerInfo, PeerSyncStats, normalize_url};
+use loom_net::lan_ip::resolve_advertised_urls;
+use loom_net::peer::{
+    CompatibilityLevel, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION,
+    PeerClient, PeerConfig, PeerInfo, PeerSyncStats, default_capabilities, evaluate_compatibility,
+    normalize_url,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -31,6 +36,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+use crate::embedded_webui;
 use crate::state_io::{
     DeviceProfile, current_platform_label, load_or_create_device_profile, write_json_atomic,
 };
@@ -38,6 +44,7 @@ use crate::state_io::{
 pub struct DaemonConfig {
     pub data_dir: PathBuf,
     pub bind_addr: SocketAddr,
+    pub enable_webui: bool,
     pub webui_dist: Option<PathBuf>,
     pub device_name: String,
     pub sync_interval_secs: u64,
@@ -141,12 +148,27 @@ impl AppState {
                 pulled_bundles: 0,
                 pushed_bundles: 0,
                 last_error: None,
+                remote_version: None,
+                protocol_version: None,
+                compatibility: None,
+                compatibility_detail: None,
             };
 
             match self.peer_client.fetch_info(&peer.base_url).await {
-                Ok((_info, rtt_ms)) => {
+                Ok((info, rtt_ms)) => {
+                    let compat = evaluate_compatibility(env!("CARGO_PKG_VERSION"), &info);
                     stats.online = true;
                     stats.latency_ms = Some(rtt_ms);
+                    stats.remote_version = Some(info.version.clone());
+                    stats.protocol_version = Some(info.protocol_version);
+                    stats.compatibility = Some(compat.level);
+                    stats.compatibility_detail = Some(compat.detail.clone());
+                    if compat.level == CompatibilityLevel::Incompatible {
+                        stats.last_error = Some(compat.detail);
+                        let mut rt = self.runtime.lock().expect("runtime mutex");
+                        rt.peer_stats.insert(peer.id.clone(), stats);
+                        continue;
+                    }
                 }
                 Err(err) => {
                     stats.last_error = Some(err.to_string());
@@ -210,7 +232,7 @@ impl AppState {
     }
 }
 
-pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
+pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/api/v1/health", get(get_health))
         .route("/api/v1/overview", get(get_overview))
@@ -277,6 +299,8 @@ pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
     {
         let index = dist.join("index.html");
         api.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)))
+    } else if enable_webui && embedded_webui::is_available() {
+        api.fallback(embedded_webui::serve_embedded)
     } else {
         api
     }
@@ -284,8 +308,15 @@ pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
 
 pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let state = AppState::open(&config)?;
+    let device_id = state
+        .runtime
+        .lock()
+        .expect("runtime mutex")
+        .profile
+        .device_id
+        .clone();
     let _advertiser = if config.enable_mdns {
-        LanAdvertiser::start(&config.device_name, config.bind_addr.port()).ok()
+        LanAdvertiser::start(&config.device_name, &device_id, config.bind_addr.port()).ok()
     } else {
         None
     };
@@ -301,7 +332,7 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
             }
         });
     }
-    let router = build_router(state, config.webui_dist.as_deref());
+    let router = build_router(state, config.enable_webui, config.webui_dist.as_deref());
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!("loom daemon listening on http://{}", bound);
@@ -347,13 +378,19 @@ fn measure_resources() -> Value {
 
 async fn get_health(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
+    let (primary_url, all_urls) = resolve_advertised_urls(rt.bind_addr);
     Json(json!({
         "status": "ok",
         "daemonVersion": env!("CARGO_PKG_VERSION"),
+        "protocolVersion": PROTOCOL_VERSION,
+        "minCompatibleProtocol": MIN_COMPATIBLE_PROTOCOL,
+        "maxCompatibleProtocol": MAX_COMPATIBLE_PROTOCOL,
         "deviceId": rt.profile.device_id,
         "deviceName": rt.profile.device_name,
         "platform": rt.profile.platform,
         "transportKind": "http-lan",
+        "localListenAddr": primary_url,
+        "localLanUrls": all_urls,
         "resources": measure_resources()
     }))
 }
@@ -372,6 +409,10 @@ async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInfo> {
         platform: rt.profile.platform.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         bundle_count: count,
+        protocol_version: PROTOCOL_VERSION,
+        min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
+        max_compatible_protocol: MAX_COMPATIBLE_PROTOCOL,
+        capabilities: default_capabilities(),
     })
 }
 
@@ -426,6 +467,10 @@ async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 "pulledBundles": st.map(|s| s.pulled_bundles).unwrap_or(0),
                 "pushedBundles": st.map(|s| s.pushed_bundles).unwrap_or(0),
                 "lastError": st.and_then(|s| s.last_error.clone()),
+                "remoteVersion": st.and_then(|s| s.remote_version.clone()),
+                "protocolVersion": st.and_then(|s| s.protocol_version),
+                "compatibility": st.and_then(|s| s.compatibility),
+                "compatibilityDetail": st.and_then(|s| s.compatibility_detail.clone()),
                 "addedAt": format_utc_millis(p.added_at)
             })
         })
@@ -454,17 +499,56 @@ async fn post_add_peer(
             );
         }
     };
+    let local_device_id = state
+        .runtime
+        .lock()
+        .expect("runtime mutex")
+        .profile
+        .device_id
+        .clone();
     let probed = state.peer_client.fetch_info(&normalized).await.ok();
-    let (peer_id, name, platform, online, latency_ms) = match probed {
-        Some((info, rtt)) => (
-            info.device_id,
-            body.name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(info.device_name),
-            info.platform,
-            true,
-            Some(rtt),
-        ),
+    if let Some((ref info, _)) = probed
+        && info.device_id == local_device_id
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "cannot add this local device as its own peer"})),
+        );
+    }
+    let (
+        peer_id,
+        name,
+        platform,
+        online,
+        latency_ms,
+        remote_version,
+        protocol_version,
+        compatibility,
+        compatibility_detail,
+        last_error,
+    ) = match probed {
+        Some((info, rtt)) => {
+            let compat = evaluate_compatibility(env!("CARGO_PKG_VERSION"), &info);
+            let incompat_err = if compat.level == CompatibilityLevel::Incompatible {
+                Some(compat.detail.clone())
+            } else {
+                None
+            };
+            (
+                info.device_id,
+                body.name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(info.device_name),
+                info.platform,
+                true,
+                Some(rtt),
+                Some(info.version),
+                Some(info.protocol_version),
+                Some(compat.level),
+                Some(compat.detail),
+                incompat_err,
+            )
+        }
         None => (
             format!("peer-{}", &Uuid::new_v4().to_string()[..8]),
             body.name
@@ -472,6 +556,11 @@ async fn post_add_peer(
                 .unwrap_or_else(|| normalized.clone()),
             body.platform.unwrap_or_else(|| "unknown".into()),
             false,
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
         ),
     };
@@ -495,7 +584,11 @@ async fn post_add_peer(
                 latency_ms,
                 pulled_bundles: 0,
                 pushed_bundles: 0,
-                last_error: None,
+                last_error,
+                remote_version,
+                protocol_version,
+                compatibility,
+                compatibility_detail,
             },
         );
         let _ = write_json_atomic(&rt.engine.data_dir().join("peers.json"), &rt.peers);
@@ -516,12 +609,24 @@ async fn delete_peer(
     get_peers(State(state)).await
 }
 
-async fn post_discover_peers() -> Json<Value> {
-    let found = tokio::task::spawn_blocking(|| discover_lan_peers(Duration::from_millis(1200)))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+async fn post_discover_peers(State(state): State<AppState>) -> Json<Value> {
+    let (local_id, local_urls) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        let (_, all_urls) = resolve_advertised_urls(rt.bind_addr);
+        (rt.profile.device_id.clone(), all_urls)
+    };
+    let found: Vec<_> =
+        tokio::task::spawn_blocking(|| discover_lan_peers(Duration::from_millis(1200)))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|peer| {
+                peer.device_id.as_deref() != Some(local_id.as_str())
+                    && !local_urls.iter().any(|u| u == &peer.base_url)
+            })
+            .collect();
     Json(json!({"discovered": found}))
 }
 
@@ -1336,13 +1441,14 @@ async fn post_cleanup_execute(
 
 async fn get_network(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
+    let (primary_url, all_lan_urls) = resolve_advertised_urls(rt.bind_addr);
     let mut devices = vec![json!({
         "deviceId": rt.profile.device_id,
         "deviceName": rt.profile.device_name,
         "platform": rt.profile.platform,
         "online": true,
         "isLocal": true,
-        "endpointHint": format!("http://{}", rt.bind_addr),
+        "endpointHint": primary_url,
         "latencyMs": 0,
         "transportMode": "direct-lan-http"
     })];
@@ -1373,7 +1479,8 @@ async fn get_network(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "localDeviceId": rt.profile.device_id,
         "localDeviceName": rt.profile.device_name,
-        "localListenAddr": format!("http://{}", rt.bind_addr),
+        "localListenAddr": primary_url,
+        "localLanUrls": all_lan_urls,
         "devices": devices,
         "edges": edges,
         "diagnosticTarget": rt.last_diagnostic_target,
@@ -1542,6 +1649,7 @@ mod tests {
         let cfg_a = DaemonConfig {
             data_dir: data_a.clone(),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
             webui_dist: None,
             device_name: "alice-mac".into(),
             sync_interval_secs: 0,
@@ -1557,6 +1665,7 @@ mod tests {
         let state_b = AppState::open(&DaemonConfig {
             data_dir: data_b,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
             webui_dist: None,
             device_name: "alice-win".into(),
             sync_interval_secs: 0,
@@ -1567,7 +1676,7 @@ mod tests {
         let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_a = listener_a.local_addr().unwrap();
         let srv_a = tokio::spawn(async move {
-            axum::serve(listener_a, build_router(state_a, None))
+            axum::serve(listener_a, build_router(state_a, false, None))
                 .await
                 .unwrap();
         });
@@ -1575,7 +1684,7 @@ mod tests {
         let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_b = listener_b.local_addr().unwrap();
         let srv_b = tokio::spawn(async move {
-            axum::serve(listener_b, build_router(state_b, None))
+            axum::serve(listener_b, build_router(state_b, false, None))
                 .await
                 .unwrap();
         });
@@ -1660,5 +1769,123 @@ mod tests {
 
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_version_peer_syncs_and_rejects_self_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_local = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("local"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "local-v01".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener_local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_local = listener_local.local_addr().unwrap();
+        let srv_local = tokio::spawn(async move {
+            axum::serve(listener_local, build_router(state_local, false, None))
+                .await
+                .unwrap();
+        });
+
+        let received_from_local: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_clone = received_from_local.clone();
+        let future_peer_router = Router::new()
+            .route(
+                "/api/v1/peer/info",
+                get(|| async {
+                    Json(json!({
+                        "deviceId": "dev-future-02",
+                        "deviceName": "future-v02",
+                        "platform": "linux",
+                        "version": "0.2.0",
+                        "bundleCount": 0,
+                        "protocolVersion": 2,
+                        "minCompatibleProtocol": 1,
+                        "maxCompatibleProtocol": 2,
+                        "capabilities": ["bundles-v1", "bundles-v2"],
+                        "futureMetadata": {"experimental": true}
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/peer/bundles",
+                get(|| async { Json(Vec::<String>::new()) }).post(move |body: Bytes| {
+                    let store = recv_clone.clone();
+                    async move {
+                        store.lock().unwrap().push(body.to_vec());
+                        (StatusCode::OK, Json(json!({"ingested": true})))
+                    }
+                }),
+            );
+
+        let listener_future = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_future = listener_future.local_addr().unwrap();
+        let srv_future = tokio::spawn(async move {
+            axum::serve(listener_future, future_peer_router)
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let self_resp = client
+            .post(format!("http://{addr_local}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("{addr_local}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_resp.status(), StatusCode::BAD_REQUEST);
+
+        let added: Value = client
+            .post(format!("http://{addr_local}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("{addr_future}")}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(added["peers"][0]["online"], true);
+        assert_eq!(added["peers"][0]["remoteVersion"], "0.2.0");
+        assert_eq!(added["peers"][0]["compatibility"], "compatible");
+
+        let agent_dir = tmp.path().join("agent-src");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"cv1\",\"session_id\":\"s-cv\",\"role\":\"user\",\"message\":{\"text\":\"Cross version push works\"}}\n",
+        )
+        .unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: cv-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr_local}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let sync_res: Value = client
+            .post(format!("http://{addr_local}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_res["pushedBundles"], 1);
+        assert_eq!(received_from_local.lock().unwrap().len(), 1);
+
+        srv_local.abort();
+        srv_future.abort();
     }
 }

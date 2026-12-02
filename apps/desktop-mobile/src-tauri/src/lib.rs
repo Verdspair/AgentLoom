@@ -78,6 +78,8 @@ fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
                 "daemon",
                 "--bind",
                 "0.0.0.0:18790",
+                "--enable-webui",
+                "--enable-mdns",
                 "--device-name",
                 &host_name,
                 "--sync-interval-secs",

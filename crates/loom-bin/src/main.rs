@@ -1,5 +1,6 @@
 mod cli;
 mod daemon;
+mod embedded_webui;
 mod mcp;
 mod state_io;
 
@@ -152,13 +153,21 @@ async fn main() -> ExitCode {
                 .with_writer(std::io::stderr)
                 .init();
             let dist = if enable_webui {
-                webui_dist.or_else(|| Some(PathBuf::from("apps/web-console/dist")))
+                webui_dist.or_else(|| {
+                    let candidate = PathBuf::from("apps/web-console/dist");
+                    if candidate.exists() {
+                        Some(candidate)
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
             let cfg = DaemonConfig {
                 data_dir: data_dir.unwrap_or_else(default_data_dir),
                 bind_addr: bind,
+                enable_webui,
                 webui_dist: dist,
                 device_name,
                 sync_interval_secs,

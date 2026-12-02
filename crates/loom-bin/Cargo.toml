@@ -8,6 +8,10 @@ license.workspace = true
 name = "loom"
 path = "src/main.rs"
 
+[features]
+default = []
+embed-webui = ["dep:rust-embed"]
+
 [dependencies]
 loom-adapter = { path = "../loom-adapter" }
 loom-core = { path = "../loom-core" }
@@ -27,6 +31,8 @@ tracing-subscriber.workspace = true
 dirs.workspace = true
 sysinfo.workspace = true
 reqwest.workspace = true
+mime_guess.workspace = true
+rust-embed = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

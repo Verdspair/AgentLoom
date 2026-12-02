@@ -20,9 +20,16 @@ use crate::event_bus::LoomEventKind;
 use crate::store::{CaptureQuality, CheckpointManifest, sha256_prefixed};
 use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
 
+pub const SYNC_BUNDLE_VERSION: u16 = 1;
+
+fn default_bundle_version() -> u16 {
+    SYNC_BUNDLE_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBundle {
+    #[serde(default = "default_bundle_version")]
     pub version: u16,
     pub bundle_id: String,
     pub workspace_id: String,
@@ -32,6 +39,7 @@ pub struct SyncBundle {
     pub published_at: DateTime<Utc>,
     pub manifest: CheckpointManifest,
     pub uhl_batch: UhlBatch,
+    #[serde(default)]
     pub env_fingerprint: Option<WorkspaceEnvFingerprint>,
 }
 
@@ -577,5 +585,62 @@ mod tests {
             .search("zero-key", Some("demo-app"), Some("demo-cli"), 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn ingests_future_and_legacy_bundle_schemas_gracefully() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agent-a");
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"r2\",\"session_id\":\"sess-compat\",\"role\":\"user\",\"message\":{\"text\":\"Cross version tolerant bundle\"}}\n",
+        )
+        .unwrap();
+
+        let mut engine_a = LoomEngine::open(&tmp.path().join("node-a")).unwrap();
+        let mut engine_b = LoomEngine::open(&tmp.path().join("node-b")).unwrap();
+        let mut engine_c = LoomEngine::open(&tmp.path().join("node-c")).unwrap();
+        engine_a.bind_root(
+            "agentdata",
+            RootBinding {
+                kind: RootKind::AgentData,
+                local_directory: agent_dir,
+            },
+        );
+        let yaml = "version: 1\nkind: Adapter\nid: compat-cli\nroots:\n  agentdata: agentData\nsources:\n  logs:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        engine_a.activate_adapter_yaml(yaml).unwrap();
+
+        let cap = SyncPipeline::capture_adapter(
+            &mut engine_a,
+            "compat-ws",
+            "compat-cli",
+            "dev-newer",
+            WorkspaceSyncMode::HistoryOnly,
+            None,
+        )
+        .unwrap();
+        let bundle_id = cap.outbox_bundle_id.unwrap();
+        let raw_bytes = engine_a.store.read_outbox_bundle(&bundle_id).unwrap();
+
+        let mut future_val: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        future_val["version"] = json!(2);
+        future_val["futureExtension"] = json!({"compression": "zstd", "hints": ["v2"]});
+        let future_bytes = serde_json::to_vec(&future_val).unwrap();
+        let ingested_future =
+            SyncPipeline::ingest_bundle_bytes(&mut engine_b, &future_bytes).unwrap();
+        assert!(ingested_future.is_some());
+        assert_eq!(ingested_future.unwrap().version, 2);
+
+        let mut legacy_val: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        if let Some(obj) = legacy_val.as_object_mut() {
+            obj.remove("version");
+            obj.remove("envFingerprint");
+        }
+        let legacy_bytes = serde_json::to_vec(&legacy_val).unwrap();
+        let ingested_legacy =
+            SyncPipeline::ingest_bundle_bytes(&mut engine_c, &legacy_bytes).unwrap();
+        assert!(ingested_legacy.is_some());
+        assert_eq!(ingested_legacy.unwrap().version, SYNC_BUNDLE_VERSION);
     }
 }
