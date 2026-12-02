@@ -1,8 +1,8 @@
 use super::{CaptureResult, LogicalFields, LogicalRecord, build_record};
 use crate::path_ref::local_component_allowed;
 use crate::scan::{
-    file_identity, hard_denied_component, is_sensitive_name, open_regular, ordinary_file,
-    strict_json,
+    file_identity_of_file, file_identity_of_path, hard_denied_component, is_sensitive_name,
+    open_regular, ordinary_file, strict_json,
 };
 use crate::{
     AdapterError, FieldMap, Issue, IssueCode, PathRef, ScanLimits, TextEncoding, TextLogSpec,
@@ -153,7 +153,7 @@ fn collect_inner<F: FnOnce()>(
     if !ordinary_file(&meta_before) {
         return Err(AdapterError::path("Source is not an ordinary file"));
     }
-    let id_before = file_identity(&meta_before);
+    let id_before = file_identity_of_file(&file, &meta_before);
     let len_before = meta_before.len();
     let mtime_before = meta_before.modified().ok();
 
@@ -370,7 +370,7 @@ fn collect_inner<F: FnOnce()>(
     let meta_after = file
         .metadata()
         .map_err(|_| AdapterError::unavailable("Text log metadata is unavailable"))?;
-    if !ordinary_file(&meta_after) || file_identity(&meta_after) != id_before {
+    if !ordinary_file(&meta_after) || file_identity_of_file(&file, &meta_after) != id_before {
         return Err(AdapterError::new(
             IssueCode::Busy,
             "Text log identity changed during read",
@@ -384,7 +384,7 @@ fn collect_inner<F: FnOnce()>(
     }
     let path_meta = fs::symlink_metadata(path)
         .map_err(|_| AdapterError::new(IssueCode::Busy, "Text log path changed during read"))?;
-    if !ordinary_file(&path_meta) || file_identity(&path_meta) != id_before {
+    if !ordinary_file(&path_meta) || file_identity_of_path(path, &path_meta) != id_before {
         return Err(AdapterError::new(
             IssueCode::Busy,
             "Text log path changed during read",

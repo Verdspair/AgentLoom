@@ -2,7 +2,7 @@ use crate::path_ref::{
     canonical_root, local_component_allowed, portable_name, reparse_or_symlink, valid_segment,
 };
 use crate::scan::{
-    ScanBudget, file_identity, hard_denied_component, is_sensitive_name, is_sqlite_sidecar,
+    ScanBudget, file_identity_of_path, hard_denied_component, is_sensitive_name, is_sqlite_sidecar,
     ordinary_file, read_bounded,
 };
 use crate::{
@@ -192,7 +192,9 @@ impl WorkspaceAssetBlock {
             complete: true,
             halted: false,
         };
-        state.visited_dirs.insert(file_identity(&base_meta));
+        state
+            .visited_dirs
+            .insert(file_identity_of_path(&base_dir, &base_meta));
         if limits.max_depth == 0 {
             state.complete = false;
             push_issue(
@@ -533,7 +535,7 @@ fn walk_directory(dir_path: &Path, rel_segments: Vec<String>, state: &mut WalkSt
                 );
                 continue;
             }
-            let dir_id = file_identity(&meta);
+            let dir_id = file_identity_of_path(&entry_path, &meta);
             if !dir_id.is_empty() && !state.visited_dirs.insert(dir_id) {
                 state.complete = false;
                 push_issue(

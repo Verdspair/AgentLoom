@@ -190,6 +190,83 @@ pub(crate) fn file_identity(metadata: &Metadata) -> String {
     }
 }
 
+#[cfg(windows)]
+fn windows_handle_identity(file: &File) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        creation: FileTime,
+        last_access: FileTime,
+        last_write: FileTime,
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetFileInformationByHandle"]
+        fn file_information(handle: *mut c_void, information: *mut FileInfo) -> i32;
+    }
+
+    let mut info = FileInfo::default();
+    let ok = unsafe { file_information(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some(format!(
+        "{:x}:{:x}:{:x}",
+        info.volume_serial, info.index_high, info.index_low
+    ))
+}
+
+pub(crate) fn file_identity_of_file(file: &File, metadata: &Metadata) -> String {
+    #[cfg(windows)]
+    {
+        windows_handle_identity(file).unwrap_or_else(|| file_identity(metadata))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        file_identity(metadata)
+    }
+}
+
+pub(crate) fn file_identity_of_path(path: &Path, metadata: &Metadata) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if let Ok(handle) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x02000000 | 0x00200000)
+            .open(path)
+            && let Some(id) = windows_handle_identity(&handle)
+        {
+            return id;
+        }
+        file_identity(metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        file_identity(metadata)
+    }
+}
+
 #[cfg(unix)]
 fn open_without_links(path: &Path) -> std::io::Result<File> {
     use std::ffi::CString;
@@ -290,8 +367,8 @@ fn open_without_links(path: &Path) -> std::io::Result<File> {
             value.strip_prefix(r"\\?\").unwrap_or(value).to_owned()
         }
     };
-    if strip_verbatim(canonical.to_str().ok_or_else(denied)?)
-        != strip_verbatim(supplied.to_str().ok_or_else(denied)?)
+    if !strip_verbatim(canonical.to_str().ok_or_else(denied)?)
+        .eq_ignore_ascii_case(&strip_verbatim(supplied.to_str().ok_or_else(denied)?))
     {
         return Err(denied());
     }
