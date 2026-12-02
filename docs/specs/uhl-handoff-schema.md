@@ -810,3 +810,12 @@
   }
 ]
 ```
+
+
+## 可选安全写回（Materialize JSONL）
+
+- 当用户主动触发 `POST /api/v1/sessions/{id}/materialize`、`loom sync materialize` 或控制台「会话 → 写回本地」时，`loom-core::materialize` 将编目中的 UHL 记录渲染为透明 JSONL 文件（首行 `agentloom_session_header`，后续每行 `agentloom_uhl_record`）。
+- 写回强制经过 `ApplyCoordinator` 与 `RollbackVault`：
+  - 目标 Agent 进程运行时自动进入待应用队列（`QueuedWaitingExit`），不覆写正在占用的文件；
+  - 写回前静默采集目标目录快照（`RollbackVault`，默认保留最近 10 份）并记录快照目标目录，支持在「设置」中一键还原到原目录；
+  - 支持可选跨系统路径前缀改写（`rewriteFromPrefix` → `rewriteToPrefix`），自动对齐 POSIX `/` 与 Windows `\` 分隔符。

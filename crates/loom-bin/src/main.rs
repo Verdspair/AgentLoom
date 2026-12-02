@@ -114,6 +114,22 @@ enum SyncAction {
         #[arg(long)]
         json: bool,
     },
+    Materialize {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        target_dir: PathBuf,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        rewrite_from: Option<String>,
+        #[arg(long)]
+        rewrite_to: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -232,6 +248,25 @@ async fn main() -> ExitCode {
             }
             SyncAction::Diagnose { peer, .. } => {
                 ExitCode::from(cli::run_sync_diagnose(peer.as_deref()) as u8)
+            }
+            SyncAction::Materialize {
+                session,
+                target_dir,
+                filename,
+                rewrite_from,
+                rewrite_to,
+                data_dir,
+                ..
+            } => {
+                let dir = data_dir.unwrap_or_else(default_data_dir);
+                ExitCode::from(cli::run_sync_materialize(
+                    &dir,
+                    &session,
+                    &target_dir,
+                    filename.as_deref(),
+                    rewrite_from.as_deref(),
+                    rewrite_to.as_deref(),
+                ) as u8)
             }
         },
         Commands::Env { action } => match action {

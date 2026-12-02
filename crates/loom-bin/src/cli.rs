@@ -7,8 +7,10 @@ use loom_adapter::{
     ValidationContext, adapter_schema_digest, adapter_schema_json, inspect_directory,
     validate_candidate,
 };
+use loom_core::apply::WriteBarrierStatus;
 use loom_core::engine::{DryRunLayerOptions, LoomEngine};
 use loom_core::env_coord::{EnvCoordinator, WorkspaceEnvFingerprint};
+use loom_core::materialize::{MaterializeRequest, PathRewriteRule, materialize_session_jsonl};
 use loom_net::diagnostics::diagnose_peer;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -206,6 +208,58 @@ pub fn run_env_diff(
     });
     println!("{}", serde_json::to_string(&out).unwrap_or_default());
     0
+}
+
+pub fn run_sync_materialize(
+    data_dir: &Path,
+    session_id: &str,
+    target_dir: &Path,
+    filename: Option<&str>,
+    rewrite_from: Option<&str>,
+    rewrite_to: Option<&str>,
+) -> i32 {
+    let mut engine = match LoomEngine::open(data_dir) {
+        Ok(e) => e,
+        Err(err) => {
+            println!(
+                "{}",
+                json!({"apiVersion": 1, "status": "unavailable", "error": err.to_string()})
+            );
+            return 4;
+        }
+    };
+    let mut rewrites = Vec::new();
+    if let (Some(from_p), Some(to_p)) = (rewrite_from, rewrite_to) {
+        rewrites.push(PathRewriteRule {
+            from_prefix: from_p.to_string(),
+            to_prefix: to_p.to_string(),
+        });
+    }
+    match materialize_session_jsonl(
+        &mut engine,
+        MaterializeRequest {
+            session_id: session_id.to_string(),
+            target_dir: target_dir.to_path_buf(),
+            filename: filename.map(ToString::to_string),
+            path_rewrites: rewrites,
+            barrier: WriteBarrierStatus::VerifiedStopped,
+        },
+    ) {
+        Ok(res) => {
+            println!(
+                "{}",
+                json!({"apiVersion": 1, "status": "ok", "result": res})
+            );
+            0
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                json!({"apiVersion": 1, "status": "error", "error": err.to_string()})
+            );
+            2
+        }
+    }
 }
 
 fn read_stdin_json<T: DeserializeOwned>(op: Operation) -> Result<T, (String, i32)> {

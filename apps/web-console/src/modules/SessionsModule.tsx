@@ -1,6 +1,7 @@
 import {
   Check,
   Copy,
+  Download,
   FileText,
   GitFork,
   MoreHorizontal,
@@ -21,6 +22,7 @@ import {
   sessionStatusMeta
 } from "../components/StatusPrimitives";
 import {
+  useMaterializeSessionMutation,
   useOverviewQuery,
   useRefineSessionMutation,
   useRestoreSnapshotMutation,
@@ -59,6 +61,12 @@ export function SessionsModule() {
   const [refineOpen, setRefineOpen] = useState(false);
   const [approveOutbound, setApproveOutbound] = useState(false);
   const [refineResult, setRefineResult] = useState<RefineSessionResponse | null>(null);
+  const [materializeOpen, setMaterializeOpen] = useState(false);
+  const [matTargetDir, setMatTargetDir] = useState("");
+  const [matFilename, setMatFilename] = useState("");
+  const [matRewriteFrom, setMatRewriteFrom] = useState("");
+  const [matRewriteTo, setMatRewriteTo] = useState("");
+  const [matWrittenPath, setMatWrittenPath] = useState<string | null>(null);
 
   const [rollbackOpen, setRollbackOpen] = useState(false);
 
@@ -78,6 +86,7 @@ export function SessionsModule() {
 
   const syncNowMutation = useSyncNowMutation();
   const refineMutation = useRefineSessionMutation();
+  const materializeMutation = useMaterializeSessionMutation();
   const restoreMutation = useRestoreSnapshotMutation();
 
   const allSessions = overview?.sessions ?? [];
@@ -187,6 +196,35 @@ export function SessionsModule() {
     setTimeout(() => setCopiedQuick(false), 1800);
   };
 
+  const handleRunMaterialize = async () => {
+    if (!selectedSession) {
+      return;
+    }
+    try {
+      const res = await materializeMutation.mutateAsync({
+        sessionId: selectedSession.id,
+        req: {
+          targetDir: matTargetDir.trim() || undefined,
+          filename: matFilename.trim() || undefined,
+          rewriteFromPrefix: matRewriteFrom.trim() || undefined,
+          rewriteToPrefix: matRewriteTo.trim() || undefined
+        }
+      });
+      setMatWrittenPath(res.writtenPath);
+      pushToast({
+        tone: "success",
+        title: "已安全写回本地（写前已自动备份快照）",
+        detail: res.writtenPath ?? undefined
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "写回失败",
+        detail: err instanceof Error ? err.message : "请检查目标目录是否可写"
+      });
+    }
+  };
+
   const handleRunRefine = async () => {
     if (!selectedSession || !handoffData) {
       return;
@@ -276,6 +314,17 @@ export function SessionsModule() {
           >
             <FileText className="h-3.5 w-3.5" />
             <span>查看完整记录</span>
+          </ActionButton>
+
+          <ActionButton
+            variant="secondary"
+            onClick={() => {
+              setMatWrittenPath(null);
+              setMaterializeOpen(true);
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>写回本地</span>
           </ActionButton>
 
           <ActionButton
@@ -747,6 +796,88 @@ export function SessionsModule() {
             </pre>
           </div>
         )}
+      </ModalDialog>
+
+      <ModalDialog
+        open={materializeOpen && Boolean(selectedSession)}
+        title="写回本地 JSONL"
+        onClose={() => setMaterializeOpen(false)}
+      >
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+              目标目录（留空则写入默认工作区 .agentloom/handoffs）
+            </label>
+            <input
+              type="text"
+              value={matTargetDir}
+              onChange={(e) => setMatTargetDir(e.target.value)}
+              placeholder="例如本地 Agent 会话目录或项目目录"
+              className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+              文件名（可选，默认自动生成）
+            </label>
+            <input
+              type="text"
+              value={matFilename}
+              onChange={(e) => setMatFilename(e.target.value)}
+              placeholder="agentloom-handoff.jsonl"
+              className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+                来源路径前缀（可选跨系统改写）
+              </label>
+              <input
+                type="text"
+                value={matRewriteFrom}
+                onChange={(e) => setMatRewriteFrom(e.target.value)}
+                placeholder="/Users/alice/project"
+                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+                替换为本机路径前缀
+              </label>
+              <input
+                type="text"
+                value={matRewriteTo}
+                onChange={(e) => setMatRewriteTo(e.target.value)}
+                placeholder="E:\project"
+                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <ActionButton variant="ghost" onClick={() => setMaterializeOpen(false)}>
+              <span>取消</span>
+            </ActionButton>
+            <ActionButton
+              variant="primary"
+              disabled={materializeMutation.isPending}
+              onClick={() => void handleRunMaterialize()}
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{materializeMutation.isPending ? "写回中..." : "写回并自动备份快照"}</span>
+            </ActionButton>
+          </div>
+
+          {matWrittenPath && (
+            <div className="rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 text-xs text-[var(--loom-text-secondary)]">
+              已写入：<code className="font-mono text-[var(--loom-text)]">{matWrittenPath}</code>
+              ，可在「设置 → 快照与恢复」一键还原。
+            </div>
+          )}
+        </div>
       </ModalDialog>
 
       <ModalDialog

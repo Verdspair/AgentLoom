@@ -12,6 +12,8 @@ import type {
   NetworkResponse,
   OverviewResponse,
   PeersResponse,
+  MaterializeSessionRequest,
+  MaterializeSessionResponse,
   RefineSessionRequest,
   RefineSessionResponse,
   SaveAdapterResponse,
@@ -53,6 +55,7 @@ export const DAEMON_API_PATHS = {
   sessions: "/api/v1/sessions",
   sessionHandoff: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/handoff`,
   sessionRefine: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/refine`,
+  sessionMaterialize: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/materialize`,
   peers: "/api/v1/peers",
   peerDelete: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}`,
   peersDiscover: "/api/v1/peers/discover",
@@ -409,6 +412,18 @@ export class LoomTransport {
         previewText: req.previewText
       },
       () => this.demo.refineSession(sessionId, req)
+    );
+  }
+
+  materializeSession(
+    sessionId: string,
+    req: MaterializeSessionRequest
+  ): Promise<MaterializeSessionResponse> {
+    return this.requestWithFallback(
+      "POST",
+      DAEMON_API_PATHS.sessionMaterialize(sessionId),
+      req,
+      () => this.demo.materializeSession(sessionId, req)
     );
   }
 

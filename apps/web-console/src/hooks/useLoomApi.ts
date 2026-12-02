@@ -4,6 +4,7 @@ import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
   LoomEventFrame,
+  MaterializeSessionRequest,
   RefineSessionRequest,
   SettingsResponse,
   WorkspaceSyncMode
@@ -194,6 +195,22 @@ export function useRefineSessionMutation() {
   return useMutation({
     mutationFn: ({ sessionId, req }: { sessionId: string; req: RefineSessionRequest }) =>
       loomTransport.refineSession(sessionId, req)
+  });
+}
+
+export function useMaterializeSessionMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      sessionId,
+      req
+    }: {
+      sessionId: string;
+      req: MaterializeSessionRequest;
+    }) => loomTransport.materializeSession(sessionId, req),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conflicts });
+    }
   });
 }
 

@@ -182,6 +182,21 @@ export interface RefineSessionRequest {
   previewText: string;
 }
 
+export interface MaterializeSessionRequest {
+  targetDir?: string;
+  filename?: string;
+  rewriteFromPrefix?: string;
+  rewriteToPrefix?: string;
+}
+
+export interface MaterializeSessionResponse {
+  outcome: unknown;
+  snapshotId: string | null;
+  writtenPath: string | null;
+  recordCount: number;
+  rewrittenPaths: number;
+}
+
 export interface RefineSessionResponse {
   sessionId: string;
   destinationAlias: string;

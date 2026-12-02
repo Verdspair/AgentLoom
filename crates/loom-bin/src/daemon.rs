@@ -16,9 +16,11 @@ use loom_adapter::{
     ApplyRequest, Candidate, PolicyCaps, RootBinding, RootKind, ScanLimits, Scope,
     parse_adapter_yaml,
 };
+use loom_core::apply::WriteBarrierStatus;
 use loom_core::engine::{DryRunLayerOptions, LoomEngine};
 use loom_core::env_coord::{EnvCoordinator, WorkspaceSyncMode};
 use loom_core::event_bus::LoomEventKind;
+use loom_core::materialize::{MaterializeRequest, PathRewriteRule, materialize_session_jsonl};
 use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
 use loom_net::diagnostics::diagnose_peer;
@@ -59,6 +61,7 @@ struct DaemonRuntime {
     peer_stats: BTreeMap<String, PeerSyncStats>,
     workspace_modes: BTreeMap<String, WorkspaceSyncMode>,
     workspaces: Vec<Value>,
+    snapshot_targets: BTreeMap<String, PathBuf>,
     conflicts: Vec<Value>,
     refiner: RefinementConfig,
     appearance_theme: String,
@@ -81,6 +84,8 @@ impl AppState {
         let workspaces: Vec<Value> = load_json_or_default(&config.data_dir.join("workspaces.json"));
         let workspace_modes: BTreeMap<String, WorkspaceSyncMode> =
             load_json_or_default(&config.data_dir.join("workspace-modes.json"));
+        let snapshot_targets: BTreeMap<String, PathBuf> =
+            load_json_or_default(&config.data_dir.join("snapshot-targets.json"));
         let last_diagnostic_target = peers
             .first()
             .map(|p| p.base_url.clone())
@@ -94,6 +99,7 @@ impl AppState {
             peer_stats: BTreeMap::new(),
             workspace_modes,
             workspaces,
+            snapshot_targets,
             conflicts: Vec::new(),
             refiner: RefinementConfig::default(),
             appearance_theme: "system".into(),
@@ -112,21 +118,21 @@ impl AppState {
             let mut rt = self.runtime.lock().expect("runtime mutex");
             let adapter_ids: Vec<String> = rt.engine.active_adapters().keys().cloned().collect();
             let dev_id = rt.profile.device_id.clone();
+            let (active_ws_id, active_ws_dir) = resolve_primary_workspace(&rt);
             let mut captured = 0usize;
             for adapter_id in adapter_ids {
-                let ws_id = "default-workspace";
                 let mode = rt
                     .workspace_modes
-                    .get(ws_id)
+                    .get(&active_ws_id)
                     .copied()
                     .unwrap_or(WorkspaceSyncMode::HistoryOnly);
                 if let Ok(cap) = SyncPipeline::capture_adapter(
                     &mut rt.engine,
-                    ws_id,
+                    &active_ws_id,
                     &adapter_id,
                     &dev_id,
                     mode,
-                    None,
+                    active_ws_dir.as_deref(),
                 ) {
                     captured += cap.captured_records;
                 }
@@ -239,6 +245,10 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         .route("/api/v1/sessions", get(get_sessions))
         .route("/api/v1/sessions/{id}/handoff", get(get_session_handoff))
         .route("/api/v1/sessions/{id}/refine", post(post_session_refine))
+        .route(
+            "/api/v1/sessions/{id}/materialize",
+            post(post_session_materialize),
+        )
         .route("/api/v1/sync/now", post(post_sync_now))
         .route("/api/v1/peer/info", get(get_peer_info))
         .route(
@@ -338,6 +348,31 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     tracing::info!("loom daemon listening on http://{}", bound);
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+fn resolve_primary_workspace(rt: &DaemonRuntime) -> (String, Option<PathBuf>) {
+    for ws in &rt.workspaces {
+        let Some(ws_id) = ws.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(binding) = rt.engine.root_binding(ws_id)
+            && binding.local_directory.is_dir()
+        {
+            return (ws_id.to_string(), Some(binding.local_directory.clone()));
+        }
+        if let Some(mappings) = ws.get("mappings").and_then(Value::as_array) {
+            for m in mappings {
+                if let Some(root) = m.get("physicalRoot").and_then(Value::as_str) {
+                    let p = PathBuf::from(root);
+                    if p.is_dir() {
+                        return (ws_id.to_string(), Some(p));
+                    }
+                }
+            }
+        }
+        return (ws_id.to_string(), None);
+    }
+    ("default-workspace".to_string(), None)
 }
 
 fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
@@ -807,6 +842,67 @@ async fn post_session_refine(
         "fallbackUsed": !cfg.enabled,
         "generatedAt": format_utc_millis(Utc::now())
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MaterializePayload {
+    target_dir: Option<String>,
+    filename: Option<String>,
+    rewrite_from_prefix: Option<String>,
+    rewrite_to_prefix: Option<String>,
+}
+
+async fn post_session_materialize(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(body): Json<MaterializePayload>,
+) -> impl IntoResponse {
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    let target_dir = match body.target_dir.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => PathBuf::from(raw.trim()),
+        None => {
+            let (_, ws_dir) = resolve_primary_workspace(&rt);
+            ws_dir
+                .map(|d| d.join(".agentloom").join("handoffs"))
+                .unwrap_or_else(|| rt.engine.data_dir().join("handoffs"))
+        }
+    };
+    let mut rewrites = Vec::new();
+    if let (Some(from_p), Some(to_p)) = (
+        body.rewrite_from_prefix.filter(|s| !s.trim().is_empty()),
+        body.rewrite_to_prefix.filter(|s| !s.trim().is_empty()),
+    ) {
+        rewrites.push(PathRewriteRule {
+            from_prefix: from_p,
+            to_prefix: to_p,
+        });
+    }
+    match materialize_session_jsonl(
+        &mut rt.engine,
+        MaterializeRequest {
+            session_id,
+            target_dir: target_dir.clone(),
+            filename: body.filename.filter(|s| !s.trim().is_empty()),
+            path_rewrites: rewrites,
+            barrier: WriteBarrierStatus::VerifiedStopped,
+        },
+    ) {
+        Ok(res) => {
+            if let Some(ref snap_id) = res.snapshot_id {
+                rt.snapshot_targets.insert(snap_id.clone(), target_dir);
+                let _ = write_json_atomic(
+                    &rt.engine.data_dir().join("snapshot-targets.json"),
+                    &rt.snapshot_targets,
+                );
+            }
+            (StatusCode::OK, Json(json!(res)))
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        ),
+    }
 }
 
 async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
@@ -1376,7 +1472,11 @@ async fn post_rollback_restore(
     AxumPath(snapshot_id): AxumPath<String>,
 ) -> impl IntoResponse {
     let rt = state.runtime.lock().expect("runtime mutex");
-    let target_dir = rt.engine.data_dir().join("restored").join(&snapshot_id);
+    let target_dir = rt
+        .snapshot_targets
+        .get(&snapshot_id)
+        .cloned()
+        .unwrap_or_else(|| rt.engine.data_dir().join("restored").join(&snapshot_id));
     let _ = std::fs::create_dir_all(&target_dir);
     match rt
         .engine
@@ -1385,7 +1485,11 @@ async fn post_rollback_restore(
     {
         Ok(res) => (
             StatusCode::OK,
-            Json(json!({"restored": true, "safetySnapshotId": res.undo_snapshot_id})),
+            Json(json!({
+                "restored": true,
+                "restoredTo": target_dir.to_string_lossy(),
+                "safetySnapshotId": res.undo_snapshot_id
+            })),
         ),
         Err(err) => (
             StatusCode::NOT_FOUND,
@@ -1887,5 +1991,105 @@ mod tests {
 
         srv_local.abort();
         srv_future.abort();
+    }
+
+    #[tokio::test]
+    async fn http_materialize_rewrites_paths_and_restores_via_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("node"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "mat-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state, false, None))
+                .await
+                .unwrap();
+        });
+
+        let agent_dir = tmp.path().join("agent-src");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"rm1\",\"session_id\":\"s-mat\",\"role\":\"user\",\"message\":{\"text\":\"Inspect /Users/alice/repo/src/main.rs\"}}\n",
+        )
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: mat-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("http://{addr}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+
+        let sessions: Value = client
+            .get(format!("http://{addr}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = sessions[0]["id"].as_str().unwrap();
+
+        let out_dir = tmp.path().join("target-agent");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("handoff.jsonl");
+        std::fs::write(&existing, "{\"before\":true}\n").unwrap();
+
+        let mat_res: Value = client
+            .post(format!("http://{addr}/api/v1/sessions/{sid}/materialize"))
+            .json(&json!({
+                "targetDir": out_dir.to_string_lossy(),
+                "filename": "handoff.jsonl",
+                "rewriteFromPrefix": "/Users/alice/repo",
+                "rewriteToPrefix": "E:\\repo"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let snap_id = mat_res["snapshotId"].as_str().unwrap().to_string();
+        assert!(mat_res["rewrittenPaths"].as_u64().unwrap() >= 1);
+        let written = std::fs::read_to_string(&existing).unwrap();
+        assert!(written.contains("E:\\\\repo\\\\src\\\\main.rs"));
+
+        let restore_res: Value = client
+            .post(format!("http://{addr}/api/v1/rollback/{snap_id}/restore"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restore_res["restored"], true);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "{\"before\":true}\n"
+        );
+
+        srv.abort();
     }
 }

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod env_coord;
 pub mod error;
 pub mod event_bus;
+pub mod materialize;
 pub mod pipeline;
 pub mod rollback;
 pub mod store;

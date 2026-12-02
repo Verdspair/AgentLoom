@@ -16,6 +16,8 @@ import type {
   OverviewResponse,
   PeerSummary,
   PeersResponse,
+  MaterializeSessionRequest,
+  MaterializeSessionResponse,
   RefineSessionRequest,
   RefineSessionResponse,
   SaveAdapterResponse,
@@ -340,6 +342,21 @@ export class DemoLoomEngine {
       isAdvisoryOverlay: true,
       fallbackUsed: !cfg.enabled,
       generatedAt: new Date().toISOString()
+    };
+  }
+
+  materializeSession(
+    sessionId: string,
+    req: MaterializeSessionRequest
+  ): MaterializeSessionResponse {
+    const dir = req.targetDir?.trim() || ".agentloom/handoffs";
+    const file = req.filename?.trim() || `agentloom-handoff-${sessionId}.jsonl`;
+    return {
+      outcome: { applied: { snapshot_id: "snap-demo-0001", target_revision: "demo" } },
+      snapshotId: "snap-demo-0001",
+      writtenPath: `${dir}/${file}`,
+      recordCount: 1,
+      rewrittenPaths: req.rewriteFromPrefix && req.rewriteToPrefix ? 1 : 0
     };
   }
 
