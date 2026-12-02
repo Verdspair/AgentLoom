@@ -1,26 +1,28 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { createOperationId } from "../lib/format";
 import type {
   AdaptersResponse,
-  ApplyAdapterRequest,
-  ApplyAdapterResponse,
   ConflictsResponse,
   ConnectionMode,
+  DiscoverPeersResponse,
   DryRunResponse,
   EnvPrepareResponse,
   HealthResponse,
   InspectResponse,
   LoomEventFrame,
-  NetworkAdminResponse,
+  NetworkResponse,
   OverviewResponse,
-  PairingSessionResponse,
+  PeersResponse,
   RefineSessionRequest,
   RefineSessionResponse,
+  SaveAdapterResponse,
   SessionRecord,
   SettingsResponse,
+  SyncNowResponse,
   UhlHandoffResponse,
   ValidateAdapterResponse,
-  WorkspaceRole,
+  WorkspaceEnvDiffResponse,
+  WorkspaceSyncMode,
+  WorkspaceSyncModeResponse,
   WorkspacesResponse
 } from "../types/loom";
 import { DemoLoomEngine } from "./demoEngine";
@@ -34,21 +36,36 @@ export interface LoomTransportOptions {
 
 type HttpMethod = "GET" | "POST" | "PUT" | "DELETE";
 
+class DaemonRequestError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "DaemonRequestError";
+    this.status = status;
+  }
+}
+
 export const DAEMON_API_PATHS = {
   health: "/api/v1/health",
   overview: "/api/v1/overview",
+  syncNow: "/api/v1/sync/now",
   sessions: "/api/v1/sessions",
   sessionHandoff: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/handoff`,
   sessionRefine: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/refine`,
+  peers: "/api/v1/peers",
+  peerDelete: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}`,
+  peersDiscover: "/api/v1/peers/discover",
   adapters: "/api/v1/adapters",
+  adaptersSave: "/api/v1/adapters/save",
   adaptersInspect: "/api/v1/adapters/inspect",
   adaptersValidate: "/api/v1/adapters/validate",
   adaptersDryRun: "/api/v1/adapters/dry-run",
-  adaptersApply: "/api/v1/adapters/apply",
-  adaptersApproveDraft: "/api/v1/adapters/approve-draft",
   adapterDelete: (id: string) => `/api/v1/adapters/${encodeURIComponent(id)}`,
   workspaces: "/api/v1/workspaces",
   workspaceMapping: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/mapping`,
+  workspaceSyncMode: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/sync-mode`,
+  workspaceEnvDiff: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/env-diff`,
   workspaceEnvPrepare: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/env-prepare`,
   conflicts: "/api/v1/conflicts",
   conflictResolve: (id: string) => `/api/v1/conflicts/${encodeURIComponent(id)}/resolve`,
@@ -57,15 +74,6 @@ export const DAEMON_API_PATHS = {
   cleanupExecute: "/api/v1/cleanup/execute",
   network: "/api/v1/network",
   networkDiagnose: "/api/v1/network/diagnose",
-  pairingStart: "/api/v1/network/pairing/start",
-  pairingComplete: "/api/v1/network/pairing/complete",
-  adminInit: "/api/v1/admin/init",
-  adminUnlock: "/api/v1/admin/unlock",
-  adminLock: "/api/v1/admin/lock",
-  adminDeviceRole: (deviceId: string) => `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/role`,
-  adminDeviceRevoke: (deviceId: string) => `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/revoke`,
-  adminDeviceEnvSecret: (deviceId: string) =>
-    `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/env-secret-access`,
   settings: "/api/v1/settings",
   eventsWs: "/api/v1/events/ws"
 } as const;
@@ -77,7 +85,6 @@ export class LoomTransport {
   private readonly modeListeners = new Set<(mode: ConnectionMode, detail: string) => void>();
   private mode: ConnectionMode;
   private modeDetail: string;
-  private sessionBearerToken: string | null = null;
   private lastEventSeq = 0;
 
   constructor(options: LoomTransportOptions = {}) {
@@ -118,10 +125,6 @@ export class LoomTransport {
     return this.mode === "demo-offline";
   }
 
-  setSessionBearerToken(token: string | null): void {
-    this.sessionBearerToken = token;
-  }
-
   onModeChange(listener: (mode: ConnectionMode, detail: string) => void): () => void {
     this.modeListeners.add(listener);
     return () => {
@@ -156,7 +159,7 @@ export class LoomTransport {
     }
 
     try {
-      const res = await this.rawHttpRequest<HealthResponse>("GET", DAEMON_API_PATHS.health, undefined, undefined, 2500);
+      const res = await this.rawHttpRequest<HealthResponse>("GET", DAEMON_API_PATHS.health, undefined, 2500);
       this.updateMode("daemon-http", `已连接本机 loom daemon (${res.daemonVersion})`);
       return res;
     } catch {
@@ -174,18 +177,12 @@ export class LoomTransport {
     return this.probeDaemon();
   }
 
-  private buildHeaders(method: HttpMethod, operationId?: string): Record<string, string> {
+  private buildHeaders(method: HttpMethod): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: "application/json"
     };
     if (method !== "GET" && method !== "DELETE") {
       headers["Content-Type"] = "application/json";
-    }
-    if (this.sessionBearerToken) {
-      headers.Authorization = `Bearer ${this.sessionBearerToken}`;
-    }
-    if (operationId) {
-      headers["X-Operation-Id"] = operationId;
     }
     return headers;
   }
@@ -194,7 +191,6 @@ export class LoomTransport {
     method: HttpMethod,
     path: string,
     body?: unknown,
-    operationId?: string,
     timeoutMs?: number
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
@@ -203,16 +199,21 @@ export class LoomTransport {
     try {
       const response = await this.fetchFn(url, {
         method,
-        headers: this.buildHeaders(method, operationId),
-        credentials: "same-origin",
+        headers: this.buildHeaders(method),
         signal: controller?.signal,
         body: body !== undefined ? JSON.stringify(body) : undefined
       });
-      if (!response.ok) {
-        const errorText = await response.text().catch(() => "");
-        throw new Error(errorText || `Daemon 请求失败 (${response.status})`);
-      }
       const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok) {
+        if (contentType.includes("application/json")) {
+          const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new DaemonRequestError(
+            payload?.error || `Daemon 请求失败 (${response.status})`,
+            response.status
+          );
+        }
+        throw new Error(`Daemon 请求失败 (${response.status})`);
+      }
       if (!contentType.includes("application/json")) {
         throw new Error("非 JSON 响应，目标服务不是有效的 loom daemon");
       }
@@ -234,15 +235,12 @@ export class LoomTransport {
       return demoHandler();
     }
 
-    const operationId = method === "GET" ? undefined : createOperationId("op");
-
     if (this.mode === "tauri-ipc") {
       try {
         return await invoke<T>("loom_rpc", {
           method,
           path,
-          body,
-          operationId
+          body
         });
       } catch {
         this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
@@ -251,12 +249,15 @@ export class LoomTransport {
     }
 
     try {
-      const result = await this.rawHttpRequest<T>(method, path, body, operationId);
+      const result = await this.rawHttpRequest<T>(method, path, body);
       if (this.mode !== "daemon-http") {
         this.updateMode("daemon-http", "已连接本机 loom daemon");
       }
       return result;
-    } catch {
+    } catch (err) {
+      if (err instanceof DaemonRequestError) {
+        throw err;
+      }
       this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
       return demoHandler();
     }
@@ -282,27 +283,6 @@ export class LoomTransport {
       } catch {
         return;
       }
-      socket.onopen = () => {
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        socket.send(
-          JSON.stringify({
-            type: "subscribe",
-            authorization: this.sessionBearerToken ? `Bearer ${this.sessionBearerToken}` : undefined,
-            topics: [
-              "sync.progress",
-              "apply.queue",
-              "conflict.events",
-              "adapter.drafts",
-              "admin.policy",
-              "catalog.status",
-              "system.resources"
-            ],
-            resumeFromSeq: this.lastEventSeq
-          })
-        );
-      };
       socket.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as LoomEventFrame;
@@ -358,6 +338,39 @@ export class LoomTransport {
     );
   }
 
+  syncNow(): Promise<SyncNowResponse> {
+    return this.requestWithFallback("POST", DAEMON_API_PATHS.syncNow, {}, () =>
+      this.demo.syncNow()
+    );
+  }
+
+  getPeers(): Promise<PeersResponse> {
+    return this.requestWithFallback("GET", DAEMON_API_PATHS.peers, undefined, () =>
+      this.demo.getPeers()
+    );
+  }
+
+  addPeer(baseUrl: string, name?: string): Promise<PeersResponse> {
+    return this.requestWithFallback(
+      "POST",
+      DAEMON_API_PATHS.peers,
+      name && name.trim().length > 0 ? { baseUrl, name: name.trim() } : { baseUrl },
+      () => this.demo.addPeer(baseUrl, name)
+    );
+  }
+
+  removePeer(id: string): Promise<PeersResponse> {
+    return this.requestWithFallback("DELETE", DAEMON_API_PATHS.peerDelete(id), undefined, () =>
+      this.demo.removePeer(id)
+    );
+  }
+
+  discoverLanPeers(): Promise<DiscoverPeersResponse> {
+    return this.requestWithFallback("POST", DAEMON_API_PATHS.peersDiscover, {}, () =>
+      this.demo.discoverLanPeers()
+    );
+  }
+
   getSessions(filters?: {
     deviceId?: string;
     adapterId?: string;
@@ -388,14 +401,31 @@ export class LoomTransport {
   }
 
   refineSession(sessionId: string, req: RefineSessionRequest): Promise<RefineSessionResponse> {
-    return this.requestWithFallback("POST", DAEMON_API_PATHS.sessionRefine(sessionId), req, () =>
-      this.demo.refineSession(sessionId, req)
+    return this.requestWithFallback(
+      "POST",
+      DAEMON_API_PATHS.sessionRefine(sessionId),
+      {
+        destinationAlias: req.destinationAlias,
+        previewText: req.previewText
+      },
+      () => this.demo.refineSession(sessionId, req)
     );
   }
 
   getAdapters(): Promise<AdaptersResponse> {
     return this.requestWithFallback("GET", DAEMON_API_PATHS.adapters, undefined, () =>
       this.demo.getAdapters()
+    );
+  }
+
+  saveAdapter(configYaml: string, agentDataDir?: string): Promise<SaveAdapterResponse> {
+    return this.requestWithFallback(
+      "POST",
+      DAEMON_API_PATHS.adaptersSave,
+      agentDataDir && agentDataDir.trim().length > 0
+        ? { configYaml, agentDataDir: agentDataDir.trim() }
+        : { configYaml },
+      () => this.demo.saveAdapter(configYaml, agentDataDir)
     );
   }
 
@@ -423,22 +453,6 @@ export class LoomTransport {
       DAEMON_API_PATHS.adaptersDryRun,
       { configYaml, baseRevision },
       () => this.demo.dryRunAdapter(configYaml, baseRevision)
-    );
-  }
-
-  applyAdapter(req: ApplyAdapterRequest): Promise<ApplyAdapterResponse> {
-    return this.requestWithFallback("POST", DAEMON_API_PATHS.adaptersApply, req, () =>
-      this.demo.applyAdapter(req)
-    );
-  }
-
-  approveAdapterDraft(draftId: string): Promise<ApplyAdapterResponse> {
-    const operationId = createOperationId("approve");
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adaptersApproveDraft,
-      { draftId, humanConfirmed: true, operationId },
-      () => this.demo.approveDraft(draftId, operationId)
     );
   }
 
@@ -470,11 +484,32 @@ export class LoomTransport {
     );
   }
 
+  updateWorkspaceSyncMode(
+    workspaceId: string,
+    syncMode: WorkspaceSyncMode
+  ): Promise<WorkspaceSyncModeResponse> {
+    return this.requestWithFallback(
+      "PUT",
+      DAEMON_API_PATHS.workspaceSyncMode(workspaceId),
+      { syncMode },
+      () => this.demo.updateWorkspaceSyncMode(workspaceId, syncMode)
+    );
+  }
+
+  getWorkspaceEnvDiff(workspaceId: string): Promise<WorkspaceEnvDiffResponse> {
+    return this.requestWithFallback(
+      "GET",
+      DAEMON_API_PATHS.workspaceEnvDiff(workspaceId),
+      undefined,
+      () => this.demo.getWorkspaceEnvDiff(workspaceId)
+    );
+  }
+
   prepareWorkspaceEnv(workspaceId: string, envId: string): Promise<EnvPrepareResponse> {
     return this.requestWithFallback(
       "POST",
       DAEMON_API_PATHS.workspaceEnvPrepare(workspaceId),
-      { envId, humanAuthorized: true },
+      { envId },
       () => this.demo.prepareWorkspaceEnv(workspaceId, envId)
     );
   }
@@ -501,7 +536,7 @@ export class LoomTransport {
     return this.requestWithFallback(
       "POST",
       DAEMON_API_PATHS.rollbackRestore(snapshotId),
-      { confirm: true },
+      {},
       () => this.demo.restoreSnapshot(snapshotId)
     );
   }
@@ -527,104 +562,18 @@ export class LoomTransport {
     );
   }
 
-  getNetworkAdmin(): Promise<NetworkAdminResponse> {
+  getNetwork(): Promise<NetworkResponse> {
     return this.requestWithFallback("GET", DAEMON_API_PATHS.network, undefined, () =>
-      this.demo.getNetworkAdmin()
+      this.demo.getNetwork()
     );
   }
 
-  diagnoseNetwork(targetDeviceId: string): Promise<NetworkAdminResponse> {
+  diagnoseNetwork(target: string): Promise<NetworkResponse> {
     return this.requestWithFallback(
       "POST",
       DAEMON_API_PATHS.networkDiagnose,
-      { targetDeviceId },
-      () => this.demo.runNetworkDiagnostics(targetDeviceId)
-    );
-  }
-
-  startPairing(): Promise<PairingSessionResponse> {
-    return this.requestWithFallback("POST", DAEMON_API_PATHS.pairingStart, {}, () =>
-      this.demo.startPairing()
-    );
-  }
-
-  completePairing(req: {
-    pairingCode: string;
-    deviceName: string;
-    platform: "macos" | "windows" | "linux" | "android-apk" | "android-termux";
-    workspaceId: string;
-    role: WorkspaceRole;
-  }): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback("POST", DAEMON_API_PATHS.pairingComplete, req, () =>
-      this.demo.completePairing(req)
-    );
-  }
-
-  initAdminVault(
-    passphrase: string,
-    trustLocalDevice: boolean
-  ): Promise<{
-    mnemonicWords: string[];
-    adminRootFingerprint: string;
-    keychainTrusted: boolean;
-  }> {
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adminInit,
-      { passphrase, trustLocalDevice },
-      () => this.demo.initAdminVault(passphrase, trustLocalDevice)
-    );
-  }
-
-  unlockAdminVault(passphrase: string, trustLocalDevice: boolean): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adminUnlock,
-      { passphrase, trustLocalDevice },
-      () => this.demo.unlockAdminVault(passphrase, trustLocalDevice)
-    );
-  }
-
-  lockAdminVault(): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback("POST", DAEMON_API_PATHS.adminLock, {}, () =>
-      this.demo.lockAdminVault()
-    );
-  }
-
-  updateDeviceRole(
-    deviceId: string,
-    workspaceId: string,
-    role: WorkspaceRole
-  ): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adminDeviceRole(deviceId),
-      { workspaceId, role },
-      () => this.demo.updateDeviceRole(deviceId, workspaceId, role)
-    );
-  }
-
-  revokeDevice(deviceId: string): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adminDeviceRevoke(deviceId),
-      { confirmPermanentRevoke: true },
-      () => this.demo.revokeDevice(deviceId)
-    );
-  }
-
-  updateDeviceEnvSecretAccess(
-    deviceId: string,
-    workspaceId: string,
-    enabled: boolean,
-    allowedKeys: string[],
-    purpose: string
-  ): Promise<NetworkAdminResponse> {
-    return this.requestWithFallback(
-      "POST",
-      DAEMON_API_PATHS.adminDeviceEnvSecret(deviceId),
-      { workspaceId, enabled, allowedKeys, purpose },
-      () => this.demo.updateEnvSecretAccess(deviceId, workspaceId, enabled, allowedKeys, purpose)
+      { target },
+      () => this.demo.diagnoseNetwork(target)
     );
   }
 

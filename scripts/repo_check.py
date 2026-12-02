@@ -111,6 +111,25 @@ def scan_c_style_comments(src: str) -> list[tuple[int, str]]:
                     break
                 i += 1
             continue
+        if ch == "/" and i + 1 < n and src[i + 1] not in ("/", "*"):
+            prev = src[:i].rstrip()
+            if prev.endswith(("(", ",", "=", ":", "[", "!", "&", "|", "?", "{", ";", "return")):
+                j = i + 1
+                in_class = False
+                while j < n and src[j] != "\n":
+                    if src[j] == "\\":
+                        j += 2
+                        continue
+                    if src[j] == "[":
+                        in_class = True
+                    elif src[j] == "]":
+                        in_class = False
+                    elif src[j] == "/" and not in_class:
+                        j += 1
+                        break
+                    j += 1
+                i = j
+                continue
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             hits.append((line, "//"))
             nl = src.find("\n", i)
@@ -182,7 +201,10 @@ def check_privacy() -> list[str]:
             continue
         if rel.endswith((".lock", "pnpm-lock.yaml", ".png", ".ico", ".icns")):
             continue
-        txt = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+        file_path = ROOT / rel
+        if not file_path.is_file():
+            continue
+        txt = file_path.read_text(encoding="utf-8", errors="ignore")
         patterns = [
             (r"verdspair", re.I),
             (r"/Users/(?!alice|bob|dev|user|example)", 0),

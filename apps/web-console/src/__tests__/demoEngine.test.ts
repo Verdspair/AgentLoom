@@ -1,63 +1,66 @@
 import { describe, expect, it } from "vitest";
 import { DemoLoomEngine } from "../transport/demoEngine";
 
-describe("DemoLoomEngine end-to-end synthetic workflows", () => {
-  it("starts with zero preset adapters and 1 pending MCP draft, then approves cleanly", () => {
-    const engine = new DemoLoomEngine();
-    const initial = engine.getAdapters();
-    expect(initial.adapters).toHaveLength(0);
-    expect(initial.drafts).toHaveLength(1);
-
-    const applied = engine.approveDraft("draft_mcp_01", "op_approve_1");
-    expect(applied.adapterId).toBe("demo-cli");
-    expect(applied.state).toBe("active");
-    expect(applied.replayed).toBe(false);
-
-    const after = engine.getAdapters();
-    expect(after.adapters).toHaveLength(1);
-    expect(after.drafts).toHaveLength(0);
-  });
-
-  it("enforces inspect -> dry-run -> human-confirmed apply with idempotent replay", () => {
+describe("DemoLoomEngine simplified zero-admin workflows", () => {
+  it("inspects directory and saves adapter directly without approval ticket", () => {
     const engine = new DemoLoomEngine();
     const inspected = engine.inspectDirectory("/Users/alice/.demo-ide-db");
     expect(inspected.findings[0]?.kind).toBe("sqliteSlice");
     expect(inspected.deniedCategories.some((d) => d.category === "platform_login")).toBe(true);
 
-    const dryRun = engine.dryRunAdapter(inspected.suggestedYaml, null);
-    expect(dryRun.planId).toBeTruthy();
+    const saved = engine.saveAdapter(inspected.suggestedYaml, "/Users/alice/.demo-ide-db");
+    expect(saved.adapterId).toBe("inspected-ide-agent");
+    expect(saved.state).toBe("active");
 
-    expect(() =>
-      engine.applyAdapter({
-        planId: dryRun.planId!,
-        configDigest: dryRun.configDigest,
-        baseRevision: dryRun.baseRevision,
-        configYaml: inspected.suggestedYaml,
-        humanConfirmed: false,
-        operationId: "op_reject_unconfirmed"
-      })
-    ).toThrow();
+    const after = engine.getAdapters();
+    expect(after.adapters.some((a) => a.id === "inspected-ide-agent")).toBe(true);
+  });
 
-    const first = engine.applyAdapter({
-      planId: dryRun.planId!,
-      configDigest: dryRun.configDigest,
-      baseRevision: dryRun.baseRevision,
-      configYaml: inspected.suggestedYaml,
-      humanConfirmed: true,
-      operationId: "op_ide_01"
-    });
-    expect(first.replayed).toBe(false);
+  it("manages LAN peers directly, runs mDNS discovery, syncNow, and FakeIP diagnostics", () => {
+    const engine = new DemoLoomEngine();
+    const initialPeers = engine.getPeers().peers;
+    expect(initialPeers.length).toBeGreaterThan(0);
 
-    const replay = engine.applyAdapter({
-      planId: dryRun.planId!,
-      configDigest: dryRun.configDigest,
-      baseRevision: dryRun.baseRevision,
-      configYaml: inspected.suggestedYaml,
-      humanConfirmed: true,
-      operationId: "op_ide_01"
-    });
-    expect(replay.replayed).toBe(true);
-    expect(replay.revision).toBe(first.revision);
+    const added = engine.addPeer("http://198.51.100.88:18790", "studio-linux");
+    const created = added.peers.find((p) => p.baseUrl === "http://198.51.100.88:18790");
+    expect(created?.name).toBe("studio-linux");
+    expect(created?.online).toBe(true);
+
+    const syncRes = engine.syncNow();
+    expect(syncRes.status).toBe("ok");
+    expect(syncRes.capturedRecords).toBeGreaterThan(0);
+    expect(syncRes.pushedBundles).toBeGreaterThan(0);
+    expect(syncRes.pulledBundles).toBeGreaterThan(0);
+
+    const discovered = engine.discoverLanPeers();
+    expect(discovered.discovered.length).toBeGreaterThan(0);
+    expect(discovered.discovered[0]?.baseUrl).toContain("http://");
+
+    const fakeDiag = engine.diagnoseNetwork("http://198.18.0.15:18790");
+    expect(fakeDiag.diagnosticSteps[0]?.status).toBe("blocked");
+    expect(fakeDiag.diagnosticSteps[0]?.suggestion).toContain("fake-ip-filter");
+
+    const okDiag = engine.diagnoseNetwork("http://198.51.100.88:18790");
+    expect(okDiag.diagnosticSteps[0]?.status).toBe("ok");
+    expect(okDiag.diagnosticSteps[1]?.status).toBe("ok");
+
+    const removed = engine.removePeer(created!.id);
+    expect(removed.peers.some((p) => p.id === created!.id)).toBe(false);
+  });
+
+  it("defaults workspaces to history_only, switches sync mode, and computes env diff", () => {
+    const engine = new DemoLoomEngine();
+    const workspaces = engine.getWorkspaces().workspaces;
+    expect(workspaces[0]?.syncMode).toBe("history_only");
+
+    const updated = engine.updateWorkspaceSyncMode("demo-app", "diff_aware");
+    expect(updated.workspaceId).toBe("demo-app");
+    expect(updated.syncMode).toBe("diff_aware");
+
+    const diff = engine.getWorkspaceEnvDiff("demo-app");
+    expect(diff.syncMode).toBe("diff_aware");
+    expect(diff.localFingerprint.lockfiles.length).toBeGreaterThan(0);
+    expect(diff.plan.steps.length).toBeGreaterThan(0);
   });
 
   it("protects sole unsynced local copies during disk cleanup and enforces snapshot retention", () => {
@@ -72,32 +75,7 @@ describe("DemoLoomEngine end-to-end synthetic workflows", () => {
     expect(updated.snapshots.length).toBeLessThanOrEqual(2);
   });
 
-  it("enforces admin lock boundaries, BlindVault secret denial, device revocation, and 7-layer diagnostics", () => {
-    const engine = new DemoLoomEngine();
-    const init = engine.initAdminVault("synthetic-passphrase-2026", true);
-    expect(init.mnemonicWords).toHaveLength(24);
-    expect(init.keychainTrusted).toBe(true);
-
-    expect(() =>
-      engine.updateEnvSecretAccess("dev_alice_nas", "demo-app", true, ["DEMO_KEY"], "test")
-    ).toThrow();
-
-    engine.lockAdminVault();
-    expect(() => engine.updateDeviceRole("dev_alice_win", "demo-app", "Viewer")).toThrow();
-
-    engine.unlockAdminVault("synthetic-passphrase-2026", true);
-    const beforeEpoch = engine.getNetworkAdmin().policyEpoch;
-    const afterRevoke = engine.revokeDevice("dev_alice_win");
-    expect(afterRevoke.policyEpoch).toBe(beforeEpoch + 1);
-    expect(afterRevoke.devices.find((d) => d.deviceId === "dev_alice_win")?.revoked).toBe(true);
-
-    const diag = engine.runNetworkDiagnostics("dev_alice_android");
-    expect(diag.diagnosticSteps).toHaveLength(7);
-    expect(diag.diagnosticSteps[2]?.verdict).toBe("suspected_blocked");
-    expect(diag.diagnosticSteps[2]?.bypassSuggestion).toContain("fake-ip-filter");
-  });
-
-  it("requires explicit human preview confirmation before optional session refine", () => {
+  it("requires explicit preview confirmation before optional session refine", () => {
     const engine = new DemoLoomEngine();
     expect(() =>
       engine.refineSession("sess_demo_01", {

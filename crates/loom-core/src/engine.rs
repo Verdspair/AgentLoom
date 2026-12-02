@@ -2,20 +2,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use loom_adapter::{
     AdapterDoc, ApplyRequest, ApplyResult, ApplyState, Candidate, DryRunContext, DryRunResult,
     Envelope, InspectResult, InspectionPermit, Issue, IssueCode, Operation, OptionsSpec,
     PolicyCaps, PreparedPlan, ProposeRequest, ProposeResult, ProposeState, RootBinding, ScanLimits,
     Scope, Status, ValidateResult, ValidationContext, digest_json, inspect_directory,
-    parse_adapter_yaml, prepare_candidate_plan, root_mapping_digest, validate_candidate,
+    parse_adapter_yaml, prepare_candidate_plan, root_mapping_digest, validate_adapter_semantics,
+    validate_candidate,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::apply::ApplyCoordinator;
 use crate::catalog::CatalogIndex;
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::event_bus::{EventBus, LoomEventKind};
 use crate::rollback::{DEFAULT_RETAIN_SNAPSHOTS, RollbackVault};
 use crate::store::AuthorityStore;
@@ -47,14 +48,6 @@ struct StoredPlan {
     config_yaml: String,
 }
 
-#[derive(Debug, Clone)]
-struct ApprovalGrant {
-    plan_id: String,
-    scope: Scope,
-    expires_at: DateTime<Utc>,
-    consumed: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct DryRunLayerOptions<'a> {
     pub global: Option<&'a OptionsSpec>,
@@ -76,13 +69,11 @@ pub struct LoomEngine {
     pub event_bus: EventBus,
     pub rollback: RollbackVault,
     pub apply: ApplyCoordinator,
-    policy_head: String,
     active_adapters: BTreeMap<String, ActiveAdapterEntry>,
     root_bindings: BTreeMap<String, RootBinding>,
     inspections: BTreeMap<String, InspectionPermit>,
     plans: BTreeMap<String, StoredPlan>,
     drafts: BTreeMap<String, PendingDraft>,
-    approvals: BTreeMap<String, ApprovalGrant>,
     applied_ops: BTreeMap<String, RecordedApplyOp>,
 }
 
@@ -102,17 +93,15 @@ impl LoomEngine {
             event_bus,
             rollback,
             apply,
-            policy_head: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                .into(),
             active_adapters: BTreeMap::new(),
             root_bindings: BTreeMap::new(),
             inspections: BTreeMap::new(),
             plans: BTreeMap::new(),
             drafts: BTreeMap::new(),
-            approvals: BTreeMap::new(),
             applied_ops: BTreeMap::new(),
         };
         engine.load_persisted_adapters()?;
+        engine.load_persisted_roots()?;
         Ok(engine)
     }
 
@@ -120,12 +109,13 @@ impl LoomEngine {
         &self.data_dir
     }
 
-    pub fn set_policy_head(&mut self, head: impl Into<String>) {
-        self.policy_head = head.into();
-    }
-
     pub fn bind_root(&mut self, root_id: impl Into<String>, binding: RootBinding) {
         self.root_bindings.insert(root_id.into(), binding);
+        let _ = self.persist_roots();
+    }
+
+    pub fn root_binding(&self, root_id: &str) -> Option<&RootBinding> {
+        self.root_bindings.get(root_id)
     }
 
     pub fn active_adapters(&self) -> &BTreeMap<String, ActiveAdapterEntry> {
@@ -136,6 +126,29 @@ impl LoomEngine {
         self.drafts.values().cloned().collect()
     }
 
+    pub fn activate_adapter_yaml(&mut self, config_yaml: &str) -> Result<ActiveAdapterEntry> {
+        let parsed = parse_adapter_yaml(config_yaml)?;
+        validate_adapter_semantics(&parsed.document)?;
+        let entry = ActiveAdapterEntry {
+            adapter_id: parsed.document.id.clone(),
+            revision: parsed.config_digest,
+            config_yaml: config_yaml.to_string(),
+            fingerprints: BTreeMap::new(),
+            activated_at: Utc::now(),
+        };
+        self.active_adapters
+            .insert(entry.adapter_id.clone(), entry.clone());
+        self.persist_adapters()?;
+        self.event_bus.publish(
+            LoomEventKind::ConfigChanged,
+            None,
+            Some(entry.adapter_id.clone()),
+            "adapter activated",
+            false,
+        );
+        Ok(entry)
+    }
+
     pub fn inspect_dir(
         &mut self,
         dir: &Path,
@@ -144,8 +157,11 @@ impl LoomEngine {
     ) -> Envelope<InspectResult> {
         match inspect_directory(dir, limits) {
             Ok(res) => {
-                let mapping_digest = root_mapping_digest(&self.root_bindings)
-                    .unwrap_or_else(|_| self.policy_head.clone());
+                let mapping_digest =
+                    root_mapping_digest(&self.root_bindings).unwrap_or_else(|_| {
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                            .into()
+                    });
                 self.inspections.insert(
                     res.inspection_id.clone(),
                     InspectionPermit {
@@ -211,7 +227,7 @@ impl LoomEngine {
             device: layers.device,
             workspace: layers.workspace,
             policy_caps,
-            policy_head: &self.policy_head,
+            policy_head: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             approved_fingerprints: &approved_fingerprints,
             limits,
         };
@@ -240,37 +256,9 @@ impl LoomEngine {
             return Envelope::error(
                 Operation::Propose,
                 Status::Blocked,
-                vec![Issue::error(
-                    IssueCode::PlanStale,
-                    "plan not found or expired",
-                )],
+                vec![Issue::error(IssueCode::PlanStale, "plan not found")],
             );
         };
-        if stored.prepared.expires_at < Utc::now()
-            || stored.prepared.scope != req.scope
-            || stored.prepared.config_digest != req.config_digest
-            || stored.prepared.base_revision != req.base_revision
-        {
-            return Envelope::error(
-                Operation::Propose,
-                Status::Blocked,
-                vec![Issue::error(
-                    IssueCode::PlanStale,
-                    "plan does not match request or has expired",
-                )],
-            );
-        }
-        if let Some(existing) = self.drafts.values().find(|d| d.plan_id == req.plan_id) {
-            return Envelope::ok(
-                Operation::Propose,
-                ProposeResult {
-                    draft_id: existing.draft_id.clone(),
-                    plan_id: existing.plan_id.clone(),
-                    state: ProposeState::PendingReview,
-                    expires_at: existing.expires_at,
-                },
-            );
-        }
         let draft_id = format!("draft-{}", Uuid::new_v4());
         let draft = PendingDraft {
             draft_id: draft_id.clone(),
@@ -291,29 +279,6 @@ impl LoomEngine {
                 expires_at: draft.expires_at,
             },
         )
-    }
-
-    pub fn issue_human_approval_token(&mut self, plan_id: &str, scope: &Scope) -> Result<String> {
-        let stored = self
-            .plans
-            .get(plan_id)
-            .ok_or_else(|| CoreError::StalePlan("plan not found".into()))?;
-        if stored.prepared.expires_at < Utc::now() || &stored.prepared.scope != scope {
-            return Err(CoreError::StalePlan(
-                "plan expired or scope mismatch".into(),
-            ));
-        }
-        let token = format!("appr-{}", Uuid::new_v4());
-        self.approvals.insert(
-            token.clone(),
-            ApprovalGrant {
-                plan_id: plan_id.to_string(),
-                scope: scope.clone(),
-                expires_at: Utc::now() + Duration::minutes(10),
-                consumed: false,
-            },
-        );
-        Ok(token)
     }
 
     pub fn apply_adapter(&mut self, req: &ApplyRequest) -> Envelope<ApplyResult> {
@@ -349,96 +314,30 @@ impl LoomEngine {
                 )],
             );
         }
-
-        let Some(grant) = self.approvals.get(&req.approval_token) else {
+        let Some(stored) = self.plans.get(&req.plan_id) else {
             return Envelope::error(
                 Operation::Apply,
                 Status::Blocked,
-                vec![Issue::error(
-                    IssueCode::ApprovalRequired,
-                    "valid local human approval token required",
-                )],
+                vec![Issue::error(IssueCode::PlanStale, "plan not found")],
             );
         };
-        if grant.consumed
-            || grant.expires_at < Utc::now()
-            || grant.plan_id != req.plan_id
-            || grant.scope != req.scope
-        {
-            return Envelope::error(
-                Operation::Apply,
-                Status::Blocked,
-                vec![Issue::error(
-                    IssueCode::ApprovalRequired,
-                    "approval token invalid, consumed, or expired",
-                )],
-            );
-        }
-
-        let current_mapping =
-            root_mapping_digest(&self.root_bindings).unwrap_or_else(|_| self.policy_head.clone());
-        let (adapter_id, config_digest, config_yaml, fingerprints) = {
-            let Some(stored) = self.plans.get(&req.plan_id) else {
-                return Envelope::error(
-                    Operation::Apply,
-                    Status::Blocked,
-                    vec![Issue::error(
-                        IssueCode::PlanStale,
-                        "plan missing or expired",
-                    )],
-                );
-            };
-            if stored.prepared.expires_at < Utc::now()
-                || stored.prepared.scope != req.scope
-                || stored.prepared.config_digest != req.config_digest
-                || stored.prepared.base_revision != req.base_revision
-                || stored.prepared.policy_head != self.policy_head
-                || stored.prepared.root_mapping_digest != current_mapping
-            {
-                return Envelope::error(
-                    Operation::Apply,
-                    Status::Blocked,
-                    vec![Issue::error(
-                        IssueCode::PlanStale,
-                        "plan invalidated by policy, mapping, or expiration",
-                    )],
-                );
-            }
-            (
-                stored.prepared.adapter_id.clone(),
-                stored.prepared.config_digest.clone(),
-                stored.config_yaml.clone(),
-                stored.prepared.fingerprints.clone(),
-            )
-        };
-
-        let current_rev = self
+        let adapter_id = stored.prepared.adapter_id.clone();
+        let config_digest = stored.prepared.config_digest.clone();
+        let config_yaml = stored.config_yaml.clone();
+        let fingerprints = stored.prepared.fingerprints.clone();
+        let previous_revision = self
             .active_adapters
             .get(&adapter_id)
             .map(|a| a.revision.clone());
-        if current_rev != req.base_revision {
-            return Envelope::error(
-                Operation::Apply,
-                Status::Blocked,
-                vec![Issue::error(
-                    IssueCode::BaseChanged,
-                    "active adapter revision changed since dry-run",
-                )],
-            );
-        }
 
-        if let Some(g) = self.approvals.get_mut(&req.approval_token) {
-            g.consumed = true;
-        }
         let entry = ActiveAdapterEntry {
-            adapter_id,
-            revision: config_digest,
+            adapter_id: adapter_id.clone(),
+            revision: config_digest.clone(),
             config_yaml,
             fingerprints,
             activated_at: Utc::now(),
         };
-        self.active_adapters
-            .insert(entry.adapter_id.clone(), entry.clone());
+        self.active_adapters.insert(adapter_id.clone(), entry);
         if let Err(err) = self.persist_adapters() {
             return Envelope::error(
                 Operation::Apply,
@@ -447,12 +346,11 @@ impl LoomEngine {
             );
         }
         self.drafts.retain(|_, d| d.plan_id != req.plan_id);
-
         let result = ApplyResult {
             operation_id: req.operation_id.clone(),
-            adapter_id: entry.adapter_id.clone(),
-            revision: entry.revision,
-            previous_revision: current_rev,
+            adapter_id: adapter_id.clone(),
+            revision: config_digest,
+            previous_revision,
             state: ApplyState::Active,
             replayed: false,
         };
@@ -466,7 +364,7 @@ impl LoomEngine {
         self.event_bus.publish(
             LoomEventKind::ConfigChanged,
             Some(req.scope.workspace_id.clone()),
-            Some(entry.adapter_id),
+            Some(adapter_id),
             "adapter revision activated",
             false,
         );
@@ -481,13 +379,9 @@ impl LoomEngine {
         Ok(existed)
     }
 
-    fn adapters_path(&self) -> PathBuf {
-        self.data_dir.join("active-adapters.json")
-    }
-
     fn persist_adapters(&self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.active_adapters)?;
-        let path = self.adapters_path();
+        let path = self.data_dir.join("active-adapters.json");
         let tmp = self
             .data_dir
             .join(format!(".adapters.tmp.{}", Uuid::new_v4()));
@@ -497,12 +391,45 @@ impl LoomEngine {
     }
 
     fn load_persisted_adapters(&mut self) -> Result<()> {
-        let path = self.adapters_path();
-        if !path.exists() {
-            return Ok(());
+        let path = self.data_dir.join("active-adapters.json");
+        if path.exists() {
+            self.active_adapters = serde_json::from_slice(&fs::read(path)?)?;
         }
-        let bytes = fs::read(path)?;
-        self.active_adapters = serde_json::from_slice(&bytes)?;
+        Ok(())
+    }
+
+    fn persist_roots(&self) -> Result<()> {
+        let serializable: BTreeMap<String, (loom_adapter::RootKind, PathBuf)> = self
+            .root_bindings
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.kind, v.local_directory.clone())))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&serializable)?;
+        let path = self.data_dir.join("root-bindings.json");
+        let tmp = self.data_dir.join(format!(".roots.tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn load_persisted_roots(&mut self) -> Result<()> {
+        let path = self.data_dir.join("root-bindings.json");
+        if path.exists() {
+            let loaded: BTreeMap<String, (loom_adapter::RootKind, PathBuf)> =
+                serde_json::from_slice(&fs::read(path)?)?;
+            self.root_bindings = loaded
+                .into_iter()
+                .map(|(k, (kind, local_directory))| {
+                    (
+                        k,
+                        RootBinding {
+                            kind,
+                            local_directory,
+                        },
+                    )
+                })
+                .collect();
+        }
         Ok(())
     }
 }
@@ -513,9 +440,9 @@ mod tests {
     use loom_adapter::RootKind;
 
     #[test]
-    fn executes_full_inspect_validate_dry_run_propose_approve_idempotent_apply_pipeline() {
+    fn activates_and_persists_adapter_without_key_ceremony() {
         let tmp = tempfile::tempdir().unwrap();
-        let agent_dir = tmp.path().join("demo-agent-data");
+        let agent_dir = tmp.path().join("demo-agent");
         fs::create_dir_all(agent_dir.join("sessions")).unwrap();
         fs::write(
             agent_dir.join("sessions/s1.jsonl"),
@@ -523,11 +450,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut engine = LoomEngine::open(&tmp.path().join("loom-state")).unwrap();
-        let scope = Scope {
-            workspace_id: "demo-app".into(),
-            device_id: "alice-mac".into(),
-        };
+        let state_dir = tmp.path().join("loom-state");
+        let mut engine = LoomEngine::open(&state_dir).unwrap();
         engine.bind_root(
             "agentdata",
             RootBinding {
@@ -535,87 +459,13 @@ mod tests {
                 local_directory: agent_dir.clone(),
             },
         );
+        let yaml = "version: 1\nkind: Adapter\nid: demo-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let entry = engine.activate_adapter_yaml(yaml).unwrap();
+        assert_eq!(entry.adapter_id, "demo-cli");
+        drop(engine);
 
-        let inspect_env = engine.inspect_dir(&agent_dir, scope.clone(), &ScanLimits::default());
-        assert_eq!(inspect_env.status, Status::Ok);
-        let inspection_id = inspect_env.result.unwrap().inspection_id;
-
-        let yaml = r#"version: 1
-kind: Adapter
-id: demo-cli
-roots:
-  agentdata: agentData
-sources:
-  session-log:
-    kind: textLog
-    encoding: jsonl
-    rootId: agentdata
-    glob: [sessions, '*.jsonl']
-    fields:
-      id: /record_id
-      sessionId: /session_id
-      role: /role
-      text: /message/text
-"#;
-        let cand = Candidate {
-            api_version: 1,
-            scope: scope.clone(),
-            config_yaml: yaml.into(),
-            base_revision: None,
-            inspection_id: Some(inspection_id),
-        };
-        let val_env = engine.validate_adapter(&cand, scope.clone());
-        assert_eq!(val_env.status, Status::Ok);
-
-        let dry_env = engine.dry_run_adapter(
-            &cand,
-            scope.clone(),
-            &DryRunLayerOptions::default(),
-            &PolicyCaps::default(),
-            &ScanLimits::default(),
-        );
-        assert_eq!(dry_env.status, Status::Ok);
-        let dry_res = dry_env.result.unwrap();
-        let plan_id = dry_res.plan_id.expect("planId issued");
-
-        let prop_env = engine.propose_adapter_draft(&ProposeRequest {
-            api_version: 1,
-            scope: scope.clone(),
-            plan_id: plan_id.clone(),
-            config_digest: dry_res.config_digest.clone(),
-            base_revision: None,
-        });
-        assert_eq!(prop_env.status, Status::Ok);
-        assert_eq!(engine.pending_drafts().len(), 1);
-
-        let apply_without_approval = engine.apply_adapter(&ApplyRequest {
-            api_version: 1,
-            scope: scope.clone(),
-            plan_id: plan_id.clone(),
-            config_digest: dry_res.config_digest.clone(),
-            base_revision: None,
-            approval_token: "forged-token".into(),
-            operation_id: "op-apply-1".into(),
-        });
-        assert_eq!(apply_without_approval.status, Status::Blocked);
-
-        let token = engine.issue_human_approval_token(&plan_id, &scope).unwrap();
-        let req = ApplyRequest {
-            api_version: 1,
-            scope: scope.clone(),
-            plan_id,
-            config_digest: dry_res.config_digest,
-            base_revision: None,
-            approval_token: token,
-            operation_id: "op-apply-1".into(),
-        };
-        let applied = engine.apply_adapter(&req);
-        assert_eq!(applied.status, Status::Ok);
-        assert!(!applied.result.as_ref().unwrap().replayed);
-
-        let replayed = engine.apply_adapter(&req);
-        assert_eq!(replayed.status, Status::Ok);
-        assert!(replayed.result.as_ref().unwrap().replayed);
-        assert!(engine.active_adapters().contains_key("demo-cli"));
+        let reloaded = LoomEngine::open(&state_dir).unwrap();
+        assert!(reloaded.active_adapters().contains_key("demo-cli"));
+        assert!(reloaded.root_binding("agentdata").is_some());
     }
 }

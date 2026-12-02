@@ -4,7 +4,6 @@ import {
   Cpu,
   FolderGit2,
   GitFork,
-  HardDrive,
   LayoutDashboard,
   Moon,
   Network,
@@ -14,8 +13,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  Shield,
-  ShieldCheck,
   Sun,
   X
 } from "lucide-react";
@@ -48,7 +45,7 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: "workspaces",
-    label: "项目与资产环境",
+    label: "项目与环境同步",
     shortLabel: "项目",
     icon: <FolderGit2 className="h-4 w-4" />
   },
@@ -60,7 +57,7 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: "network",
-    label: "设备网络与管理",
+    label: "局域网设备互联",
     shortLabel: "设备",
     icon: <Network className="h-4 w-4" />
   },
@@ -87,7 +84,6 @@ export function AppShell({ children }: { children: ReactNode }) {
   const toasts = useConsoleStore((s) => s.toasts);
   const dismissToast = useConsoleStore((s) => s.dismissToast);
   const pushToast = useConsoleStore((s) => s.pushToast);
-  const openNetworkTab = useConsoleStore((s) => s.openNetworkTab);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const { data: health, refetch: refetchHealth } = useHealthQuery();
@@ -171,11 +167,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           {NAV_ITEMS.map((item) => {
             const active = activeModule === item.id;
             const badgeCount =
-              item.id === "conflicts"
-                ? overview?.activeForkCount ?? 0
-                : item.id === "adapters"
-                  ? overview?.pendingDraftCount ?? 0
-                  : 0;
+              item.id === "conflicts" ? overview?.activeForkCount ?? 0 : 0;
 
             return (
               <button
@@ -220,19 +212,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                   {resources ? `${resources.coreDaemonMiB.toFixed(1)} MiB` : "--"}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-[var(--loom-text-secondary)]">
-                <span className="flex items-center gap-1.5">
-                  <HardDrive className="h-3.5 w-3.5 text-[var(--loom-info)]" />
-                  Syncthing Sidecar
-                </span>
-                <span className="font-mono">
-                  {resources
-                    ? resources.sidecarRunning
-                      ? `${resources.sidecarMiB.toFixed(1)} MiB`
-                      : "未运行 · 0 MiB"
-                    : "--"}
-                </span>
-              </div>
               <div className="flex items-center justify-between border-t border-[var(--loom-border)] pt-1.5 text-[10px] text-[var(--loom-text-muted)]">
                 <span>派生索引 catalog.sqlite</span>
                 <span className="text-[var(--loom-success)]">
@@ -275,7 +254,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               {isDemo ? (
                 <div className="flex items-center gap-1.5">
                   <ToneBadge tone="warn" dot>
-                    离线预览模式
+                    本地演示模式
                   </ToneBadge>
                   <button
                     type="button"
@@ -291,24 +270,6 @@ export function AppShell({ children }: { children: ReactNode }) {
                   已连接本机 loom daemon
                 </ToneBadge>
               )}
-
-              <button
-                type="button"
-                onClick={() => openNetworkTab("admin")}
-                className="hidden cursor-pointer items-center gap-1.5 rounded-full border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-hover)] md:inline-flex"
-              >
-                {health?.adminUnlocked ? (
-                  <>
-                    <ShieldCheck className="h-3.5 w-3.5 text-[var(--loom-success)]" />
-                    <span>{health.adminTrustedKeychain ? "管理员已免登" : "管理员已解锁"}</span>
-                  </>
-                ) : (
-                  <>
-                    <Shield className="h-3.5 w-3.5 text-[var(--loom-warn)]" />
-                    <span>管理员已锁定</span>
-                  </>
-                )}
-              </button>
 
               <button
                 type="button"
@@ -328,7 +289,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <span>
                   <strong>本地演示模式（未连接 loom daemon）</strong>：当前展示全部为虚构合成数据（
                   <code className="font-mono">demo-app</code> /{" "}
-                  <code className="font-mono">alice-mac</code>），不读写任何本机真实数据或真实密钥。
+                  <code className="font-mono">alice-mac</code>），不读写任何本机真实数据。
                 </span>
               </div>
               <button
@@ -356,18 +317,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               ({resources ? `${resources.coreDaemonCpuPct.toFixed(1)}% CPU` : "--"})
             </span>
             <span>
-              Syncthing Sidecar:{" "}
-              <strong className="font-mono text-[var(--loom-text)]">
-                {resources
-                  ? resources.sidecarRunning
-                    ? `${resources.sidecarMiB.toFixed(1)} MiB`
-                    : "未运行 (0 MiB)"
-                  : "--"}
-              </strong>{" "}
-              ({resources?.sidecarRunning ? `${resources.sidecarCpuPct.toFixed(1)}% CPU` : "待机"})
-            </span>
-            <span>
-              管理台渲染窗口（瞬态）:{" "}
+              管理台窗口（瞬态）:{" "}
               <strong className="font-mono text-[var(--loom-text)]">
                 {resources ? `${Math.round(resources.webviewTransientMiB)} MiB` : "--"}
               </strong>
@@ -379,7 +329,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               {connectionMode === "tauri-ipc"
                 ? "Tauri 2 IPC"
                 : connectionMode === "daemon-http"
-                  ? "HTTP /api/v1 + WS"
+                  ? "LAN HTTP /api/v1 + WS"
                   : "本地演示回退"}
             </span>
           </div>

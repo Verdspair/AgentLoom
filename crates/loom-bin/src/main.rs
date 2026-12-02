@@ -1,7 +1,9 @@
 mod cli;
 mod daemon;
 mod mcp;
+mod state_io;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,14 +23,18 @@ enum Commands {
     Daemon {
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 18790)]
-        http_port: u16,
+        #[arg(long, default_value = "0.0.0.0:18790")]
+        bind: SocketAddr,
         #[arg(long)]
         enable_webui: bool,
         #[arg(long)]
         webui_dist: Option<PathBuf>,
         #[arg(long, default_value = "local-device")]
         device_name: String,
+        #[arg(long, default_value_t = 5)]
+        sync_interval_secs: u64,
+        #[arg(long)]
+        enable_mdns: bool,
     },
     Inspect {
         dir: PathBuf,
@@ -52,6 +58,10 @@ enum Commands {
     Sync {
         #[command(subcommand)]
         action: SyncAction,
+    },
+    Env {
+        #[command(subcommand)]
+        action: EnvAction,
     },
 }
 
@@ -105,6 +115,19 @@ enum SyncAction {
     },
 }
 
+#[derive(Subcommand)]
+enum EnvAction {
+    Diff {
+        dir: PathBuf,
+        #[arg(long, default_value = "default-workspace")]
+        workspace: String,
+        #[arg(long)]
+        source_fp: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn default_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -117,10 +140,12 @@ async fn main() -> ExitCode {
     match parsed.command {
         Commands::Daemon {
             data_dir,
-            http_port,
+            bind,
             enable_webui,
             webui_dist,
             device_name,
+            sync_interval_secs,
+            enable_mdns,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter("info")
@@ -133,9 +158,11 @@ async fn main() -> ExitCode {
             };
             let cfg = DaemonConfig {
                 data_dir: data_dir.unwrap_or_else(default_data_dir),
-                http_port,
+                bind_addr: bind,
                 webui_dist: dist,
                 device_name,
+                sync_interval_secs,
+                enable_mdns,
             };
             match daemon::run_daemon(cfg).await {
                 Ok(()) => ExitCode::SUCCESS,
@@ -197,6 +224,14 @@ async fn main() -> ExitCode {
             SyncAction::Diagnose { peer, .. } => {
                 ExitCode::from(cli::run_sync_diagnose(peer.as_deref()) as u8)
             }
+        },
+        Commands::Env { action } => match action {
+            EnvAction::Diff {
+                dir,
+                workspace,
+                source_fp,
+                ..
+            } => ExitCode::from(cli::run_env_diff(&workspace, &dir, source_fp.as_deref()) as u8),
         },
     }
 }

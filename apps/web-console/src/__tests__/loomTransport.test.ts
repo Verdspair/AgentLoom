@@ -5,11 +5,11 @@ interface RecordedCall {
   method: string;
   url: string;
   authorization: string | null;
-  operationId: string | null;
+  body: string | null;
 }
 
-describe("LoomTransport dual-mode routing and API contract", () => {
-  it("routes all daemon REST endpoints with Bearer token and operationId headers", async () => {
+describe("LoomTransport simplified zero-auth daemon REST contract", () => {
+  it("routes all daemon REST endpoints directly without Authorization headers", async () => {
     const calls: RecordedCall[] = [];
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -18,7 +18,7 @@ describe("LoomTransport dual-mode routing and API contract", () => {
         method: init?.method ?? "GET",
         url,
         authorization: headers.get("Authorization"),
-        operationId: headers.get("X-Operation-Id")
+        body: typeof init?.body === "string" ? init.body : null
       });
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
@@ -30,10 +30,14 @@ describe("LoomTransport dual-mode routing and API contract", () => {
       baseUrl: "http://127.0.0.1:18790",
       fetchFn: mockFetch
     });
-    transport.setSessionBearerToken("demo-session-token");
 
     await transport.getHealth();
     await transport.getOverview();
+    await transport.syncNow();
+    await transport.getPeers();
+    await transport.addPeer("http://198.51.100.22:18790", "alice-win");
+    await transport.removePeer("peer-1");
+    await transport.discoverLanPeers();
     await transport.getSessions({ deviceId: "dev_alice_mac", query: "demo" });
     await transport.getSessionHandoff("sess_demo_01");
     await transport.refineSession("sess_demo_01", {
@@ -42,55 +46,47 @@ describe("LoomTransport dual-mode routing and API contract", () => {
       previewText: "preview"
     });
     await transport.getAdapters();
+    await transport.saveAdapter("version: 1", "/Users/alice/.demo-agent");
     await transport.inspectAdapterDir("/Users/alice/.demo-agent");
     await transport.validateAdapter("version: 1", null);
     await transport.dryRunAdapter("version: 1", null);
-    await transport.applyAdapter({
-      planId: "plan_1",
-      configDigest: "sha256:abc",
-      baseRevision: null,
-      configYaml: "version: 1",
-      humanConfirmed: true,
-      operationId: "op_1"
-    });
-    await transport.approveAdapterDraft("draft_1");
     await transport.deleteAdapter("demo-cli");
     await transport.getWorkspaces();
-    await transport.updateWorkspaceMapping("demo-app", "dev_alice_mac", "/Users/alice/projects/demo-app");
+    await transport.updateWorkspaceMapping(
+      "demo-app",
+      "dev_alice_mac",
+      "/Users/alice/projects/demo-app"
+    );
+    await transport.updateWorkspaceSyncMode("demo-app", "diff_aware");
+    await transport.getWorkspaceEnvDiff("demo-app");
     await transport.prepareWorkspaceEnv("demo-app", "env_uv");
     await transport.getConflicts();
     await transport.resolveConflict("conf_1", "keep_both");
     await transport.restoreSnapshot("snap_1");
     await transport.updateRollbackRetention(12);
     await transport.executeCleanup(["clean_1"], true);
-    await transport.getNetworkAdmin();
-    await transport.diagnoseNetwork("dev_alice_win");
-    await transport.startPairing();
-    await transport.completePairing({
-      pairingCode: "AL-1234",
-      deviceName: "alice-node",
-      platform: "linux",
-      workspaceId: "demo-app",
-      role: "Member"
-    });
-    await transport.initAdminVault("passphrase-1234", true);
-    await transport.unlockAdminVault("passphrase-1234", true);
-    await transport.lockAdminVault();
-    await transport.updateDeviceRole("dev_alice_win", "demo-app", "Viewer");
-    await transport.revokeDevice("dev_alice_win");
-    await transport.updateDeviceEnvSecretAccess("dev_alice_win", "demo-app", true, ["DEMO_KEY"], "dev");
+    await transport.getNetwork();
+    await transport.diagnoseNetwork("http://198.51.100.22:18790");
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(32);
-    expect(calls.every((c) => c.authorization === "Bearer demo-session-token")).toBe(true);
-    expect(calls.find((c) => c.url.endsWith("/api/v1/health"))?.method).toBe("GET");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/sessions/sess_demo_01/refine"))?.method).toBe("POST");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/adapters/approve-draft"))?.method).toBe("POST");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/adapters/demo-cli"))?.method).toBe("DELETE");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/workspaces/demo-app/mapping"))?.method).toBe("PUT");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/rollback/retention"))?.method).toBe("PUT");
-    expect(calls.find((c) => c.url.endsWith("/api/v1/admin/devices/dev_alice_win/env-secret-access"))?.operationId).toBeTruthy();
+    expect(calls).toHaveLength(30);
+    expect(calls.every((c) => c.authorization === null)).toBe(true);
+    expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
+    expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();
+    expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "POST")).toBeTruthy();
+    expect(calls.find((c) => c.url.endsWith("/api/v1/peers/peer-1"))?.method).toBe("DELETE");
+    expect(calls.find((c) => c.url.endsWith("/api/v1/peers/discover"))?.method).toBe("POST");
+    expect(calls.find((c) => c.url.endsWith("/api/v1/adapters/save"))?.method).toBe("POST");
+    expect(calls.find((c) => c.url.endsWith("/api/v1/workspaces/demo-app/sync-mode"))?.method).toBe(
+      "PUT"
+    );
+    expect(calls.find((c) => c.url.endsWith("/api/v1/workspaces/demo-app/env-diff"))?.method).toBe(
+      "GET"
+    );
+    const diagCall = calls.find((c) => c.url.endsWith("/api/v1/network/diagnose"));
+    expect(diagCall?.method).toBe("POST");
+    expect(diagCall?.body).toBe(JSON.stringify({ target: "http://198.51.100.22:18790" }));
     expect(DAEMON_API_PATHS.eventsWs).toBe("/api/v1/events/ws");
   });
 

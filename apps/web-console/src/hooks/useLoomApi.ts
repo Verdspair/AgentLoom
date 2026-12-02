@@ -3,21 +3,22 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
-  ApplyAdapterRequest,
   LoomEventFrame,
   RefineSessionRequest,
   SettingsResponse,
-  WorkspaceRole
+  WorkspaceSyncMode
 } from "../types/loom";
 
 export const queryKeys = {
   health: ["loom", "health"] as const,
   overview: ["loom", "overview"] as const,
+  peers: ["loom", "peers"] as const,
   sessions: (filters: { deviceId?: string; adapterId?: string; query?: string }) =>
     ["loom", "sessions", filters] as const,
   handoff: (sessionId: string) => ["loom", "handoff", sessionId] as const,
   adapters: ["loom", "adapters"] as const,
   workspaces: ["loom", "workspaces"] as const,
+  workspaceEnvDiff: (workspaceId: string) => ["loom", "workspace-env-diff", workspaceId] as const,
   conflicts: ["loom", "conflicts"] as const,
   network: ["loom", "network"] as const,
   settings: ["loom", "settings"] as const
@@ -56,6 +57,8 @@ export function useDaemonLifecycle() {
         void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
         void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
         void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       }
       if (categories.has("conflict.events")) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.conflicts });
@@ -65,13 +68,10 @@ export function useDaemonLifecycle() {
         void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
         void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       }
-      if (categories.has("admin.policy")) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.network });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.health });
-      }
       if (categories.has("system.resources")) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.health });
         void queryClient.invalidateQueries({ queryKey: queryKeys.settings });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       }
     };
 
@@ -118,6 +118,58 @@ export function useOverviewQuery() {
   });
 }
 
+export function useSyncNowMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => loomTransport.syncNow(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+    }
+  });
+}
+
+export function usePeersQuery() {
+  return useQuery({
+    queryKey: queryKeys.peers,
+    queryFn: () => loomTransport.getPeers()
+  });
+}
+
+export function useAddPeerMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ baseUrl, name }: { baseUrl: string; name?: string }) =>
+      loomTransport.addPeer(baseUrl, name),
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.peers, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+    }
+  });
+}
+
+export function useRemovePeerMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => loomTransport.removePeer(id),
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.peers, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+    }
+  });
+}
+
+export function useDiscoverLanPeersMutation() {
+  return useMutation({
+    mutationFn: () => loomTransport.discoverLanPeers()
+  });
+}
+
 export function useSessionsQuery(filters: {
   deviceId?: string;
   adapterId?: string;
@@ -152,6 +204,23 @@ export function useAdaptersQuery() {
   });
 }
 
+export function useSaveAdapterMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      configYaml,
+      agentDataDir
+    }: {
+      configYaml: string;
+      agentDataDir?: string;
+    }) => loomTransport.saveAdapter(configYaml, agentDataDir),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+    }
+  });
+}
+
 export function useInspectAdapterMutation() {
   return useMutation({
     mutationFn: (directoryPath: string) => loomTransport.inspectAdapterDir(directoryPath)
@@ -179,28 +248,6 @@ export function useDryRunAdapterMutation() {
       configYaml: string;
       baseRevision: string | null;
     }) => loomTransport.dryRunAdapter(configYaml, baseRevision)
-  });
-}
-
-export function useApplyAdapterMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (req: ApplyAdapterRequest) => loomTransport.applyAdapter(req),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
-    }
-  });
-}
-
-export function useApproveDraftMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (draftId: string) => loomTransport.approveAdapterDraft(draftId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
-    }
   });
 }
 
@@ -237,6 +284,28 @@ export function useUpdateWorkspaceMappingMutation() {
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.workspaces, data);
     }
+  });
+}
+
+export function useUpdateWorkspaceSyncModeMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      workspaceId,
+      syncMode
+    }: {
+      workspaceId: string;
+      syncMode: WorkspaceSyncMode;
+    }) => loomTransport.updateWorkspaceSyncMode(workspaceId, syncMode),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+    }
+  });
+}
+
+export function useWorkspaceEnvDiffMutation() {
+  return useMutation({
+    mutationFn: (workspaceId: string) => loomTransport.getWorkspaceEnvDiff(workspaceId)
   });
 }
 
@@ -315,137 +384,17 @@ export function useExecuteCleanupMutation() {
   });
 }
 
-export function useNetworkAdminQuery() {
+export function useNetworkQuery() {
   return useQuery({
     queryKey: queryKeys.network,
-    queryFn: () => loomTransport.getNetworkAdmin()
+    queryFn: () => loomTransport.getNetwork()
   });
 }
 
 export function useDiagnoseNetworkMutation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (targetDeviceId: string) => loomTransport.diagnoseNetwork(targetDeviceId),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-    }
-  });
-}
-
-export function useStartPairingMutation() {
-  return useMutation({
-    mutationFn: () => loomTransport.startPairing()
-  });
-}
-
-export function useCompletePairingMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (req: {
-      pairingCode: string;
-      deviceName: string;
-      platform: "macos" | "windows" | "linux" | "android-apk" | "android-termux";
-      workspaceId: string;
-      role: WorkspaceRole;
-    }) => loomTransport.completePairing(req),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
-    }
-  });
-}
-
-export function useInitAdminVaultMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      passphrase,
-      trustLocalDevice
-    }: {
-      passphrase: string;
-      trustLocalDevice: boolean;
-    }) => loomTransport.initAdminVault(passphrase, trustLocalDevice),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.health });
-    }
-  });
-}
-
-export function useUnlockAdminVaultMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      passphrase,
-      trustLocalDevice
-    }: {
-      passphrase: string;
-      trustLocalDevice: boolean;
-    }) => loomTransport.unlockAdminVault(passphrase, trustLocalDevice),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.health });
-    }
-  });
-}
-
-export function useLockAdminVaultMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => loomTransport.lockAdminVault(),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.health });
-    }
-  });
-}
-
-export function useUpdateDeviceRoleMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      deviceId,
-      workspaceId,
-      role
-    }: {
-      deviceId: string;
-      workspaceId: string;
-      role: WorkspaceRole;
-    }) => loomTransport.updateDeviceRole(deviceId, workspaceId, role),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-    }
-  });
-}
-
-export function useRevokeDeviceMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (deviceId: string) => loomTransport.revokeDevice(deviceId),
-    onSuccess: (data) => {
-      queryClient.setQueryData(queryKeys.network, data);
-      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
-    }
-  });
-}
-
-export function useUpdateDeviceEnvSecretMutation() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      deviceId,
-      workspaceId,
-      enabled,
-      allowedKeys,
-      purpose
-    }: {
-      deviceId: string;
-      workspaceId: string;
-      enabled: boolean;
-      allowedKeys: string[];
-      purpose: string;
-    }) =>
-      loomTransport.updateDeviceEnvSecretAccess(deviceId, workspaceId, enabled, allowedKeys, purpose),
+    mutationFn: (target: string) => loomTransport.diagnoseNetwork(target),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.network, data);
     }

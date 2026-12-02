@@ -1,5 +1,4 @@
 use std::io::{self, Read};
-use std::net::SocketAddr;
 use std::path::Path;
 
 use loom_adapter::{
@@ -9,10 +8,8 @@ use loom_adapter::{
     validate_candidate,
 };
 use loom_core::engine::{DryRunLayerOptions, LoomEngine};
-use loom_net::diagnostics::{
-    CandidateObservation, DataPlaneObservation, DnsObservation, FakeIpCidr, NetworkDiagnostics,
-    NetworkObservations, PolicyObservation, RouteObservation, TcpObservation, TlsObservation,
-};
+use loom_core::env_coord::{EnvCoordinator, WorkspaceEnvFingerprint};
+use loom_net::diagnostics::diagnose_peer;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -64,9 +61,9 @@ pub fn run_adapter_schema() -> i32 {
 pub fn run_adapter_validate(workspace: Option<&str>, device: Option<&str>) -> i32 {
     let candidate: Candidate = match read_stdin_json(Operation::Validate) {
         Ok(c) => c,
-        Err(line_and_code) => {
-            println!("{}", line_and_code.0);
-            return line_and_code.1;
+        Err((line, code)) => {
+            println!("{line}");
+            return code;
         }
     };
     let scope = Scope {
@@ -146,17 +143,13 @@ pub fn run_sync_status(data_dir: &Path) -> i32 {
     match LoomEngine::open(data_dir) {
         Ok(engine) => {
             let snapshots = engine.rollback.list_snapshots(None).unwrap_or_default();
-            let pending_commits = engine
-                .rollback
-                .recover_pending_commits()
-                .unwrap_or_default();
+            let outbox = engine.store.list_outbox_ids().unwrap_or_default();
             let out = json!({
                 "apiVersion": 1,
                 "status": "ok",
                 "activeAdapters": engine.active_adapters().len(),
-                "pendingDrafts": engine.pending_drafts().len(),
+                "outboxBundles": outbox.len(),
                 "rollbackSnapshots": snapshots.len(),
-                "pendingJournalCommits": pending_commits.len(),
                 "latestEventSeq": engine.event_bus.latest_seq(),
             });
             println!("{}", serde_json::to_string(&out).unwrap_or_default());
@@ -175,42 +168,43 @@ pub fn run_sync_status(data_dir: &Path) -> i32 {
 }
 
 pub fn run_sync_diagnose(peer_addr: Option<&str>) -> i32 {
-    let diag = NetworkDiagnostics::new([FakeIpCidr::default()]);
-    let parsed: Option<SocketAddr> = peer_addr.and_then(|s| s.parse().ok());
-    let observations = match parsed {
-        Some(addr) => {
-            let tcp_ok =
-                std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600))
-                    .is_ok();
-            NetworkObservations {
-                policy: PolicyObservation::Allowed,
-                candidate: CandidateObservation::Static(addr),
-                dns: DnsObservation::LiteralAddress,
-                route: RouteObservation::Permitted {
-                    destination: addr,
-                    source: addr.ip(),
-                },
-                tcp: if tcp_ok {
-                    TcpObservation::Connected
-                } else {
-                    TcpObservation::Refused
-                },
-                tls: TlsObservation::NotObserved,
-                data_plane: DataPlaneObservation::NotObserved,
-            }
-        }
-        None => NetworkObservations {
-            policy: PolicyObservation::Allowed,
-            candidate: CandidateObservation::NotFound,
-            dns: DnsObservation::NotObserved,
-            route: RouteObservation::NotObserved,
-            tcp: TcpObservation::NotObserved,
-            tls: TlsObservation::NotObserved,
-            data_plane: DataPlaneObservation::NotObserved,
-        },
-    };
-    let report = diag.evaluate(&observations);
+    let target = peer_addr.unwrap_or("127.0.0.1:18790");
+    let report = diagnose_peer(target);
     println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    0
+}
+
+pub fn run_env_diff(
+    workspace_id: &str,
+    workspace_dir: &Path,
+    source_fingerprint_path: Option<&Path>,
+) -> i32 {
+    let local_fp = match EnvCoordinator::fingerprint_workspace(workspace_id, workspace_dir) {
+        Ok(fp) => fp,
+        Err(err) => {
+            let out = json!({
+                "apiVersion": 1,
+                "status": "unavailable",
+                "error": err.to_string(),
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            return 4;
+        }
+    };
+    let plan = EnvCoordinator::build_env_plan(&local_fp, false);
+    let delta = source_fingerprint_path.and_then(|p| {
+        let bytes = std::fs::read(p).ok()?;
+        let src: WorkspaceEnvFingerprint = serde_json::from_slice(&bytes).ok()?;
+        Some(EnvCoordinator::diff_fingerprints(&src, &local_fp))
+    });
+    let out = json!({
+        "apiVersion": 1,
+        "status": "ok",
+        "localFingerprint": local_fp,
+        "delta": delta,
+        "plan": plan,
+    });
+    println!("{}", serde_json::to_string(&out).unwrap_or_default());
     0
 }
 

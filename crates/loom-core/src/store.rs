@@ -4,16 +4,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use loom_crypto::device::{DeviceIdentity, verify_signature};
-use loom_crypto::envelope::{EpochKey, ObjectDescriptor, WorkspaceObjectEnvelope};
-use loom_crypto::policy::PolicyStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
-
-const EVENT_SIG_DOMAIN: &[u8] = b"agentloom/workspace-event/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,58 +20,41 @@ pub enum CaptureQuality {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkspaceEventBody {
-    pub protocol_version: u16,
+pub struct WorkspaceEvent {
     pub workspace_id: String,
     pub origin_device: String,
     pub origin_seq: u64,
-    pub prev_origin_digest: Option<String>,
     pub causal_parents: Vec<String>,
     pub refs: Vec<String>,
-    pub policy_head: String,
-    pub epoch: u64,
     pub event_type: String,
+    pub digest: String,
     pub recorded_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceEvent {
-    pub body: WorkspaceEventBody,
-    pub digest: String,
-    pub signature: Vec<u8>,
-}
-
 impl WorkspaceEvent {
-    pub fn sign(body: WorkspaceEventBody, signer: &DeviceIdentity) -> Result<Self> {
-        let canonical = serde_jcs::to_vec(&body)
+    pub fn create(
+        workspace_id: impl Into<String>,
+        origin_device: impl Into<String>,
+        origin_seq: u64,
+        causal_parents: Vec<String>,
+        refs: Vec<String>,
+        event_type: impl Into<String>,
+    ) -> Result<Self> {
+        let recorded_at = Utc::now();
+        let mut evt = Self {
+            workspace_id: workspace_id.into(),
+            origin_device: origin_device.into(),
+            origin_seq,
+            causal_parents,
+            refs,
+            event_type: event_type.into(),
+            digest: String::new(),
+            recorded_at,
+        };
+        let bytes = serde_jcs::to_vec(&evt)
             .map_err(|err| CoreError::InvalidInput(format!("event jcs failed: {err}")))?;
-        let digest = sha256_prefixed(&canonical);
-        let mut msg = Vec::with_capacity(EVENT_SIG_DOMAIN.len() + canonical.len());
-        msg.extend_from_slice(EVENT_SIG_DOMAIN);
-        msg.extend_from_slice(&canonical);
-        let signature = signer.sign(&msg);
-        Ok(Self {
-            body,
-            digest,
-            signature,
-        })
-    }
-
-    pub fn verify(&self, public_sign_key: &[u8; 32]) -> Result<()> {
-        let canonical = serde_jcs::to_vec(&self.body)
-            .map_err(|err| CoreError::InvalidInput(format!("event jcs failed: {err}")))?;
-        let expected_digest = sha256_prefixed(&canonical);
-        if self.digest != expected_digest {
-            return Err(CoreError::Conflict(
-                "workspace event digest mismatch".into(),
-            ));
-        }
-        let mut msg = Vec::with_capacity(EVENT_SIG_DOMAIN.len() + canonical.len());
-        msg.extend_from_slice(EVENT_SIG_DOMAIN);
-        msg.extend_from_slice(&canonical);
-        verify_signature(public_sign_key, &msg, &self.signature)?;
-        Ok(())
+        evt.digest = sha256_prefixed(&bytes);
+        Ok(evt)
     }
 }
 
@@ -105,19 +83,10 @@ pub struct SyncWatermark {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GapRequest {
-    pub workspace_id: String,
-    pub missing_ranges: Vec<(String, u64, u64)>,
-    pub missing_objects: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Tombstone {
     pub tombstone_id: String,
     pub workspace_id: String,
     pub target_digest: String,
-    pub issued_by: String,
     pub reason: String,
     pub issued_at: DateTime<Utc>,
 }
@@ -135,7 +104,6 @@ impl AuthorityStore {
             "outbox",
             "inbox",
             "tombstones",
-            "quarantine",
         ] {
             fs::create_dir_all(root.join(sub))?;
         }
@@ -198,9 +166,9 @@ impl AuthorityStore {
         let events_dir = self.root.join("events");
         let slot_name = format!(
             "{}__{}__{:020}.json",
-            safe_filename(&event.body.workspace_id),
-            safe_filename(&event.body.origin_device),
-            event.body.origin_seq
+            safe_filename(&event.workspace_id),
+            safe_filename(&event.origin_device),
+            event.origin_seq
         );
         let slot_path = events_dir.join(&slot_name);
         let bytes = serde_jcs::to_vec(event)
@@ -210,16 +178,9 @@ impl AuthorityStore {
             if existing.digest == event.digest {
                 return Ok(false);
             }
-            let q_name = format!(
-                "equivocation__{}__{}.json",
-                safe_filename(&slot_name),
-                Uuid::new_v4()
-            );
-            let q_path = self.root.join("quarantine").join(q_name);
-            write_immutable_file(&self.root.join("quarantine"), &q_path, &bytes)?;
             return Err(CoreError::Conflict(format!(
-                "equivocation for origin {} seq {}",
-                event.body.origin_device, event.body.origin_seq
+                "conflicting event for {} seq {}",
+                event.origin_device, event.origin_seq
             )));
         }
         write_immutable_file(&events_dir, &slot_path, &bytes)?;
@@ -229,21 +190,19 @@ impl AuthorityStore {
     pub fn list_events(&self, workspace_id: &str) -> Result<Vec<WorkspaceEvent>> {
         let mut out = Vec::new();
         for entry in fs::read_dir(self.root.join("events"))? {
-            let entry = entry?;
-            let path = entry.path();
+            let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
             let evt: WorkspaceEvent = serde_json::from_slice(&fs::read(&path)?)?;
-            if evt.body.workspace_id == workspace_id {
+            if evt.workspace_id == workspace_id {
                 out.push(evt);
             }
         }
         out.sort_by(|a, b| {
-            a.body
-                .origin_device
-                .cmp(&b.body.origin_device)
-                .then_with(|| a.body.origin_seq.cmp(&b.body.origin_seq))
+            a.origin_device
+                .cmp(&b.origin_device)
+                .then_with(|| a.origin_seq.cmp(&b.origin_seq))
         });
         Ok(out)
     }
@@ -278,44 +237,42 @@ impl AuthorityStore {
         Ok(())
     }
 
-    pub fn publish_encrypted_outbox(
-        &self,
-        policy: &PolicyStore,
-        workspace_id: &str,
-        issuer: &DeviceIdentity,
-        epoch_key: &EpochKey,
-        descriptor: ObjectDescriptor,
-        plaintext: &[u8],
-    ) -> Result<(String, PathBuf)> {
-        let env = WorkspaceObjectEnvelope::seal(
-            policy,
-            workspace_id,
-            issuer,
-            epoch_key,
-            descriptor,
-            plaintext,
-        )?;
-        let cbor = env.to_cbor()?;
-        let opaque_id = hex::encode(env.object_id()?);
+    pub fn write_outbox_bundle(&self, bundle_id: &str, bytes: &[u8]) -> Result<PathBuf> {
         let dir = self.outbox_dir();
-        let path = dir.join(format!("{opaque_id}.loomobj"));
-        write_immutable_file(&dir, &path, &cbor)?;
-        Ok((format!("sha256:{opaque_id}"), path))
+        let path = dir.join(format!("{}.loom.json", safe_filename(bundle_id)));
+        write_immutable_file(&dir, &path, bytes)?;
+        Ok(path)
     }
 
-    pub fn ingest_encrypted_inbox(
-        &self,
-        envelope_path: &Path,
-        policy: &PolicyStore,
-        workspace_id: &str,
-        reader: &DeviceIdentity,
-        epoch_key: &EpochKey,
-    ) -> Result<(String, Vec<u8>)> {
-        let raw = fs::read(envelope_path)?;
-        let env = WorkspaceObjectEnvelope::from_cbor(&raw)?;
-        let plaintext = env.open(policy, workspace_id, reader, epoch_key)?;
-        let obj_digest = self.put_object(plaintext.as_slice())?;
-        Ok((obj_digest, plaintext.to_vec()))
+    pub fn write_inbox_bundle(&self, bundle_id: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let dir = self.inbox_dir();
+        let path = dir.join(format!("{}.loom.json", safe_filename(bundle_id)));
+        write_immutable_file(&dir, &path, bytes)?;
+        Ok(path)
+    }
+
+    pub fn list_outbox_ids(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(self.outbox_dir())? {
+            let path = entry?.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(stem) = name.strip_suffix(".loom.json")
+            {
+                ids.push(stem.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub fn read_outbox_bundle(&self, bundle_id: &str) -> Result<Vec<u8>> {
+        let path = self
+            .outbox_dir()
+            .join(format!("{}.loom.json", safe_filename(bundle_id)));
+        if !path.exists() {
+            return Err(CoreError::NotFound(format!("bundle {bundle_id} not found")));
+        }
+        Ok(fs::read(path)?)
     }
 
     pub fn watermark(&self, workspace_id: &str) -> Result<SyncWatermark> {
@@ -324,44 +281,15 @@ impl AuthorityStore {
         let mut known_digests = BTreeSet::new();
         for evt in events {
             known_digests.insert(evt.digest);
-            let entry = origin_high_water.entry(evt.body.origin_device).or_insert(0);
-            if evt.body.origin_seq > *entry {
-                *entry = evt.body.origin_seq;
+            let entry = origin_high_water.entry(evt.origin_device).or_insert(0);
+            if evt.origin_seq > *entry {
+                *entry = evt.origin_seq;
             }
         }
         Ok(SyncWatermark {
             workspace_id: workspace_id.to_string(),
             origin_high_water,
             known_digests,
-        })
-    }
-
-    pub fn compute_missing_gaps(
-        &self,
-        local: &SyncWatermark,
-        remote: &SyncWatermark,
-    ) -> Result<GapRequest> {
-        if local.workspace_id != remote.workspace_id {
-            return Err(CoreError::InvalidInput(
-                "workspace mismatch in gap check".into(),
-            ));
-        }
-        let mut missing_ranges = Vec::new();
-        for (origin, &remote_seq) in &remote.origin_high_water {
-            let local_seq = local.origin_high_water.get(origin).copied().unwrap_or(0);
-            if remote_seq > local_seq {
-                missing_ranges.push((origin.clone(), local_seq + 1, remote_seq));
-            }
-        }
-        let missing_objects: Vec<String> = remote
-            .known_digests
-            .difference(&local.known_digests)
-            .cloned()
-            .collect();
-        Ok(GapRequest {
-            workspace_id: local.workspace_id.clone(),
-            missing_ranges,
-            missing_objects,
         })
     }
 
@@ -457,153 +385,41 @@ fn sync_parent_dir(_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_crypto::admin::AdminRoot;
-    use loom_crypto::policy::{
-        AdminPolicy, DevicePolicyRecord, DeviceRole, EnrollmentProof, PolicyAnchor,
-        PolicyHighWatermark, PolicyStore, RecoveryConfiguration, SignedPolicy,
-        TrustedPolicyHighWatermark, VaultPolicyRecord, WorkspacePolicyRecord, WorkspaceRole,
-    };
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Default)]
-    struct MemWatermark(Mutex<Option<PolicyHighWatermark>>);
-
-    impl TrustedPolicyHighWatermark for MemWatermark {
-        fn read(&self, _anchor: &PolicyAnchor) -> loom_crypto::Result<Option<PolicyHighWatermark>> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-
-        fn compare_and_set(
-            &self,
-            _anchor: &PolicyAnchor,
-            expected: Option<&PolicyHighWatermark>,
-            next: &PolicyHighWatermark,
-        ) -> loom_crypto::Result<()> {
-            let mut guard = self.0.lock().unwrap();
-            if guard.as_ref() != expected {
-                return Err(loom_crypto::CryptoError::Rollback);
-            }
-            *guard = Some(next.clone());
-            Ok(())
-        }
-    }
 
     #[test]
-    fn puts_verifies_detects_equivocation_and_checks_closure() {
+    fn puts_verifies_detects_conflict_and_writes_bundles() {
         let tmp = tempfile::tempdir().unwrap();
         let store = AuthorityStore::open(tmp.path()).unwrap();
         let d1 = store.put_object(b"immutable payload").unwrap();
-        let d1_again = store.put_object(b"immutable payload").unwrap();
-        assert_eq!(d1, d1_again);
+        assert_eq!(store.put_object(b"immutable payload").unwrap(), d1);
         assert_eq!(store.get_object(&d1).unwrap(), b"immutable payload");
 
-        let dev = DeviceIdentity::generate().unwrap();
-        let body = WorkspaceEventBody {
-            protocol_version: 1,
-            workspace_id: "demo-app".into(),
-            origin_device: dev.id().as_str().to_string(),
-            origin_seq: 1,
-            prev_origin_digest: None,
-            causal_parents: vec![],
-            refs: vec![d1.clone()],
-            policy_head: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-                .into(),
-            epoch: 1,
-            event_type: "capture".into(),
-            recorded_at: Utc::now(),
-        };
-        let ev1 = WorkspaceEvent::sign(body.clone(), &dev).unwrap();
-        ev1.verify(&dev.public_keys().sign_pub).unwrap();
+        let ev1 = WorkspaceEvent::create(
+            "demo-app",
+            "alice-mac",
+            1,
+            vec![],
+            vec![d1.clone()],
+            "capture",
+        )
+        .unwrap();
         assert!(store.append_event(&ev1).unwrap());
         assert!(!store.append_event(&ev1).unwrap());
 
-        let mut conflicting_body = body;
-        conflicting_body.event_type = "tampered".into();
-        let ev_bad = WorkspaceEvent::sign(conflicting_body, &dev).unwrap();
+        let mut bad = ev1.clone();
+        bad.digest = sha256_prefixed(b"different");
         assert!(matches!(
-            store.append_event(&ev_bad),
+            store.append_event(&bad),
             Err(CoreError::Conflict(_))
         ));
 
-        let manifest = CheckpointManifest {
-            checkpoint_ref: "cp-1".into(),
-            workspace_id: "demo-app".into(),
-            parent_checkpoints: vec![],
-            branch_id: "main".into(),
-            capture_quality: CaptureQuality::Sealed,
-            session_frontier: vec![ev1.digest.clone()],
-            required_refs: vec![d1.clone()],
-            optional_refs: vec![],
-            env_fingerprint_ref: None,
-            created_at: Utc::now(),
-        };
-        store.verify_closure(&manifest).unwrap();
-        store.put_manifest(&manifest).unwrap();
-    }
-
-    #[test]
-    fn roundtrips_encrypted_outbox_to_inbox_with_policy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store_a = AuthorityStore::open(&tmp.path().join("node-a")).unwrap();
-        let store_b = AuthorityStore::open(&tmp.path().join("node-b")).unwrap();
-
-        let root = AdminRoot::from_entropy(&[19u8; 32]).unwrap();
-        let dev_a = DeviceIdentity::generate().unwrap();
-        let epoch_key = EpochKey::generate().unwrap();
-        let mut pol = AdminPolicy::genesis(
-            "dom-demo",
-            &root,
-            VaultPolicyRecord {
-                revision: 1,
-                digest: [7u8; 32],
-            },
-        );
-        pol.recovery_signers = RecoveryConfiguration::default();
-        pol.devices.insert(
-            dev_a.id().clone(),
-            DevicePolicyRecord::new(&dev_a, DeviceRole::Admin),
-        );
-        let mut ws_members = BTreeMap::new();
-        ws_members.insert(dev_a.id().clone(), WorkspaceRole::Owner);
-        pol.workspaces.insert(
-            "demo-app".into(),
-            WorkspacePolicyRecord {
-                epoch: 1,
-                key_commitment: epoch_key.commitment(),
-                acceptance_cutoff: None,
-                frozen: false,
-                members: ws_members,
-            },
-        );
-        let mut enrollments = BTreeMap::new();
-        enrollments.insert(
-            dev_a.id().clone(),
-            EnrollmentProof::issue("dom-demo", [0u8; 32], &dev_a, DeviceRole::Admin).unwrap(),
-        );
-        let signed = SignedPolicy::sign_genesis(pol, enrollments, &root).unwrap();
-        let anchor = PolicyAnchor::new("dom-demo", signed.digest().unwrap());
-        let wm = Arc::new(MemWatermark::default());
-        let policy =
-            PolicyStore::initialize(tmp.path().join("policy-a.cbor"), anchor, signed, wm).unwrap();
-
-        let desc = ObjectDescriptor {
-            kind: "uhl_batch".into(),
-            schema_version: 1,
-            causal_parents: vec![],
-        };
-        let (_opaque_id, out_path) = store_a
-            .publish_encrypted_outbox(
-                &policy,
-                "demo-app",
-                &dev_a,
-                &epoch_key,
-                desc,
-                b"secret synced progress",
-            )
+        store
+            .write_outbox_bundle("bundle-1", b"{\"ok\":true}")
             .unwrap();
-        let (_plain_digest, plain) = store_b
-            .ingest_encrypted_inbox(&out_path, &policy, "demo-app", &dev_a, &epoch_key)
-            .unwrap();
-        assert_eq!(plain, b"secret synced progress");
+        assert_eq!(store.list_outbox_ids().unwrap(), vec!["bundle-1"]);
+        assert_eq!(
+            store.read_outbox_bundle("bundle-1").unwrap(),
+            b"{\"ok\":true}"
+        );
     }
 }

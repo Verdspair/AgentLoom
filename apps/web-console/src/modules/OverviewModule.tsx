@@ -6,6 +6,7 @@ import {
   GitFork,
   Laptop,
   Play,
+  RefreshCw,
   RotateCcw,
   Search,
   Smartphone,
@@ -28,11 +29,12 @@ import {
   useRestoreSnapshotMutation,
   useSessionHandoffQuery,
   useSessionsQuery,
-  useSettingsQuery
+  useSettingsQuery,
+  useSyncNowMutation
 } from "../hooks/useLoomApi";
 import { formatRelativeIso } from "../lib/format";
 import { useConsoleStore } from "../store/consoleStore";
-import type { RefineSessionResponse, SessionRecord } from "../types/loom";
+import type { RefineSessionResponse, SessionRecord, SyncNowResponse } from "../types/loom";
 
 export function OverviewModule() {
   const globalQuery = useConsoleStore((s) => s.globalQuery);
@@ -45,6 +47,7 @@ export function OverviewModule() {
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   const [adapterFilter, setAdapterFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [lastSyncResult, setLastSyncResult] = useState<SyncNowResponse | null>(null);
 
   const [handoffSession, setHandoffSession] = useState<SessionRecord | null>(null);
   const [handoffFormat, setHandoffFormat] = useState<"markdown" | "json">("markdown");
@@ -67,6 +70,7 @@ export function OverviewModule() {
   const activeSessionForHandoff = handoffSession?.id ?? refineSession?.id ?? null;
   const { data: handoffData } = useSessionHandoffQuery(activeSessionForHandoff);
 
+  const syncNowMutation = useSyncNowMutation();
   const refineMutation = useRefineSessionMutation();
   const restoreMutation = useRestoreSnapshotMutation();
 
@@ -96,6 +100,24 @@ export function OverviewModule() {
     return base.filter((item) => item.status === statusFilter);
   }, [allSessions, filteredSessions, statusFilter]);
 
+  const handleSyncNow = async () => {
+    try {
+      const res = await syncNowMutation.mutateAsync();
+      setLastSyncResult(res);
+      pushToast({
+        tone: "success",
+        title: "局域网同步已完成",
+        detail: `采集 ${res.capturedRecords} 条记录 · 推送 ${res.pushedBundles} 包 · 拉取 ${res.pulledBundles} 包`
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "立即同步失败",
+        detail: err instanceof Error ? err.message : "请检查局域网设备连通状态"
+      });
+    }
+  };
+
   const handleRunRefine = async () => {
     if (!refineSession || !handoffData) {
       return;
@@ -118,7 +140,7 @@ export function OverviewModule() {
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "润色请求被拦截",
+        title: "润色请求失败",
         detail: err instanceof Error ? err.message : "请先勾选确认脱敏投影预览"
       });
     }
@@ -153,20 +175,43 @@ export function OverviewModule() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight sm:text-xl">全网总控台</h1>
           <p className="text-xs text-[var(--loom-text-muted)]">
-            按「设备 × Agent × 会话」一屏总览最新进度，默认静默执行安全写入与写前快照。
+            按「设备 × Agent × 会话」一屏总览最新进度，直接局域网互连并一键同步。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <ActionButton
+            variant="primary"
+            disabled={syncNowMutation.isPending}
+            onClick={() => void handleSyncNow()}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
+            <span>{syncNowMutation.isPending ? "同步中..." : "立即同步"}</span>
+          </ActionButton>
           <ActionButton variant="secondary" onClick={() => setPrepareHandoffOpen(true)}>
             <Laptop className="h-3.5 w-3.5" />
             <span>准备换机</span>
           </ActionButton>
-          <ActionButton variant="primary" onClick={() => setActiveModule("adapters")}>
+          <ActionButton variant="secondary" onClick={() => setActiveModule("adapters")}>
             <SquareTerminal className="h-3.5 w-3.5" />
             <span>接入新 Agent</span>
           </ActionButton>
         </div>
       </div>
+
+      {lastSyncResult && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--loom-success)]/30 bg-[var(--loom-success-soft)] px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-3 text-[var(--loom-success)]">
+            <span className="font-semibold">最近一次立即同步结果</span>
+            <span className="font-mono text-[var(--loom-text)]">
+              采集 {lastSyncResult.capturedRecords} 条 · 推送 {lastSyncResult.pushedBundles} 包 · 拉取{" "}
+              {lastSyncResult.pulledBundles} 包
+            </span>
+          </div>
+          <span className="text-[11px] text-[var(--loom-text-muted)]">
+            {formatRelativeIso(lastSyncResult.observedAt)}
+          </span>
+        </div>
+      )}
 
       {pendingQueue.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--loom-info)]/30 bg-[var(--loom-info-soft)] px-4 py-3 text-xs">
@@ -200,7 +245,7 @@ export function OverviewModule() {
                 存在 {overview?.activeForkCount} 处离线并发分叉（FORKED）待查看
               </div>
               <div className="mt-0.5 text-[var(--loom-text-secondary)]">
-                离线并行修改已完整保留双分叉，绝不按墙钟时间静默覆盖；随时可进入双轨对比裁决。
+                离线并行修改已完整保留双分叉，绝不静默覆盖；随时可进入双轨对比裁决。
               </div>
             </div>
           </div>
@@ -271,14 +316,14 @@ export function OverviewModule() {
                 <option value="ready">就绪</option>
                 <option value="queued_apply">待退出自动应用</option>
                 <option value="forked">离线分叉</option>
-                <option value="blocked">待补齐闭包</option>
+                <option value="blocked">待补齐同步</option>
               </select>
             </div>
 
             <div className="space-y-3">
               {visibleSessions.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-[var(--loom-border)] p-8 text-center text-xs text-[var(--loom-text-muted)]">
-                  未匹配到符合当前三维筛选条件的会话。
+                  未匹配到符合当前筛选条件的会话。
                 </div>
               ) : (
                 visibleSessions.map((session) => (
@@ -404,11 +449,11 @@ export function OverviewModule() {
 
         <div className="space-y-4 xl:col-span-4">
           <PanelCard
-            title="局域网网格速览"
-            subtitle="默认纯 LAN 直连，不依赖公网账号或中心服务器"
+            title="局域网互联速览"
+            subtitle="零账号零密码，安装后直接添加局域网设备互相同步"
             actions={
-              <ActionButton size="sm" variant="ghost" onClick={() => openNetworkTab("topology")}>
-                <span>拓扑画布</span>
+              <ActionButton size="sm" variant="ghost" onClick={() => openNetworkTab("peers")}>
+                <span>局域网互联台</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </ActionButton>
             }
@@ -425,9 +470,9 @@ export function OverviewModule() {
                 </div>
               </div>
               <div className="loom-surface-subtle rounded-xl p-3">
-                <div className="text-[11px] text-[var(--loom-text-muted)]">待审配置草案</div>
+                <div className="text-[11px] text-[var(--loom-text-muted)]">待裁决分叉</div>
                 <div className="mt-1 text-xl font-semibold">
-                  {overview?.pendingDraftCount ?? 0}
+                  {overview?.activeForkCount ?? 0}
                 </div>
               </div>
               <div className="loom-surface-subtle rounded-xl p-3">
@@ -461,8 +506,8 @@ export function OverviewModule() {
           </PanelCard>
 
           <PanelCard
-            title="同步状态与资源诚实说明"
-            subtitle="明确分列 Core Daemon 与 Syncthing Sidecar 开销"
+            title="运行状态与资源开销"
+            subtitle="单进程轻量守护，按需触发同步与索引投影"
           >
             <div className="space-y-2.5 text-xs">
               <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] px-3 py-2">
@@ -473,21 +518,13 @@ export function OverviewModule() {
                 </span>
               </div>
               <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] px-3 py-2">
-                <span>Syncthing Sidecar</span>
-                <span className="font-mono font-medium">
-                  {overview?.resources.sidecarRunning
-                    ? `${overview.resources.sidecarMiB.toFixed(1)} MiB · ${overview.resources.sidecarCpuPct.toFixed(1)}% CPU`
-                    : "未运行 · 0 MiB"}
-                </span>
-              </div>
-              <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] px-3 py-2">
-                <span>WebView 管理台窗口（瞬态）</span>
+                <span>管理台窗口（瞬态）</span>
                 <span className="font-mono font-medium">
                   {overview ? `${Math.round(overview.resources.webviewTransientMiB)} MiB` : "--"}
                 </span>
               </div>
               <p className="text-[11px] leading-relaxed text-[var(--loom-text-muted)]">
-                四态同步严格区分「已接收」「密文持久副本」「授权且闭包就绪」「已验证可恢复」；合盖或休眠仅做尽力落盘冲刷，绝不自动释放活跃写权。
+                默认仅同步 Agent 历史进度（history_only），写前自动留存本地回滚快照，遇到离线并发修改完整保留双分叉。
               </p>
             </div>
           </PanelCard>
@@ -497,7 +534,7 @@ export function OverviewModule() {
       <ModalDialog
         open={Boolean(handoffSession)}
         title={`UHL 通用接力包 · ${handoffSession?.workspaceName ?? ""}`}
-        subtitle="零 LLM 确定性结构输出 · 已自动剥离平台登录态、未授权秘密与物理绝对路径"
+        subtitle="零 LLM 确定性结构输出 · 已自动过滤登录凭据与本地物理绝对路径"
         onClose={() => setHandoffSession(null)}
         maxWidthClass="max-w-3xl"
       >
@@ -561,7 +598,7 @@ export function OverviewModule() {
       <ModalDialog
         open={Boolean(refineSession)}
         title={`可选模型润色预览 · ${refineSession?.workspaceName ?? ""}`}
-        subtitle="每次发送前必须人工审阅下方脱敏出站投影；润色结果仅作只读附加层，绝不修改原始 UHL。"
+        subtitle="发送前先核对下方脱敏出站投影；润色结果仅作只读附加层，不修改原始 UHL。"
         onClose={() => setRefineSession(null)}
       >
         {handoffData && (
@@ -575,7 +612,7 @@ export function OverviewModule() {
                 ({settings?.refiner.isLoopback ? "本机回环" : "远端端点"})
               </span>
               <ToneBadge tone={settings?.refiner.enabled ? "success" : "warn"}>
-                {settings?.refiner.enabled ? "已启用润色" : "默认关闭（将示范回退安全注解）"}
+                {settings?.refiner.enabled ? "已启用润色" : "默认关闭（将返回确定性本地回退）"}
               </ToneBadge>
             </div>
 
@@ -596,7 +633,7 @@ export function OverviewModule() {
                 className="mt-0.5 accent-[var(--loom-accent)]"
               />
               <span className="text-[var(--loom-text-secondary)]">
-                我已核对上述脱敏投影不含真实密钥、登录态或未授权路径，批准本次发送至目标模型生成只读润色注解。
+                我已核对上述脱敏投影不含隐私凭据或敏感路径，继续生成只读润色注解。
               </span>
             </label>
 
@@ -625,11 +662,13 @@ export function OverviewModule() {
                 <p className="mt-1.5 leading-relaxed text-[var(--loom-text)]">
                   {refineResult.refinedSummary}
                 </p>
-                <ul className="mt-2 list-disc space-y-1 pl-4 text-[var(--loom-text-secondary)]">
-                  {refineResult.bulletHighlights.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
+                {refineResult.bulletHighlights.length > 0 && (
+                  <ul className="mt-2 list-disc space-y-1 pl-4 text-[var(--loom-text-secondary)]">
+                    {refineResult.bulletHighlights.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </div>
@@ -639,7 +678,7 @@ export function OverviewModule() {
       <ModalDialog
         open={Boolean(rollbackTarget)}
         title="一键回滚确认"
-        subtitle="回滚仅恢复本机受管内容，绝不会复活已撤销设备权限或绕过当前策略 epoch。"
+        subtitle="回滚仅恢复本机受管内容，恢复前会自动为当前状态再留存一份防误操作快照。"
         onClose={() => setRollbackTarget(null)}
         maxWidthClass="max-w-lg"
       >
@@ -676,15 +715,15 @@ export function OverviewModule() {
       <ModalDialog
         open={prepareHandoffOpen}
         title="准备换机（Prepare Handoff）"
-        subtitle="执行一次非破坏性收尾：冲刷已封存对象并生成最新 UHL 接力卡。"
+        subtitle="执行一次即时局域网同步冲刷，并打开最新 UHL 接力卡。"
         onClose={() => setPrepareHandoffOpen(false)}
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-3 text-xs text-[var(--loom-text-secondary)]">
           <div className="space-y-2 rounded-xl bg-[var(--loom-surface-subtle)] p-3">
-            <div>1. 对已授权且可读的活跃工作区执行增量捕获并标记 sealed / observed 质量。</div>
-            <div>2. 立即向在线对等节点与 alice-nas 盲仓冲刷已封存对象队列。</div>
-            <div>3. 保持当前活跃写权与并行能力，合盖或系统休眠绝不隐式释放写权。</div>
+            <div>1. 立即采集本地活跃 Adapter 的最新会话记录。</div>
+            <div>2. 向局域网在线设备推送增量同步包并拉取最新变更。</div>
+            <div>3. 生成并打开最新 UHL 接力包供跨设备续接。</div>
           </div>
           <div className="flex justify-end gap-2">
             <ActionButton variant="ghost" onClick={() => setPrepareHandoffOpen(false)}>
@@ -692,19 +731,17 @@ export function OverviewModule() {
             </ActionButton>
             <ActionButton
               variant="primary"
+              disabled={syncNowMutation.isPending}
               onClick={() => {
-                setPrepareHandoffOpen(false);
-                if (allSessions[0]) {
-                  setHandoffSession(allSessions[0]);
-                }
-                pushToast({
-                  tone: "success",
-                  title: "已完成换机前队列冲刷",
-                  detail: "已打开最新 UHL 接力包供复制或跨机 MCP 读取。"
+                void handleSyncNow().then(() => {
+                  setPrepareHandoffOpen(false);
+                  if (allSessions[0]) {
+                    setHandoffSession(allSessions[0]);
+                  }
                 });
               }}
             >
-              <span>冲刷队列并打开最新接力卡</span>
+              <span>立即同步并打开接力卡</span>
             </ActionButton>
           </div>
         </div>

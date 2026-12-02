@@ -24,9 +24,10 @@ export type DevicePlatform =
   | "linux"
   | "wsl2"
   | "android-apk"
-  | "android-termux";
+  | "android-termux"
+  | "unknown";
 
-export type WorkspaceRole = "Owner" | "Member" | "Viewer" | "BlindVault" | "None";
+export type WorkspaceSyncMode = "history_only" | "diff_aware" | "local_prepare";
 
 export type OrthogonalBlockId =
   | "TextLogBlock"
@@ -55,11 +56,45 @@ export interface HealthResponse {
   daemonVersion: string;
   deviceId: string;
   deviceName: string;
-  transportKind: "tauri-ipc" | "http-loopback";
-  adminUnlocked: boolean;
-  adminTrustedKeychain: boolean;
-  policyFrozen: boolean;
+  platform?: string;
+  transportKind: "tauri-ipc" | "http-lan" | "http-loopback";
   resources: ResourceBreakdown;
+}
+
+export interface SyncNowResponse {
+  status: string;
+  capturedRecords: number;
+  pushedBundles: number;
+  pulledBundles: number;
+  observedAt: string;
+}
+
+export interface PeerSummary {
+  id: string;
+  name: string;
+  baseUrl: string;
+  platform: string;
+  online: boolean;
+  latencyMs: number | null;
+  pulledBundles: number;
+  pushedBundles: number;
+  lastError: string | null;
+  addedAt: string;
+}
+
+export interface PeersResponse {
+  peers: PeerSummary[];
+}
+
+export interface DiscoveredLanPeer {
+  instanceName: string;
+  host: string;
+  port: number;
+  baseUrl: string;
+}
+
+export interface DiscoverPeersResponse {
+  discovered: DiscoveredLanPeer[];
 }
 
 export interface PendingApplyItem {
@@ -172,21 +207,6 @@ export interface AdapterSummary {
   configYaml: string;
 }
 
-export interface AdapterDraft {
-  draftId: string;
-  adapterId: string;
-  planId: string;
-  configDigest: string;
-  baseRevision: string | null;
-  proposedBy: "mcp-propose" | "inspect-wizard" | "external-recipe";
-  blocks: OrthogonalBlockId[];
-  allowedSelectors: string[];
-  deniedCategories: string[];
-  expiresAt: string;
-  configYaml: string;
-  changes: DryRunChange[];
-}
-
 export interface AdaptersResponse {
   mcpStatus: {
     ready: boolean;
@@ -196,7 +216,6 @@ export interface AdaptersResponse {
     lastToolCallSummary: string | null;
   };
   adapters: AdapterSummary[];
-  drafts: AdapterDraft[];
 }
 
 export interface InspectFinding {
@@ -219,7 +238,7 @@ export interface InspectResponse {
   deniedCategories: Array<{
     category: string;
     reason: string;
-    hardDeny: true;
+    hardDeny: boolean;
   }>;
   suggestedYaml: string;
 }
@@ -263,20 +282,11 @@ export interface DryRunResponse {
   checks: DryRunCheck[];
   changes: DryRunChange[];
   provenance: ProvenanceEntry[];
-  approvalRequired: true;
+  approvalRequired: boolean;
   issues: AdapterIssue[];
 }
 
-export interface ApplyAdapterRequest {
-  planId: string;
-  configDigest: string;
-  baseRevision: string | null;
-  configYaml: string;
-  humanConfirmed: boolean;
-  operationId: string;
-}
-
-export interface ApplyAdapterResponse {
+export interface SaveAdapterResponse {
   operationId: string;
   adapterId: string;
   revision: string;
@@ -309,8 +319,7 @@ export interface GlobalAssetPack {
   category: "Skills" | "Rules" | "Prompt";
   version: string;
   syncScope: string;
-  rolePermission: WorkspaceRole;
-  status: "synced" | "pending" | "restricted";
+  status: "synced" | "pending";
   itemCount: number;
   containsScripts: boolean;
 }
@@ -334,6 +343,7 @@ export interface WorkspaceRecord {
   name: string;
   rootId: string;
   defaultBranch: string;
+  syncMode?: WorkspaceSyncMode;
   mappings: WorkspacePathMapping[];
   environments: DeclarativeEnvItem[];
   lastCheckpointAt: string;
@@ -349,6 +359,51 @@ export interface WorkspacesResponse {
     detail: string;
   }>;
   nonCausalTimeNotice: string;
+}
+
+export interface WorkspaceSyncModeResponse {
+  workspaceId: string;
+  syncMode: WorkspaceSyncMode;
+}
+
+export interface LockfileRecord {
+  relativePath: string;
+  ecosystem: string;
+  digest: string;
+  bytes: number;
+}
+
+export interface WorkspaceEnvFingerprint {
+  workspaceId: string;
+  os: string;
+  arch: string;
+  lockfiles: LockfileRecord[];
+  combinedDigest: string;
+  observedAt: string;
+}
+
+export interface EnvPlanStep {
+  ecosystem: string;
+  commandPreview: string;
+  required: boolean;
+  requiresNetwork: boolean;
+}
+
+export interface WorkspaceEnvPlan {
+  workspaceId: string;
+  fingerprintDigest: string;
+  targetOs: string;
+  targetArch: string;
+  state: string;
+  steps: EnvPlanStep[];
+  createdAt: string;
+}
+
+export interface WorkspaceEnvDiffResponse {
+  workspaceId: string;
+  syncMode: WorkspaceSyncMode;
+  localFingerprint: WorkspaceEnvFingerprint;
+  plan: WorkspaceEnvPlan;
 }
 
 export interface EnvPrepareResponse {
@@ -458,23 +513,12 @@ export interface ConflictsResponse {
 export interface MeshDevice {
   deviceId: string;
   deviceName: string;
-  platform: DevicePlatform;
-  parentDeviceId?: string;
+  platform: DevicePlatform | string;
   online: boolean;
   isLocal: boolean;
-  isAdminDevice: boolean;
-  keychainTrusted: boolean;
-  spkiFingerprint: string;
   endpointHint: string;
   latencyMs: number | null;
-  transportMode: "direct-lan-quic" | "anchor-relay" | "sidecar-ciphertext" | "local-sandbox" | "offline";
-  workspaceRoles: Record<string, WorkspaceRole>;
-  envSecretAccess: Record<string, {
-    enabled: boolean;
-    allowedKeys: string[];
-    purpose: string;
-  }>;
-  revoked: boolean;
+  transportMode: "direct-lan-http" | "offline" | string;
 }
 
 export interface MeshEdge {
@@ -482,52 +526,27 @@ export interface MeshEdge {
   source: string;
   target: string;
   protocolLabel: string;
-  state: "direct" | "sidecar" | "anchor" | "offline";
+  state: "direct" | "offline";
   latencyMs: number | null;
 }
 
-export interface DiagnosticLayerResult {
+export interface DiagnosticStepResult {
   step: number;
   layerName: string;
-  plane: "control" | "data" | "both";
-  verdict: "detected_ok" | "suspected_blocked" | "unknown";
-  evidence: string;
+  status: "ok" | "blocked" | "unknown" | string;
+  detail: string;
+  suggestion?: string | null;
   observedAt: string;
-  bypassSuggestion?: string;
 }
 
-export interface PairingSessionResponse {
-  pairingId: string;
-  shortCode: string;
-  qrPayload: string;
-  adminRootFingerprint: string;
-  localDeviceFingerprint: string;
-  policyHeadDigest: string;
-  expiresInSeconds: number;
-}
-
-export interface NetworkAdminResponse {
-  trustDomainId: string;
-  adminRootFingerprint: string;
-  policyHeadDigest: string;
-  policyEpoch: number;
-  policyFrozen: boolean;
-  adminVaultState: "uninitialized" | "locked" | "unlocked_session" | "unlocked_keychain";
-  keychainBackendLabel: string;
-  envSecretChannelEnabled: boolean;
+export interface NetworkResponse {
+  localDeviceId: string;
+  localDeviceName: string;
+  localListenAddr: string;
   devices: MeshDevice[];
   edges: MeshEdge[];
-  workspaces: Array<{ id: string; name: string }>;
-  diagnosticTargetDeviceId: string;
-  diagnosticSteps: DiagnosticLayerResult[];
-  termuxNode: {
-    status: "unpaired" | "pending_pair" | "paired_online" | "revoked";
-    deviceId: string;
-    fingerprint: string;
-    abiLabel: string;
-    sandboxIsolationNotice: string;
-    authorizedWorkspaces: Record<string, WorkspaceRole>;
-  };
+  diagnosticTarget: string;
+  diagnosticSteps: DiagnosticStepResult[];
 }
 
 export interface EventBusTriggerRule {
@@ -546,7 +565,6 @@ export interface EventBusTriggerRule {
 export interface NotificationTierPolicy {
   routineSyncAndQueue: "silent_log" | "tray_badge";
   forkAndValidation: "tray_badge" | "system_alert";
-  policyFreezeAndRevoke: "system_alert";
 }
 
 export interface OptionalRefinerSettings {
@@ -555,9 +573,8 @@ export interface OptionalRefinerSettings {
   model: string;
   destinationAlias: string;
   isLoopback: boolean;
-  apiKeyStoredInKeychain: boolean;
   approvedWorkspaceIds: string[];
-  requirePreviewBeforeSend: true;
+  requirePreviewBeforeSend: boolean;
 }
 
 export interface SettingsResponse {
@@ -587,7 +604,6 @@ export interface LoomEventFrame {
     | "apply.queue"
     | "conflict.events"
     | "adapter.drafts"
-    | "admin.policy"
     | "catalog.status"
     | "system.resources";
   scope: {

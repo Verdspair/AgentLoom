@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -29,6 +30,15 @@ const LOCKFILE_SPECS: &[(&str, &str, &str)] = &[
         "devcontainer up --workspace-folder .",
     ),
 ];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSyncMode {
+    #[default]
+    HistoryOnly,
+    DiffAware,
+    LocalPrepare,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +72,20 @@ pub struct WorkspaceEnvFingerprint {
     pub lockfiles: Vec<LockfileRecord>,
     pub combined_digest: String,
     pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvDelta {
+    pub workspace_id: String,
+    pub source_platform: String,
+    pub local_platform: String,
+    pub platform_changed: bool,
+    pub matched_lockfiles: Vec<String>,
+    pub drifted_lockfiles: Vec<String>,
+    pub missing_locally: Vec<String>,
+    pub extra_locally: Vec<String>,
+    pub guidance_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +146,85 @@ impl EnvCoordinator {
         })
     }
 
+    pub fn diff_fingerprints(
+        source: &WorkspaceEnvFingerprint,
+        local: &WorkspaceEnvFingerprint,
+    ) -> EnvDelta {
+        let source_platform = format!("{}/{}", source.os, source.arch);
+        let local_platform = format!("{}/{}", local.os, local.arch);
+        let platform_changed = source_platform != local_platform;
+
+        let src_map: BTreeMap<&str, &LockfileRecord> = source
+            .lockfiles
+            .iter()
+            .map(|r| (r.relative_path.as_str(), r))
+            .collect();
+        let loc_map: BTreeMap<&str, &LockfileRecord> = local
+            .lockfiles
+            .iter()
+            .map(|r| (r.relative_path.as_str(), r))
+            .collect();
+
+        let mut matched_lockfiles = Vec::new();
+        let mut drifted_lockfiles = Vec::new();
+        let mut missing_locally = Vec::new();
+        let mut extra_locally = Vec::new();
+
+        for (path, s_rec) in &src_map {
+            match loc_map.get(path) {
+                Some(l_rec) if l_rec.digest == s_rec.digest => {
+                    matched_lockfiles.push((*path).to_string());
+                }
+                Some(_) => {
+                    drifted_lockfiles.push((*path).to_string());
+                }
+                None => {
+                    missing_locally.push((*path).to_string());
+                }
+            }
+        }
+        for path in loc_map.keys() {
+            if !src_map.contains_key(path) {
+                extra_locally.push((*path).to_string());
+            }
+        }
+
+        let mut guidance_lines = Vec::new();
+        if platform_changed {
+            guidance_lines.push(format!(
+                "Platform changed from {source_platform} to {local_platform}; native binaries and virtual environments must be rebuilt locally."
+            ));
+        }
+        if !drifted_lockfiles.is_empty() {
+            guidance_lines.push(format!(
+                "Lockfiles drifted between source and local workspace: {}.",
+                drifted_lockfiles.join(", ")
+            ));
+        }
+        if !missing_locally.is_empty() {
+            guidance_lines.push(format!(
+                "Lockfiles present on source but absent locally: {}.",
+                missing_locally.join(", ")
+            ));
+        }
+        if guidance_lines.is_empty() {
+            guidance_lines
+                .push("Source and local runtime lockfiles match on the same platform.".to_string());
+        }
+
+        EnvDelta {
+            workspace_id: local.workspace_id.clone(),
+            source_platform,
+            local_platform,
+            platform_changed,
+            matched_lockfiles,
+            drifted_lockfiles,
+            missing_locally,
+            extra_locally,
+            guidance_lines,
+        }
+    }
+
     pub fn build_env_plan(fingerprint: &WorkspaceEnvFingerprint, allow_network: bool) -> EnvPlan {
         let mut steps = Vec::new();
         for lf in &fingerprint.lockfiles {
@@ -165,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fingerprints_lockfiles_builds_plan_without_executing_and_detects_staleness() {
+    fn fingerprints_diffs_builds_plan_without_executing_and_detects_staleness() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("uv.lock"), "version = 1\n").unwrap();
         fs::write(
@@ -183,7 +286,14 @@ mod tests {
         assert!(!EnvCoordinator::is_plan_stale(&plan, &fp1));
 
         fs::write(tmp.path().join("uv.lock"), "version = 2\n").unwrap();
-        let fp2 = EnvCoordinator::fingerprint_workspace("demo-app", tmp.path()).unwrap();
+        let mut fp2 = EnvCoordinator::fingerprint_workspace("demo-app", tmp.path()).unwrap();
         assert!(EnvCoordinator::is_plan_stale(&plan, &fp2));
+
+        fp2.os = "windows".into();
+        fp2.arch = "x86_64".into();
+        let delta = EnvCoordinator::diff_fingerprints(&fp1, &fp2);
+        assert_eq!(delta.drifted_lockfiles, vec!["uv.lock"]);
+        assert_eq!(delta.matched_lockfiles, vec!["pnpm-lock.yaml"]);
+        assert!(!delta.guidance_lines.is_empty());
     }
 }

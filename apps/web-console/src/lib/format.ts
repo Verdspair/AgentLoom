@@ -61,8 +61,3 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
   return false;
 }
-
-export function createOperationId(prefix: string): string {
-  const rand = Math.random().toString(16).slice(2, 10);
-  return `${prefix}_${Date.now().toString(36)}_${rand}`;
-}

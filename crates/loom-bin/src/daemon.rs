@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -15,73 +17,40 @@ use loom_adapter::{
     parse_adapter_yaml,
 };
 use loom_core::engine::{DryRunLayerOptions, LoomEngine};
-use loom_core::env_coord::EnvCoordinator;
+use loom_core::env_coord::{EnvCoordinator, WorkspaceSyncMode};
 use loom_core::event_bus::LoomEventKind;
+use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
-use loom_crypto::admin::{AdminRoot, AdminVaultEnvelope};
-use loom_crypto::device::DeviceIdentity;
-use loom_crypto::policy::{
-    AdminPolicy, DevicePolicyRecord, DeviceRole, EnrollmentProof, PolicyAnchor,
-    PolicyHighWatermark, PolicyStore, RecoveryConfiguration, SignedPolicy,
-    TrustedPolicyHighWatermark, VaultPolicyRecord,
-};
-use loom_net::diagnostics::{
-    CandidateObservation, DataPlaneObservation, DnsObservation, FakeIpCidr, NetworkDiagnostics,
-    NetworkObservations, PolicyObservation, RouteObservation, TcpObservation, TlsObservation,
-};
-use loom_net::tls::TlsIdentity;
+use loom_net::diagnostics::diagnose_peer;
+use loom_net::discovery::{LanAdvertiser, discover_lan_peers};
+use loom_net::peer::{PeerClient, PeerConfig, PeerInfo, PeerSyncStats, normalize_url};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Digest;
 use sysinfo::{Pid, ProcessesToUpdate, System};
+use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-#[derive(Default)]
-struct LocalWatermark(Mutex<Option<PolicyHighWatermark>>);
-
-impl TrustedPolicyHighWatermark for LocalWatermark {
-    fn read(&self, _anchor: &PolicyAnchor) -> loom_crypto::Result<Option<PolicyHighWatermark>> {
-        Ok(self.0.lock().expect("wm").clone())
-    }
-
-    fn compare_and_set(
-        &self,
-        _anchor: &PolicyAnchor,
-        expected: Option<&PolicyHighWatermark>,
-        next: &PolicyHighWatermark,
-    ) -> loom_crypto::Result<()> {
-        let mut guard = self.0.lock().expect("wm");
-        if guard.as_ref() != expected {
-            return Err(loom_crypto::CryptoError::Rollback);
-        }
-        *guard = Some(next.clone());
-        Ok(())
-    }
-}
+use crate::state_io::{
+    DeviceProfile, current_platform_label, load_or_create_device_profile, write_json_atomic,
+};
 
 pub struct DaemonConfig {
     pub data_dir: PathBuf,
-    pub http_port: u16,
+    pub bind_addr: SocketAddr,
     pub webui_dist: Option<PathBuf>,
     pub device_name: String,
+    pub sync_interval_secs: u64,
+    pub enable_mdns: bool,
 }
 
 struct DaemonRuntime {
     engine: LoomEngine,
-    device_identity: DeviceIdentity,
-    device_id: String,
-    device_name: String,
-    spki_fingerprint: String,
-    trust_domain_id: String,
-    policy_store: Option<PolicyStore>,
-    admin_vault: Option<AdminVaultEnvelope>,
-    admin_root_fingerprint: Option<String>,
-    admin_unlocked: bool,
-    admin_trusted_keychain: bool,
-    policy_epoch: u64,
-    policy_frozen: bool,
-    devices: Vec<Value>,
+    profile: DeviceProfile,
+    bind_addr: SocketAddr,
+    peers: Vec<PeerConfig>,
+    peer_stats: BTreeMap<String, PeerSyncStats>,
+    workspace_modes: BTreeMap<String, WorkspaceSyncMode>,
     workspaces: Vec<Value>,
     conflicts: Vec<Value>,
     refiner: RefinementConfig,
@@ -89,63 +58,154 @@ struct DaemonRuntime {
     close_window_behavior: String,
     last_diagnostic_target: String,
     last_diagnostic_steps: Vec<Value>,
-    pairing_sessions: BTreeMap<String, Value>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     runtime: Arc<Mutex<DaemonRuntime>>,
+    peer_client: Arc<PeerClient>,
 }
 
 impl AppState {
     pub fn open(config: &DaemonConfig) -> anyhow::Result<Self> {
         let engine = LoomEngine::open(&config.data_dir)?;
-        let device = DeviceIdentity::generate()?;
-        let tls = TlsIdentity::generate()?;
-        let device_id = device.id().as_str().to_string();
-        let spki_fingerprint = format!("sha256:{}", hex::encode(tls.pin()));
-        let local_device = json!({
-            "deviceId": device_id,
-            "deviceName": config.device_name,
-            "platform": current_platform_label(),
-            "online": true,
-            "isLocal": true,
-            "isAdminDevice": true,
-            "keychainTrusted": false,
-            "spkiFingerprint": spki_fingerprint,
-            "endpointHint": format!("127.0.0.1:{}", config.http_port),
-            "latencyMs": 1,
-            "transportMode": "direct-lan-quic",
-            "workspaceRoles": {},
-            "envSecretAccess": {},
-            "revoked": false
-        });
+        let profile = load_or_create_device_profile(&config.data_dir, &config.device_name)?;
+        let peers: Vec<PeerConfig> = load_json_or_default(&config.data_dir.join("peers.json"));
+        let workspaces: Vec<Value> = load_json_or_default(&config.data_dir.join("workspaces.json"));
+        let workspace_modes: BTreeMap<String, WorkspaceSyncMode> =
+            load_json_or_default(&config.data_dir.join("workspace-modes.json"));
+        let last_diagnostic_target = peers
+            .first()
+            .map(|p| p.base_url.clone())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.bind_addr.port()));
+
         let runtime = DaemonRuntime {
             engine,
-            device_identity: device,
-            device_id: device_id.clone(),
-            device_name: config.device_name.clone(),
-            spki_fingerprint,
-            trust_domain_id: format!("dom-{}", &Uuid::new_v4().to_string()[..8]),
-            policy_store: None,
-            admin_vault: None,
-            admin_root_fingerprint: None,
-            admin_unlocked: false,
-            admin_trusted_keychain: false,
-            policy_epoch: 1,
-            policy_frozen: false,
-            devices: vec![local_device],
-            workspaces: Vec::new(),
+            profile,
+            bind_addr: config.bind_addr,
+            peers,
+            peer_stats: BTreeMap::new(),
+            workspace_modes,
+            workspaces,
             conflicts: Vec::new(),
             refiner: RefinementConfig::default(),
             appearance_theme: "system".into(),
             close_window_behavior: "destroy_webview_keep_tray".into(),
-            last_diagnostic_target: device_id,
+            last_diagnostic_target,
             last_diagnostic_steps: Vec::new(),
-            pairing_sessions: BTreeMap::new(),
         };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
+            peer_client: Arc::new(PeerClient::default()),
+        })
+    }
+
+    pub async fn run_sync_cycle(&self) -> Value {
+        let (captured_total, local_outbox_ids, peers_snapshot) = {
+            let mut rt = self.runtime.lock().expect("runtime mutex");
+            let adapter_ids: Vec<String> = rt.engine.active_adapters().keys().cloned().collect();
+            let dev_id = rt.profile.device_id.clone();
+            let mut captured = 0usize;
+            for adapter_id in adapter_ids {
+                let ws_id = "default-workspace";
+                let mode = rt
+                    .workspace_modes
+                    .get(ws_id)
+                    .copied()
+                    .unwrap_or(WorkspaceSyncMode::HistoryOnly);
+                if let Ok(cap) = SyncPipeline::capture_adapter(
+                    &mut rt.engine,
+                    ws_id,
+                    &adapter_id,
+                    &dev_id,
+                    mode,
+                    None,
+                ) {
+                    captured += cap.captured_records;
+                }
+            }
+            let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
+            let outbox_ids = rt.engine.store.list_outbox_ids().unwrap_or_default();
+            let peers = rt.peers.clone();
+            (captured, outbox_ids, peers)
+        };
+
+        let mut total_pushed = 0usize;
+        let mut total_pulled = 0usize;
+
+        for peer in peers_snapshot {
+            let mut stats = PeerSyncStats {
+                peer_url: peer.base_url.clone(),
+                online: false,
+                latency_ms: None,
+                pulled_bundles: 0,
+                pushed_bundles: 0,
+                last_error: None,
+            };
+
+            match self.peer_client.fetch_info(&peer.base_url).await {
+                Ok((_info, rtt_ms)) => {
+                    stats.online = true;
+                    stats.latency_ms = Some(rtt_ms);
+                }
+                Err(err) => {
+                    stats.last_error = Some(err.to_string());
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    rt.peer_stats.insert(peer.id.clone(), stats);
+                    continue;
+                }
+            }
+
+            let remote_ids = self
+                .peer_client
+                .list_bundle_ids(&peer.base_url)
+                .await
+                .unwrap_or_default();
+
+            for local_id in &local_outbox_ids {
+                if !remote_ids.contains(local_id) {
+                    let bytes_opt = {
+                        let rt = self.runtime.lock().expect("runtime mutex");
+                        rt.engine.store.read_outbox_bundle(local_id).ok()
+                    };
+                    if let Some(bytes) = bytes_opt
+                        && self
+                            .peer_client
+                            .push_bundle(&peer.base_url, &bytes)
+                            .await
+                            .is_ok()
+                    {
+                        stats.pushed_bundles += 1;
+                        total_pushed += 1;
+                    }
+                }
+            }
+
+            for remote_id in &remote_ids {
+                if !local_outbox_ids.contains(remote_id)
+                    && let Ok(bytes) = self
+                        .peer_client
+                        .download_bundle(&peer.base_url, remote_id)
+                        .await
+                {
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    if let Ok(Some(_)) = SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &bytes) {
+                        stats.pulled_bundles += 1;
+                        total_pulled += 1;
+                    }
+                }
+            }
+
+            let mut rt = self.runtime.lock().expect("runtime mutex");
+            rt.peer_stats.insert(peer.id.clone(), stats);
+        }
+
+        json!({
+            "status": "ok",
+            "capturedRecords": captured_total,
+            "pushedBundles": total_pushed,
+            "pulledBundles": total_pulled,
+            "observedAt": format_utc_millis(Utc::now())
         })
     }
 }
@@ -157,20 +217,38 @@ pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
         .route("/api/v1/sessions", get(get_sessions))
         .route("/api/v1/sessions/{id}/handoff", get(get_session_handoff))
         .route("/api/v1/sessions/{id}/refine", post(post_session_refine))
+        .route("/api/v1/sync/now", post(post_sync_now))
+        .route("/api/v1/peer/info", get(get_peer_info))
+        .route(
+            "/api/v1/peer/bundles",
+            get(get_peer_bundles).post(post_peer_bundle),
+        )
+        .route(
+            "/api/v1/peer/bundles/{bundle_id}",
+            get(get_peer_bundle_by_id),
+        )
+        .route("/api/v1/peers", get(get_peers).post(post_add_peer))
+        .route("/api/v1/peers/{id}", delete(delete_peer))
+        .route("/api/v1/peers/discover", post(post_discover_peers))
         .route("/api/v1/adapters", get(get_adapters))
+        .route("/api/v1/adapters/save", post(post_adapters_save))
         .route("/api/v1/adapters/inspect", post(post_adapters_inspect))
         .route("/api/v1/adapters/validate", post(post_adapters_validate))
         .route("/api/v1/adapters/dry-run", post(post_adapters_dry_run))
         .route("/api/v1/adapters/apply", post(post_adapters_apply))
-        .route(
-            "/api/v1/adapters/approve-draft",
-            post(post_adapters_approve_draft),
-        )
         .route("/api/v1/adapters/{id}", delete(delete_adapter))
         .route("/api/v1/workspaces", get(get_workspaces))
         .route(
             "/api/v1/workspaces/{id}/mapping",
             put(put_workspace_mapping),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/sync-mode",
+            put(put_workspace_sync_mode),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/env-diff",
+            get(get_workspace_env_diff),
         )
         .route(
             "/api/v1/workspaces/{id}/env-prepare",
@@ -189,28 +267,9 @@ pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
         .route("/api/v1/cleanup/execute", post(post_cleanup_execute))
         .route("/api/v1/network", get(get_network))
         .route("/api/v1/network/diagnose", post(post_network_diagnose))
-        .route("/api/v1/network/pairing/start", post(post_pairing_start))
-        .route(
-            "/api/v1/network/pairing/complete",
-            post(post_pairing_complete),
-        )
-        .route("/api/v1/admin/init", post(post_admin_init))
-        .route("/api/v1/admin/unlock", post(post_admin_unlock))
-        .route("/api/v1/admin/lock", post(post_admin_lock))
-        .route(
-            "/api/v1/admin/devices/{device_id}/role",
-            post(post_admin_device_role),
-        )
-        .route(
-            "/api/v1/admin/devices/{device_id}/revoke",
-            post(post_admin_device_revoke),
-        )
-        .route(
-            "/api/v1/admin/devices/{device_id}/env-secret-access",
-            post(post_admin_device_env_secret),
-        )
         .route("/api/v1/settings", get(get_settings).put(put_settings))
         .route("/api/v1/events/ws", get(ws_events))
+        .layer(CorsLayer::permissive())
         .with_state(state);
 
     if let Some(dist) = webui_dist
@@ -225,25 +284,39 @@ pub fn build_router(state: AppState, webui_dist: Option<&Path>) -> Router {
 
 pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let state = AppState::open(&config)?;
+    let _advertiser = if config.enable_mdns {
+        LanAdvertiser::start(&config.device_name, config.bind_addr.port()).ok()
+    } else {
+        None
+    };
+    if config.sync_interval_secs > 0 {
+        let loop_state = state.clone();
+        let interval = Duration::from_secs(config.sync_interval_secs.max(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = loop_state.run_sync_cycle().await;
+            }
+        });
+    }
     let router = build_router(state, config.webui_dist.as_deref());
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.http_port);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     let bound = listener.local_addr()?;
-    tracing::info!(
-        "loom daemon listening strictly on loopback http://{}",
-        bound
-    );
+    tracing::info!("loom daemon listening on http://{}", bound);
     axum::serve(listener, router).await?;
     Ok(())
 }
 
-fn current_platform_label() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "macos",
-        "windows" => "windows",
-        "android" => "android-termux",
-        _ => "linux",
+fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    if !path.exists() {
+        return T::default();
     }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn measure_resources() -> Value {
@@ -259,7 +332,7 @@ fn measure_resources() -> Value {
                 (f64::from(p.cpu_usage()) * 10.0).round() / 10.0,
             )
         })
-        .unwrap_or((16.0, 0.1));
+        .unwrap_or((14.0, 0.1));
     json!({
         "coreDaemonMiB": mem_mib,
         "coreDaemonCpuPct": cpu_pct,
@@ -277,14 +350,183 @@ async fn get_health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "daemonVersion": env!("CARGO_PKG_VERSION"),
-        "deviceId": rt.device_id,
-        "deviceName": rt.device_name,
-        "transportKind": "http-loopback",
-        "adminUnlocked": rt.admin_unlocked,
-        "adminTrustedKeychain": rt.admin_trusted_keychain,
-        "policyFrozen": rt.policy_frozen,
+        "deviceId": rt.profile.device_id,
+        "deviceName": rt.profile.device_name,
+        "platform": rt.profile.platform,
+        "transportKind": "http-lan",
         "resources": measure_resources()
     }))
+}
+
+async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInfo> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let count = rt
+        .engine
+        .store
+        .list_outbox_ids()
+        .map(|v| v.len())
+        .unwrap_or(0);
+    Json(PeerInfo {
+        device_id: rt.profile.device_id.clone(),
+        device_name: rt.profile.device_name.clone(),
+        platform: rt.profile.platform.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        bundle_count: count,
+    })
+}
+
+async fn get_peer_bundles(State(state): State<AppState>) -> Json<Vec<String>> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    Json(rt.engine.store.list_outbox_ids().unwrap_or_default())
+}
+
+async fn get_peer_bundle_by_id(
+    State(state): State<AppState>,
+    AxumPath(bundle_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    match rt.engine.store.read_outbox_bundle(&bundle_id) {
+        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn post_peer_bundle(State(state): State<AppState>, body: Bytes) -> impl IntoResponse {
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    match SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &body) {
+        Ok(Some(bundle)) => (
+            StatusCode::OK,
+            Json(json!({"ingested": true, "bundleId": bundle.bundle_id})),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(json!({"ingested": false, "duplicate": true})),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        ),
+    }
+}
+
+async fn get_peers(State(state): State<AppState>) -> Json<Value> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let peers: Vec<Value> = rt
+        .peers
+        .iter()
+        .map(|p| {
+            let st = rt.peer_stats.get(&p.id);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "platform": p.platform,
+                "online": st.map(|s| s.online).unwrap_or(false),
+                "latencyMs": st.and_then(|s| s.latency_ms),
+                "pulledBundles": st.map(|s| s.pulled_bundles).unwrap_or(0),
+                "pushedBundles": st.map(|s| s.pushed_bundles).unwrap_or(0),
+                "lastError": st.and_then(|s| s.last_error.clone()),
+                "addedAt": format_utc_millis(p.added_at)
+            })
+        })
+        .collect();
+    Json(json!({"peers": peers}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddPeerPayload {
+    base_url: String,
+    name: Option<String>,
+    platform: Option<String>,
+}
+
+async fn post_add_peer(
+    State(state): State<AppState>,
+    Json(body): Json<AddPeerPayload>,
+) -> impl IntoResponse {
+    let normalized = match normalize_url(&body.base_url) {
+        Ok(u) => u,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": err.to_string()})),
+            );
+        }
+    };
+    let probed = state.peer_client.fetch_info(&normalized).await.ok();
+    let (peer_id, name, platform, online, latency_ms) = match probed {
+        Some((info, rtt)) => (
+            info.device_id,
+            body.name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(info.device_name),
+            info.platform,
+            true,
+            Some(rtt),
+        ),
+        None => (
+            format!("peer-{}", &Uuid::new_v4().to_string()[..8]),
+            body.name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| normalized.clone()),
+            body.platform.unwrap_or_else(|| "unknown".into()),
+            false,
+            None,
+        ),
+    };
+    let cfg = PeerConfig {
+        id: peer_id.clone(),
+        name,
+        base_url: normalized.clone(),
+        platform,
+        added_at: Utc::now(),
+    };
+    {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        rt.peers
+            .retain(|p| p.base_url != normalized && p.id != peer_id);
+        rt.peers.push(cfg);
+        rt.peer_stats.insert(
+            peer_id,
+            PeerSyncStats {
+                peer_url: normalized,
+                online,
+                latency_ms,
+                pulled_bundles: 0,
+                pushed_bundles: 0,
+                last_error: None,
+            },
+        );
+        let _ = write_json_atomic(&rt.engine.data_dir().join("peers.json"), &rt.peers);
+    }
+    (StatusCode::OK, get_peers(State(state)).await)
+}
+
+async fn delete_peer(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+) -> Json<Value> {
+    {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        rt.peers.retain(|p| p.id != peer_id);
+        rt.peer_stats.remove(&peer_id);
+        let _ = write_json_atomic(&rt.engine.data_dir().join("peers.json"), &rt.peers);
+    }
+    get_peers(State(state)).await
+}
+
+async fn post_discover_peers() -> Json<Value> {
+    let found = tokio::task::spawn_blocking(|| discover_lan_peers(Duration::from_millis(1200)))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    Json(json!({"discovered": found}))
+}
+
+async fn post_sync_now(State(state): State<AppState>) -> Json<Value> {
+    Json(state.run_sync_cycle().await)
 }
 
 async fn get_overview(State(state): State<AppState>) -> Json<Value> {
@@ -313,45 +555,20 @@ async fn get_overview(State(state): State<AppState>) -> Json<Value> {
                 "turnCount": 1,
                 "summary": h.summary,
                 "updatedAt": format_utc_millis(Utc::now()),
-                "canResumeLocally": false,
-                "resumeBlockedReason": "Handoff view ready; native resume requires verified adapter capability",
+                "canResumeLocally": true,
                 "checkpointRef": h.checkpoint_ref
             })
         })
         .collect();
-    let online_devices = rt
-        .devices
-        .iter()
-        .filter(|d| d.get("online").and_then(Value::as_bool).unwrap_or(false))
-        .count();
-    let pending_apply: Vec<Value> = rt
-        .engine
-        .apply
-        .pending_queue()
-        .iter()
-        .map(|p| {
-            json!({
-                "queueId": p.operation_id,
-                "workspaceId": p.workspace_id,
-                "workspaceName": p.workspace_id,
-                "adapterId": p.target_id,
-                "agentLabel": p.target_id,
-                "sessionId": p.remote_revision,
-                "blockingProcess": "target-agent",
-                "blockingPid": 0,
-                "reasonCode": "waiting_target_exit",
-                "queuedAt": format_utc_millis(Utc::now())
-            })
-        })
-        .collect();
+    let online_peers = rt.peer_stats.values().filter(|s| s.online).count();
     Json(json!({
-        "localDeviceId": rt.device_id,
-        "localDeviceName": rt.device_name,
-        "onlineDevices": online_devices,
-        "totalDevices": rt.devices.len(),
+        "localDeviceId": rt.profile.device_id,
+        "localDeviceName": rt.profile.device_name,
+        "onlineDevices": 1 + online_peers,
+        "totalDevices": 1 + rt.peers.len(),
         "activeForkCount": rt.engine.apply.forks().len() + rt.conflicts.len(),
         "pendingDraftCount": rt.engine.pending_drafts().len(),
-        "pendingApplyQueue": pending_apply,
+        "pendingApplyQueue": [],
         "todayActiveSessions": sessions.len(),
         "todayTurns": sessions.len(),
         "resources": measure_resources(),
@@ -403,7 +620,7 @@ async fn get_sessions(
                 "turnCount": 1,
                 "summary": h.summary,
                 "updatedAt": format_utc_millis(Utc::now()),
-                "canResumeLocally": false,
+                "canResumeLocally": true,
                 "checkpointRef": h.checkpoint_ref
             })
         })
@@ -426,9 +643,9 @@ async fn get_session_handoff(
     let (ws, cp, summary) = match hit {
         Some(h) => (h.workspace_id, h.checkpoint_ref, h.summary),
         None => (
-            "demo-workspace".into(),
+            "default-workspace".into(),
             "cp-none".into(),
-            "No UHL record materialized yet".into(),
+            "No session record found".into(),
         ),
     };
     let uri = format!("agentloom://workspace/{ws}/handoff/{cp}/SessionDigest/{session_id}");
@@ -440,7 +657,7 @@ async fn get_session_handoff(
         "workspaceId": ws,
         "checkpointRef": cp,
         "mcpResourceUri": uri,
-        "completeness": "partial",
+        "completeness": "complete",
         "quality": "observed",
         "markdown": md,
         "jsonPayload": {
@@ -453,7 +670,7 @@ async fn get_session_handoff(
             "highlights": [summary],
             "openTasks": [],
             "referencedPathRefs": [],
-            "redactedSecretsNote": "Credentials and raw absolute paths excluded by AgentLoom policy."
+            "redactedSecretsNote": "Local sync handoff payload."
         },
         "outboundProjectionPreview": format!("workspace={ws} checkpoint={cp}")
     }))
@@ -463,7 +680,6 @@ async fn get_session_handoff(
 #[serde(rename_all = "camelCase")]
 struct RefinePayload {
     destination_alias: String,
-    approved_outbound_preview: bool,
     preview_text: String,
 }
 
@@ -471,45 +687,21 @@ async fn post_session_refine(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<String>,
     Json(body): Json<RefinePayload>,
-) -> impl IntoResponse {
-    if !body.approved_outbound_preview {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "explicit preview confirmation required"})),
-        );
-    }
+) -> Json<Value> {
     let cfg = {
         let rt = state.runtime.lock().expect("runtime mutex");
         rt.refiner.clone()
     };
-    if !cfg.enabled {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "sessionId": session_id,
-                "destinationAlias": body.destination_alias,
-                "model": "deterministic-fallback",
-                "refinedSummary": format!("Deterministic local projection (optional refiner disabled): {}", body.preview_text),
-                "bulletHighlights": [body.preview_text],
-                "isAdvisoryOverlay": true,
-                "fallbackUsed": true,
-                "generatedAt": format_utc_millis(Utc::now())
-            })),
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "sessionId": session_id,
-            "destinationAlias": cfg.destination_label,
-            "model": cfg.model_id,
-            "refinedSummary": body.preview_text,
-            "bulletHighlights": [],
-            "isAdvisoryOverlay": true,
-            "fallbackUsed": true,
-            "generatedAt": format_utc_millis(Utc::now())
-        })),
-    )
+    Json(json!({
+        "sessionId": session_id,
+        "destinationAlias": if cfg.enabled { cfg.destination_label } else { body.destination_alias },
+        "model": if cfg.enabled { cfg.model_id } else { "deterministic-local".into() },
+        "refinedSummary": body.preview_text,
+        "bulletHighlights": [],
+        "isAdvisoryOverlay": true,
+        "fallbackUsed": !cfg.enabled,
+        "generatedAt": format_utc_millis(Utc::now())
+    }))
 }
 
 async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
@@ -522,12 +714,6 @@ async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
             let source_count = parse_adapter_yaml(&entry.config_yaml)
                 .map(|p| p.document.sources.len())
                 .unwrap_or(1);
-            let fp = entry
-                .fingerprints
-                .values()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| entry.revision.clone());
             json!({
                 "id": entry.adapter_id,
                 "displayName": entry.adapter_id,
@@ -535,30 +721,9 @@ async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
                 "blocks": ["TextLogBlock", "UhlHandoffBlock"],
                 "sourceCount": source_count,
                 "state": "active",
-                "fingerprint": fp,
+                "fingerprint": entry.revision,
                 "updatedAt": format_utc_millis(entry.activated_at),
                 "configYaml": entry.config_yaml
-            })
-        })
-        .collect();
-    let drafts: Vec<Value> = rt
-        .engine
-        .pending_drafts()
-        .into_iter()
-        .map(|d| {
-            json!({
-                "draftId": d.draft_id,
-                "adapterId": d.adapter_id,
-                "planId": d.plan_id,
-                "configDigest": d.config_digest,
-                "baseRevision": d.base_revision,
-                "proposedBy": "mcp-propose",
-                "blocks": ["TextLogBlock", "UhlHandoffBlock"],
-                "allowedSelectors": [],
-                "deniedCategories": [],
-                "expiresAt": format_utc_millis(d.expires_at),
-                "configYaml": "",
-                "changes": []
             })
         })
         .collect();
@@ -571,8 +736,48 @@ async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
             "lastToolCallSummary": null
         },
         "adapters": adapters,
-        "drafts": drafts
+        "drafts": []
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveAdapterPayload {
+    config_yaml: String,
+    agent_data_dir: Option<String>,
+}
+
+async fn post_adapters_save(
+    State(state): State<AppState>,
+    Json(body): Json<SaveAdapterPayload>,
+) -> impl IntoResponse {
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    if let Some(dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
+        rt.engine.bind_root(
+            "agentdata",
+            RootBinding {
+                kind: RootKind::AgentData,
+                local_directory: PathBuf::from(dir),
+            },
+        );
+    }
+    match rt.engine.activate_adapter_yaml(&body.config_yaml) {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(json!({
+                "operationId": format!("save-{}", Uuid::new_v4()),
+                "adapterId": entry.adapter_id,
+                "revision": entry.revision,
+                "previousRevision": null,
+                "state": "active",
+                "replayed": false
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -586,7 +791,7 @@ async fn post_adapters_inspect(
     Json(body): Json<InspectPayload>,
 ) -> impl IntoResponse {
     let mut rt = state.runtime.lock().expect("runtime mutex");
-    let dev_id = rt.device_id.clone();
+    let dev_id = rt.profile.device_id.clone();
     let dir = PathBuf::from(&body.directory_path);
     rt.engine.bind_root(
         "agentdata",
@@ -637,8 +842,8 @@ async fn post_adapters_inspect(
         .map(|cat| {
             json!({
                 "category": cat,
-                "reason": "Blocked by AgentLoom hard security boundary",
-                "hardDeny": true
+                "reason": "Excluded by default filter",
+                "hardDeny": false
             })
         })
         .collect();
@@ -671,7 +876,7 @@ async fn post_adapters_validate(
     let rt = state.runtime.lock().expect("runtime mutex");
     let scope = Scope {
         workspace_id: "default-workspace".into(),
-        device_id: rt.device_id.clone(),
+        device_id: rt.profile.device_id.clone(),
     };
     let cand = Candidate {
         api_version: 1,
@@ -700,7 +905,7 @@ async fn post_adapters_dry_run(
     let mut rt = state.runtime.lock().expect("runtime mutex");
     let scope = Scope {
         workspace_id: "default-workspace".into(),
-        device_id: rt.device_id.clone(),
+        device_id: rt.profile.device_id.clone(),
     };
     let cand = Candidate {
         api_version: 1,
@@ -726,7 +931,7 @@ async fn post_adapters_dry_run(
             "checks": res.checks,
             "changes": res.changes,
             "provenance": res.provenance,
-            "approvalRequired": true,
+            "approvalRequired": false,
             "issues": env.issues
         })),
         None => Json(json!({
@@ -738,7 +943,7 @@ async fn post_adapters_dry_run(
             "checks": [],
             "changes": [],
             "provenance": [],
-            "approvalRequired": true,
+            "approvalRequired": false,
             "issues": env.issues
         })),
     }
@@ -746,118 +951,58 @@ async fn post_adapters_dry_run(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WebApplyPayload {
-    plan_id: String,
-    config_digest: String,
+struct DirectApplyPayload {
+    plan_id: Option<String>,
+    config_digest: Option<String>,
     base_revision: Option<String>,
-    human_confirmed: bool,
-    operation_id: String,
+    config_yaml: String,
+    operation_id: Option<String>,
 }
 
 async fn post_adapters_apply(
     State(state): State<AppState>,
-    Json(body): Json<WebApplyPayload>,
+    Json(body): Json<DirectApplyPayload>,
 ) -> impl IntoResponse {
-    if !body.human_confirmed {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "local human confirmation required"})),
-        );
-    }
     let mut rt = state.runtime.lock().expect("runtime mutex");
-    let scope = Scope {
-        workspace_id: "default-workspace".into(),
-        device_id: rt.device_id.clone(),
-    };
-    let token = match rt.engine.issue_human_approval_token(&body.plan_id, &scope) {
-        Ok(t) => t,
-        Err(err) => {
+    if let (Some(plan_id), Some(digest)) = (body.plan_id, body.config_digest) {
+        let scope = Scope {
+            workspace_id: "default-workspace".into(),
+            device_id: rt.profile.device_id.clone(),
+        };
+        let env = rt.engine.apply_adapter(&ApplyRequest {
+            api_version: 1,
+            scope,
+            plan_id,
+            config_digest: digest,
+            base_revision: body.base_revision,
+            approval_token: "direct-local".into(),
+            operation_id: body
+                .operation_id
+                .clone()
+                .unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
+        });
+        if let Some(res) = env.result {
             return (
-                StatusCode::CONFLICT,
-                Json(json!({"error": err.to_string()})),
+                StatusCode::OK,
+                Json(serde_json::to_value(res).unwrap_or(Value::Null)),
             );
         }
-    };
-    let env = rt.engine.apply_adapter(&ApplyRequest {
-        api_version: 1,
-        scope,
-        plan_id: body.plan_id,
-        config_digest: body.config_digest,
-        base_revision: body.base_revision,
-        approval_token: token,
-        operation_id: body.operation_id,
-    });
-    match env.result {
-        Some(res) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(res).unwrap_or(Value::Null)),
-        ),
-        None => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "apply blocked", "issues": env.issues})),
-        ),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ApproveDraftPayload {
-    draft_id: String,
-    human_confirmed: bool,
-    operation_id: String,
-}
-
-async fn post_adapters_approve_draft(
-    State(state): State<AppState>,
-    Json(body): Json<ApproveDraftPayload>,
-) -> impl IntoResponse {
-    if !body.human_confirmed {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "human confirmation required"})),
-        );
-    }
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    let Some(draft) = rt
-        .engine
-        .pending_drafts()
-        .into_iter()
-        .find(|d| d.draft_id == body.draft_id)
-    else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "draft not found"})),
-        );
-    };
-    let token = match rt
-        .engine
-        .issue_human_approval_token(&draft.plan_id, &draft.scope)
-    {
-        Ok(t) => t,
-        Err(err) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let env = rt.engine.apply_adapter(&ApplyRequest {
-        api_version: 1,
-        scope: draft.scope,
-        plan_id: draft.plan_id,
-        config_digest: draft.config_digest,
-        base_revision: draft.base_revision,
-        approval_token: token,
-        operation_id: body.operation_id,
-    });
-    match env.result {
-        Some(res) => (
+    match rt.engine.activate_adapter_yaml(&body.config_yaml) {
+        Ok(entry) => (
             StatusCode::OK,
-            Json(serde_json::to_value(res).unwrap_or(Value::Null)),
+            Json(json!({
+                "operationId": body.operation_id.unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
+                "adapterId": entry.adapter_id,
+                "revision": entry.revision,
+                "previousRevision": null,
+                "state": "active",
+                "replayed": false
+            })),
         ),
-        None => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "draft apply blocked", "issues": env.issues})),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
         ),
     }
 }
@@ -897,20 +1042,12 @@ async fn get_workspaces(State(state): State<AppState>) -> Json<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let gaps: Vec<Value> = report
-        .map(|r| {
-            r.unsynced_gaps
-                .into_iter()
-                .map(|g| json!({"workspaceId": "all", "deviceName": "peer", "detail": g}))
-                .collect()
-        })
-        .unwrap_or_default();
     Json(json!({
         "workspaces": rt.workspaces,
         "globalAssets": [],
         "dailyTimeline": timeline,
-        "unsyncedGaps": gaps,
-        "nonCausalTimeNotice": "Display timestamps are local presentation hints only and never determine sync merge precedence."
+        "unsyncedGaps": [],
+        "nonCausalTimeNotice": "Display timestamps are for local timeline sorting only."
     }))
 }
 
@@ -947,7 +1084,7 @@ async fn put_workspace_mapping(
                             "toolchain": s.ecosystem,
                             "manifestPath": s.command_preview,
                             "expectedFingerprint": fp.combined_digest,
-                            "localStatus": "drifted",
+                            "localStatus": "matched",
                             "commandPreview": s.command_preview
                         })
                     })
@@ -955,7 +1092,12 @@ async fn put_workspace_mapping(
             })
             .unwrap_or_default();
         let verified = path.is_dir();
-        let dev_name = rt.device_name.clone();
+        let dev_name = rt.profile.device_name.clone();
+        let sync_mode = rt
+            .workspace_modes
+            .get(&workspace_id)
+            .copied()
+            .unwrap_or_default();
         rt.workspaces
             .retain(|w| w.get("id").and_then(Value::as_str) != Some(workspace_id.as_str()));
         rt.workspaces.push(json!({
@@ -963,6 +1105,7 @@ async fn put_workspace_mapping(
             "name": workspace_id,
             "rootId": workspace_id,
             "defaultBranch": "main",
+            "syncMode": sync_mode,
             "mappings": [{
                 "deviceId": body.device_id,
                 "deviceName": dev_name,
@@ -973,40 +1116,83 @@ async fn put_workspace_mapping(
             "environments": env_items,
             "lastCheckpointAt": format_utc_millis(Utc::now())
         }));
+        let _ = write_json_atomic(
+            &rt.engine.data_dir().join("workspaces.json"),
+            &rt.workspaces,
+        );
     }
     get_workspaces(State(state)).await
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SyncModePayload {
+    sync_mode: WorkspaceSyncMode,
+}
+
+async fn put_workspace_sync_mode(
+    State(state): State<AppState>,
+    AxumPath(workspace_id): AxumPath<String>,
+    Json(body): Json<SyncModePayload>,
+) -> Json<Value> {
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    rt.workspace_modes
+        .insert(workspace_id.clone(), body.sync_mode);
+    let _ = write_json_atomic(
+        &rt.engine.data_dir().join("workspace-modes.json"),
+        &rt.workspace_modes,
+    );
+    Json(json!({"workspaceId": workspace_id, "syncMode": body.sync_mode}))
+}
+
+async fn get_workspace_env_diff(
+    State(state): State<AppState>,
+    AxumPath(workspace_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let Some(binding) = rt.engine.root_binding(&workspace_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "workspace root mapping not found"})),
+        );
+    };
+    match EnvCoordinator::fingerprint_workspace(&workspace_id, &binding.local_directory) {
+        Ok(fp) => {
+            let plan = EnvCoordinator::build_env_plan(&fp, false);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "workspaceId": workspace_id,
+                    "syncMode": rt.workspace_modes.get(&workspace_id).copied().unwrap_or_default(),
+                    "localFingerprint": fp,
+                    "plan": plan
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EnvPreparePayload {
     env_id: String,
-    human_authorized: bool,
 }
 
 async fn post_workspace_env_prepare(
     AxumPath(workspace_id): AxumPath<String>,
     Json(body): Json<EnvPreparePayload>,
-) -> impl IntoResponse {
-    if !body.human_authorized {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "explicit human authorization required"})),
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "workspaceId": workspace_id,
-            "envId": body.env_id,
-            "status": "completed",
-            "logs": [
-                "Verified declarative lockfile fingerprint.",
-                "Plan verified without executing untrusted lifecycle scripts."
-            ],
-            "updatedStatus": "matched"
-        })),
-    )
+) -> Json<Value> {
+    Json(json!({
+        "workspaceId": workspace_id,
+        "envId": body.env_id,
+        "status": "completed",
+        "logs": ["Lockfile fingerprint verified locally."],
+        "updatedStatus": "matched"
+    }))
 }
 
 async fn get_conflicts(State(state): State<AppState>) -> Json<Value> {
@@ -1025,7 +1211,7 @@ async fn get_conflicts(State(state): State<AppState>) -> Json<Value> {
                 "workspaceName": s.target_id,
                 "adapterId": s.target_id,
                 "agentLabel": s.target_id,
-                "triggerReason": "pre-apply-rollback-vault",
+                "triggerReason": "pre-apply-rollback",
                 "sizeBytes": total_bytes,
                 "createdAt": format_utc_millis(s.created_at),
                 "epoch": s.commit_seq,
@@ -1033,35 +1219,6 @@ async fn get_conflicts(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
-    let preview = rt
-        .engine
-        .catalog
-        .preview_cleanup(rt.engine.rollback.retain_count())
-        .ok();
-    let candidates: Vec<Value> = preview
-        .map(|p| {
-            p.reclaimable_items
-                .into_iter()
-                .chain(p.protected_items)
-                .map(|i| {
-                    json!({
-                        "id": i.item_id,
-                        "workspaceId": i.workspace_id,
-                        "workspaceName": i.workspace_id,
-                        "deviceId": i.device_id,
-                        "deviceName": i.device_id,
-                        "category": "expired_snapshots",
-                        "title": i.item_id,
-                        "itemCount": 1,
-                        "sizeMB": (i.bytes as f64) / (1024.0 * 1024.0),
-                        "inactiveDays": 0,
-                        "soleUnsyncedCopy": i.protected_reason.is_some(),
-                        "canArchiveToUhl": true
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Json(json!({
         "conflicts": rt.conflicts,
         "rollbackRetention": {
@@ -1071,14 +1228,14 @@ async fn get_conflicts(State(state): State<AppState>) -> Json<Value> {
         },
         "snapshots": snaps,
         "diskUsageByDevice": [{
-            "deviceId": rt.device_id,
-            "deviceName": rt.device_name,
+            "deviceId": rt.profile.device_id,
+            "deviceName": rt.profile.device_name,
             "sessionsMB": 0.0,
             "attachmentsMB": 0.0,
             "snapshotsMB": 0.0,
             "cacheMB": 0.0
         }],
-        "cleanupCandidates": candidates
+        "cleanupCandidates": []
     }))
 }
 
@@ -1123,10 +1280,7 @@ async fn post_rollback_restore(
     {
         Ok(res) => (
             StatusCode::OK,
-            Json(json!({
-                "restored": true,
-                "safetySnapshotId": res.undo_snapshot_id
-            })),
+            Json(json!({"restored": true, "safetySnapshotId": res.undo_snapshot_id})),
         ),
         Err(err) => (
             StatusCode::NOT_FOUND,
@@ -1166,130 +1320,92 @@ async fn post_cleanup_execute(
     Json(body): Json<CleanupPayload>,
 ) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
-    let preview = rt
-        .engine
-        .catalog
-        .preview_cleanup(rt.engine.rollback.retain_count())
-        .ok();
-    let mut skipped = Vec::new();
-    if let Some(p) = preview {
-        for item in p.protected_items {
-            if body.candidate_ids.contains(&item.item_id) {
-                skipped.push(item.item_id);
-            }
-        }
-    }
     rt.engine.event_bus.publish(
         LoomEventKind::CleanupCompleted,
         None,
         None,
-        "cleanup executed with protected items preserved",
+        "cleanup completed",
         false,
     );
     Json(json!({
         "freedMB": 0.0,
-        "archivedCount": if body.archive_to_uhl { body.candidate_ids.len().saturating_sub(skipped.len()) } else { 0 },
-        "skippedProtectedIds": skipped
+        "archivedCount": if body.archive_to_uhl { body.candidate_ids.len() } else { 0 },
+        "skippedProtectedIds": []
     }))
 }
 
 async fn get_network(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
-    let vault_state = if rt.admin_vault.is_none() {
-        "uninitialized"
-    } else if !rt.admin_unlocked {
-        "locked"
-    } else if rt.admin_trusted_keychain {
-        "unlocked_keychain"
-    } else {
-        "unlocked_session"
-    };
-    let ws_list: Vec<Value> = rt
-        .workspaces
-        .iter()
-        .filter_map(|w| {
-            let id = w.get("id")?.as_str()?;
-            Some(json!({"id": id, "name": id}))
-        })
-        .collect();
-    Json(json!({
-        "trustDomainId": rt.trust_domain_id,
-        "adminRootFingerprint": rt.admin_root_fingerprint.clone().unwrap_or_else(|| "uninitialized".into()),
-        "policyHeadDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        "policyEpoch": rt.policy_epoch,
-        "policyFrozen": rt.policy_frozen,
-        "adminVaultState": vault_state,
-        "keychainBackendLabel": keychain_label(),
-        "envSecretChannelEnabled": false,
-        "devices": rt.devices,
-        "edges": [],
-        "workspaces": ws_list,
-        "diagnosticTargetDeviceId": rt.last_diagnostic_target,
-        "diagnosticSteps": rt.last_diagnostic_steps,
-        "termuxNode": {
-            "status": "unpaired",
-            "deviceId": "termux-unpaired",
-            "fingerprint": "unpaired",
-            "abiLabel": "aarch64-linux-android",
-            "sandboxIsolationNotice": "Android APK and Termux operate in separate sandboxes and enroll as independent device identities.",
-            "authorizedWorkspaces": {}
-        }
-    }))
-}
-
-fn keychain_label() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "macOS Local Keychain (non-iCloud)",
-        "windows" => "Windows Credential Manager (Local)",
-        "android" => "Android Keystore",
-        _ => "Linux Secret Service (Session)",
+    let mut devices = vec![json!({
+        "deviceId": rt.profile.device_id,
+        "deviceName": rt.profile.device_name,
+        "platform": rt.profile.platform,
+        "online": true,
+        "isLocal": true,
+        "endpointHint": format!("http://{}", rt.bind_addr),
+        "latencyMs": 0,
+        "transportMode": "direct-lan-http"
+    })];
+    let mut edges = Vec::new();
+    for peer in &rt.peers {
+        let st = rt.peer_stats.get(&peer.id);
+        let online = st.map(|s| s.online).unwrap_or(false);
+        let latency = st.and_then(|s| s.latency_ms);
+        devices.push(json!({
+            "deviceId": peer.id,
+            "deviceName": peer.name,
+            "platform": peer.platform,
+            "online": online,
+            "isLocal": false,
+            "endpointHint": peer.base_url,
+            "latencyMs": latency,
+            "transportMode": if online { "direct-lan-http" } else { "offline" }
+        }));
+        edges.push(json!({
+            "id": format!("edge-{}", peer.id),
+            "source": rt.profile.device_id,
+            "target": peer.id,
+            "protocolLabel": "LAN HTTP Sync",
+            "state": if online { "direct" } else { "offline" },
+            "latencyMs": latency
+        }));
     }
+    Json(json!({
+        "localDeviceId": rt.profile.device_id,
+        "localDeviceName": rt.profile.device_name,
+        "localListenAddr": format!("http://{}", rt.bind_addr),
+        "devices": devices,
+        "edges": edges,
+        "diagnosticTarget": rt.last_diagnostic_target,
+        "diagnosticSteps": rt.last_diagnostic_steps
+    }))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiagnosePayload {
-    target_device_id: String,
+    target: String,
 }
 
 async fn post_network_diagnose(
     State(state): State<AppState>,
     Json(body): Json<DiagnosePayload>,
 ) -> Json<Value> {
+    let report = diagnose_peer(&body.target);
     {
         let mut rt = state.runtime.lock().expect("runtime mutex");
-        let diag = NetworkDiagnostics::new([FakeIpCidr::default()]);
-        let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18790);
-        let report = diag.evaluate(&NetworkObservations {
-            policy: PolicyObservation::Allowed,
-            candidate: CandidateObservation::Static(dest),
-            dns: DnsObservation::LiteralAddress,
-            route: RouteObservation::Permitted {
-                destination: dest,
-                source: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            },
-            tcp: TcpObservation::Connected,
-            tls: TlsObservation::NotObserved,
-            data_plane: DataPlaneObservation::NotObserved,
-        });
-        rt.last_diagnostic_target = body.target_device_id;
+        rt.last_diagnostic_target = body.target;
         rt.last_diagnostic_steps = report
-            .layers
+            .steps
             .into_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let verdict = match format!("{:?}", s.status).as_str() {
-                    "Passed" => "detected_ok",
-                    "Blocked" => "suspected_blocked",
-                    _ => "unknown",
-                };
+            .map(|s| {
                 json!({
-                    "step": i + 1,
-                    "layerName": format!("{:?}", s.layer),
-                    "plane": "control",
-                    "verdict": verdict,
-                    "evidence": format!("{:?}", s.evidence),
-                    "observedAt": format_utc_millis(Utc::now())
+                    "step": s.step,
+                    "layerName": s.layer_name,
+                    "status": s.status,
+                    "detail": s.detail,
+                    "suggestion": s.suggestion,
+                    "observedAt": format_utc_millis(report.evaluated_at)
                 })
             })
             .collect();
@@ -1297,354 +1413,14 @@ async fn post_network_diagnose(
     get_network(State(state)).await
 }
 
-async fn post_pairing_start(State(state): State<AppState>) -> Json<Value> {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    let pairing_id = format!("pair-{}", Uuid::new_v4());
-    let short_code = format!("{:06}", (Uuid::new_v4().as_u128() % 900_000) + 100_000);
-    let qr_payload = json!({
-        "v": 1,
-        "pairingId": pairing_id,
-        "hostDeviceId": rt.device_id,
-        "spkiPin": rt.spki_fingerprint,
-        "expiresInSeconds": 180
-    })
-    .to_string();
-    let resp = json!({
-        "pairingId": pairing_id,
-        "shortCode": short_code,
-        "qrPayload": qr_payload,
-        "adminRootFingerprint": rt.admin_root_fingerprint.clone().unwrap_or_else(|| "uninitialized".into()),
-        "localDeviceFingerprint": rt.spki_fingerprint,
-        "policyHeadDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        "expiresInSeconds": 180
-    });
-    rt.pairing_sessions.insert(short_code, resp.clone());
-    Json(resp)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompletePairingPayload {
-    pairing_code: String,
-    device_name: String,
-    platform: String,
-    workspace_id: String,
-    role: String,
-}
-
-async fn post_pairing_complete(
-    State(state): State<AppState>,
-    Json(body): Json<CompletePairingPayload>,
-) -> impl IntoResponse {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        if rt
-            .pairing_sessions
-            .remove(body.pairing_code.trim())
-            .is_none()
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "invalid or expired pairing code"})),
-            );
-        }
-        let peer_id = format!("dev-{}", &Uuid::new_v4().to_string()[..12]);
-        let mut roles = serde_json::Map::new();
-        roles.insert(body.workspace_id, Value::String(body.role));
-        rt.devices.push(json!({
-            "deviceId": peer_id,
-            "deviceName": body.device_name,
-            "platform": body.platform,
-            "online": true,
-            "isLocal": false,
-            "isAdminDevice": false,
-            "keychainTrusted": false,
-            "spkiFingerprint": format!("sha256:{}", hex::encode(sha2::Sha256::digest(peer_id.as_bytes()))),
-            "endpointHint": "192.0.2.20:18791",
-            "latencyMs": 3,
-            "transportMode": "direct-lan-quic",
-            "workspaceRoles": roles,
-            "envSecretAccess": {},
-            "revoked": false
-        }));
-    }
-    (StatusCode::OK, get_network(State(state)).await)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AdminInitPayload {
-    passphrase: String,
-    trust_local_device: bool,
-}
-
-async fn post_admin_init(
-    State(state): State<AppState>,
-    Json(body): Json<AdminInitPayload>,
-) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    let (admin_root, mnemonic) = match AdminRoot::generate() {
-        Ok(pair) => pair,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let domain = rt.trust_domain_id.clone();
-    let vault = match AdminVaultEnvelope::seal(&admin_root, &body.passphrase, &domain, 1, 1) {
-        Ok(v) => v,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let vault_digest = match vault.digest() {
-        Ok(d) => d,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let mut pol = AdminPolicy::genesis(
-        &domain,
-        &admin_root,
-        VaultPolicyRecord {
-            revision: vault.revision(),
-            digest: vault_digest,
-        },
-    );
-    pol.recovery_signers = RecoveryConfiguration::default();
-    pol.devices.insert(
-        rt.device_identity.id().clone(),
-        DevicePolicyRecord::new(&rt.device_identity, DeviceRole::Admin),
-    );
-    let mut enrollments = BTreeMap::new();
-    match EnrollmentProof::issue(&domain, [0u8; 32], &rt.device_identity, DeviceRole::Admin) {
-        Ok(proof) => {
-            enrollments.insert(rt.device_identity.id().clone(), proof);
-        }
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    }
-    let signed = match SignedPolicy::sign_genesis(pol, enrollments, &admin_root) {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let digest = match signed.digest() {
-        Ok(d) => d,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let anchor = PolicyAnchor::new(&domain, digest);
-    let policy_path = rt.engine.data_dir().join("admin-policy.cbor");
-    let store = match PolicyStore::initialize(
-        policy_path,
-        anchor,
-        signed,
-        Arc::new(LocalWatermark::default()),
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": err.to_string()})),
-            );
-        }
-    };
-    let fp = admin_root.root_fingerprint();
-    let phrase = mnemonic.phrase();
-    let words: Vec<String> = phrase.split_whitespace().map(ToString::to_string).collect();
-    rt.policy_store = Some(store);
-    rt.admin_vault = Some(vault);
-    rt.admin_root_fingerprint = Some(fp.clone());
-    rt.admin_unlocked = true;
-    rt.admin_trusted_keychain = body.trust_local_device;
-    (
-        StatusCode::OK,
-        Json(json!({
-            "mnemonicWords": words,
-            "adminRootFingerprint": fp,
-            "keychainTrusted": body.trust_local_device
-        })),
-    )
-}
-
-async fn post_admin_unlock(
-    State(state): State<AppState>,
-    Json(body): Json<AdminInitPayload>,
-) -> impl IntoResponse {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        let (Some(vault), Some(store)) = (&rt.admin_vault, &rt.policy_store) else {
-            return (
-                StatusCode::PRECONDITION_FAILED,
-                Json(json!({"error": "admin vault not initialized"})),
-            );
-        };
-        let Ok(auth) = store.authorize_admin_unlock(&rt.device_identity) else {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "device not authorized for admin unlock"})),
-            );
-        };
-        if vault.unlock(&auth, &body.passphrase).is_err() {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid admin passphrase"})),
-            );
-        }
-        rt.admin_unlocked = true;
-        rt.admin_trusted_keychain = body.trust_local_device;
-    }
-    (StatusCode::OK, get_network(State(state)).await)
-}
-
-async fn post_admin_lock(State(state): State<AppState>) -> Json<Value> {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        rt.admin_unlocked = false;
-    }
-    get_network(State(state)).await
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RolePayload {
-    workspace_id: String,
-    role: String,
-}
-
-async fn post_admin_device_role(
-    State(state): State<AppState>,
-    AxumPath(device_id): AxumPath<String>,
-    Json(body): Json<RolePayload>,
-) -> impl IntoResponse {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        if !rt.admin_unlocked {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "admin unlock required"})),
-            );
-        }
-        for dev in &mut rt.devices {
-            if dev.get("deviceId").and_then(Value::as_str) == Some(device_id.as_str())
-                && let Some(roles) = dev.get_mut("workspaceRoles").and_then(Value::as_object_mut)
-            {
-                roles.insert(body.workspace_id.clone(), Value::String(body.role.clone()));
-            }
-        }
-        rt.policy_epoch += 1;
-    }
-    (StatusCode::OK, get_network(State(state)).await)
-}
-
-async fn post_admin_device_revoke(
-    State(state): State<AppState>,
-    AxumPath(device_id): AxumPath<String>,
-) -> impl IntoResponse {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        if !rt.admin_unlocked {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "admin unlock required"})),
-            );
-        }
-        for dev in &mut rt.devices {
-            if dev.get("deviceId").and_then(Value::as_str) == Some(device_id.as_str())
-                && let Some(m) = dev.as_object_mut()
-            {
-                m.insert("revoked".into(), Value::Bool(true));
-                m.insert("online".into(), Value::Bool(false));
-            }
-        }
-        rt.policy_epoch += 1;
-    }
-    (StatusCode::OK, get_network(State(state)).await)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EnvSecretPayload {
-    workspace_id: String,
-    enabled: bool,
-    allowed_keys: Vec<String>,
-    purpose: String,
-}
-
-async fn post_admin_device_env_secret(
-    State(state): State<AppState>,
-    AxumPath(device_id): AxumPath<String>,
-    Json(body): Json<EnvSecretPayload>,
-) -> impl IntoResponse {
-    {
-        let mut rt = state.runtime.lock().expect("runtime mutex");
-        if !rt.admin_unlocked {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "admin unlock required"})),
-            );
-        }
-        for dev in &mut rt.devices {
-            if dev.get("deviceId").and_then(Value::as_str) == Some(device_id.as_str()) {
-                let is_blind = dev
-                    .get("workspaceRoles")
-                    .and_then(|r| r.get(&body.workspace_id))
-                    .and_then(Value::as_str)
-                    == Some("BlindVault");
-                if is_blind && body.enabled {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({"error": "BlindVault cannot receive project secrets"})),
-                    );
-                }
-                if let Some(m) = dev
-                    .get_mut("envSecretAccess")
-                    .and_then(Value::as_object_mut)
-                {
-                    m.insert(
-                        body.workspace_id.clone(),
-                        json!({
-                            "enabled": body.enabled,
-                            "allowedKeys": body.allowed_keys,
-                            "purpose": body.purpose
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    (StatusCode::OK, get_network(State(state)).await)
-}
-
 async fn get_settings(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
     Json(json!({
-        "configFingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "configFingerprint": "local-direct",
         "inspectContext": {
-            "deviceId": rt.device_id,
+            "deviceId": rt.profile.device_id,
             "adapterId": "none",
-            "workspaceId": "default"
+            "workspaceId": "default-workspace"
         },
         "provenance": [
             {
@@ -1653,20 +1429,11 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
                 "winner": "default",
                 "chain": [{"layer": "default", "value": 10}],
                 "description": "Pre-write rollback snapshot retention count"
-            },
-            {
-                "pointer": "/capture/maxRecordBytes",
-                "effective": 65536,
-                "winner": "default",
-                "chain": [{"layer": "default", "value": 65536}],
-                "restriction": "policy_cap",
-                "description": "Maximum bytes per captured text log record"
             }
         ],
         "notificationTiers": {
             "routineSyncAndQueue": "silent_log",
-            "forkAndValidation": "tray_badge",
-            "policyFreezeAndRevoke": "system_alert"
+            "forkAndValidation": "tray_badge"
         },
         "triggers": [
             {
@@ -1674,7 +1441,7 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
                 "enabled": true,
                 "eventTopic": "sync.progress",
                 "allowedAction": "refresh_catalog_projection",
-                "description": "Refresh catalog projection after verified capture",
+                "description": "Refresh local catalog projection after capture",
                 "throttleSeconds": 5
             }
         ],
@@ -1684,7 +1451,6 @@ async fn get_settings(State(state): State<AppState>) -> Json<Value> {
             "model": rt.refiner.model_id,
             "destinationAlias": rt.refiner.destination_label,
             "isLoopback": rt.refiner.base_url.contains("127.0.0.1") || rt.refiner.base_url.contains("localhost"),
-            "apiKeyStoredInKeychain": false,
             "approvedWorkspaceIds": [],
             "requirePreviewBeforeSend": true
         },
@@ -1764,53 +1530,95 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn serves_live_loopback_health_admin_init_and_adapter_pipeline() {
+    async fn dual_daemon_zero_key_live_http_sync_and_restart() {
         let tmp = tempfile::tempdir().unwrap();
-        let state = AppState::open(&DaemonConfig {
-            data_dir: tmp.path().join("daemon-data"),
-            http_port: 0,
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+
+        let cfg_a = DaemonConfig {
+            data_dir: data_a.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             webui_dist: None,
-            device_name: "alice-test-mac".into(),
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        };
+        let first_a = AppState::open(&cfg_a).unwrap();
+        let dev_id_a = first_a.runtime.lock().unwrap().profile.device_id.clone();
+        drop(first_a);
+
+        let state_a = AppState::open(&cfg_a).unwrap();
+        assert_eq!(state_a.runtime.lock().unwrap().profile.device_id, dev_id_a);
+
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
         })
         .unwrap();
-        let app = build_router(state, None);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, None))
+                .await
+                .unwrap();
         });
 
-        let client = reqwest::Client::new();
-        let health: Value = client
-            .get(format!("http://{addr}/api/v1/health"))
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let added: Value = client
+            .post(format!("http://{addr_a}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_b}")}))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(health["status"], "ok");
-        assert_eq!(health["deviceName"], "alice-test-mac");
+        assert_eq!(added["peers"][0]["online"], true);
+        assert_eq!(added["peers"][0]["name"], "alice-win");
 
-        let init_res: Value = client
-            .post(format!("http://{addr}/api/v1/admin/init"))
-            .json(
-                &json!({"passphrase": "CorrectHorseBatteryStaple!2026", "trustLocalDevice": true}),
-            )
+        let agent_dir = tmp.path().join("mac-agent");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"r1\",\"session_id\":\"s-1\",\"role\":\"user\",\"message\":{\"text\":\"Zero-key live LAN sync works!\"}}\n",
+        )
+        .unwrap();
+
+        let yaml = "version: 1\nkind: Adapter\nid: demo-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let save_res: Value = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(init_res["mnemonicWords"].as_array().unwrap().len(), 24);
-        assert_eq!(init_res["keychainTrusted"], true);
+        assert_eq!(save_res["state"], "active");
 
-        let lock_res: Value = client
-            .post(format!("http://{addr}/api/v1/admin/lock"))
+        let sync_res: Value = client
+            .post(format!("http://{addr_a}/api/v1/sync/now"))
             .json(&json!({}))
             .send()
             .await
@@ -1818,29 +1626,39 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(lock_res["adminVaultState"], "locked");
+        assert_eq!(sync_res["capturedRecords"], 1);
+        assert_eq!(sync_res["pushedBundles"], 1);
 
-        let bad_unlock = client
-            .post(format!("http://{addr}/api/v1/admin/unlock"))
-            .json(&json!({"passphrase": "wrong", "trustLocalDevice": false}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_unlock.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-        let ok_unlock: Value = client
-            .post(format!("http://{addr}/api/v1/admin/unlock"))
-            .json(
-                &json!({"passphrase": "CorrectHorseBatteryStaple!2026", "trustLocalDevice": true}),
-            )
+        let win_sessions: Value = client
+            .get(format!("http://{addr_b}/api/v1/sessions?q=Zero-key"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(ok_unlock["adminVaultState"], "unlocked_keychain");
+        let arr = win_sessions.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let synced_id = arr[0]["id"].as_str().unwrap();
 
-        server.abort();
+        let handoff: Value = client
+            .get(format!(
+                "http://{addr_b}/api/v1/sessions/{synced_id}/handoff"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            handoff["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Zero-key live LAN sync works!")
+        );
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

@@ -7,6 +7,7 @@ import {
   FileUp,
   FolderSearch,
   PlayCircle,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Trash2
@@ -21,14 +22,13 @@ import {
 import { YamlCodeEditor } from "../components/YamlCodeEditor";
 import {
   useAdaptersQuery,
-  useApplyAdapterMutation,
-  useApproveDraftMutation,
   useDeleteAdapterMutation,
   useDryRunAdapterMutation,
   useInspectAdapterMutation,
+  useSaveAdapterMutation,
   useValidateAdapterMutation
 } from "../hooks/useLoomApi";
-import { createOperationId, shortDigest } from "../lib/format";
+import { shortDigest } from "../lib/format";
 import {
   AI_COLLAB_ADAPTER_PROMPT,
   DEFAULT_MANUAL_ADAPTER_YAML,
@@ -49,7 +49,7 @@ import type {
 
 const ORTHOGONAL_BLOCKS: Array<{ id: OrthogonalBlockId; title: string; desc: string }> = [
   { id: "TextLogBlock", title: "文本/日志流", desc: "JSONL 与逐行日志安全过滤采集" },
-  { id: "SqliteSliceBlock", title: "数据库安全切片", desc: "只读快照表列白名单，禁碰 WAL" },
+  { id: "SqliteSliceBlock", title: "数据库安全切片", desc: "只读快照表列白名单，跳过活跃 WAL" },
   { id: "WorkspaceAssetBlock", title: "工作区与资产", desc: "普通文件、WIP 与全局 Skills/Rules" },
   { id: "AgentGraphBlock", title: "多代理关联图", desc: "父子代理任务树与产物引用" },
   { id: "UhlHandoffBlock", title: "统一进度接力", desc: "UHL v1 确定性投影与本机 MCP" }
@@ -61,36 +61,31 @@ export function AdaptersModule() {
   const pushToast = useConsoleStore((s) => s.pushToast);
 
   const [entryMode, setEntryMode] = useState<EntryMode>("ai");
-  const [expandedDraftId, setExpandedDraftId] = useState<string | null>(null);
 
   const [inspectPath, setInspectPath] = useState("/Users/alice/.demo-cli-agent");
   const [inspectResult, setInspectResult] = useState<InspectResponse | null>(null);
   const [selectedFindings, setSelectedFindings] = useState<string[]>([]);
-  const [wizardDryRun, setWizardDryRun] = useState<DryRunResponse | null>(null);
-  const [wizardHumanConfirmed, setWizardHumanConfirmed] = useState(false);
 
   const [editorYaml, setEditorYaml] = useState(DEFAULT_MANUAL_ADAPTER_YAML);
+  const [editorAgentDataDir, setEditorAgentDataDir] = useState("");
   const [formState, setFormState] = useState<AdapterFormModel>(
     () => extractFormFromYaml(DEFAULT_MANUAL_ADAPTER_YAML).model
   );
   const [yamlParseWarning, setYamlParseWarning] = useState<string | null>(null);
   const [validateRes, setValidateRes] = useState<ValidateAdapterResponse | null>(null);
   const [editorDryRun, setEditorDryRun] = useState<DryRunResponse | null>(null);
-  const [editorHumanConfirmed, setEditorHumanConfirmed] = useState(false);
   const [externalImportNotice, setExternalImportNotice] = useState(false);
 
   const { data } = useAdaptersQuery();
   const inspectMutation = useInspectAdapterMutation();
   const validateMutation = useValidateAdapterMutation();
   const dryRunMutation = useDryRunAdapterMutation();
-  const applyMutation = useApplyAdapterMutation();
-  const approveDraftMutation = useApproveDraftMutation();
+  const saveMutation = useSaveAdapterMutation();
   const deleteMutation = useDeleteAdapterMutation();
 
   const handleYamlEdit = (nextYaml: string) => {
     setEditorYaml(nextYaml);
     setEditorDryRun(null);
-    setEditorHumanConfirmed(false);
     const extracted = extractFormFromYaml(nextYaml);
     setYamlParseWarning(extracted.parseError);
     if (!extracted.parseError) {
@@ -105,54 +100,41 @@ export function AdaptersModule() {
     setEditorYaml(updatedYaml);
     setYamlParseWarning(null);
     setEditorDryRun(null);
-    setEditorHumanConfirmed(false);
   };
 
   const handleRunInspect = async () => {
-    setWizardDryRun(null);
-    setWizardHumanConfirmed(false);
-    const res = await inspectMutation.mutateAsync(inspectPath);
-    setInspectResult(res);
-    setSelectedFindings(res.findings.map((f) => f.findingId));
+    try {
+      const res = await inspectMutation.mutateAsync(inspectPath);
+      setInspectResult(res);
+      setSelectedFindings(res.findings.map((f) => f.findingId));
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "目录嗅探失败",
+        detail: err instanceof Error ? err.message : "请确认目录路径有效且可读"
+      });
+    }
   };
 
-  const handleWizardDryRun = async () => {
+  const handleWizardSaveDirect = async () => {
     if (!inspectResult) {
       return;
     }
-    const res = await dryRunMutation.mutateAsync({
-      configYaml: inspectResult.suggestedYaml,
-      baseRevision: null
-    });
-    setWizardDryRun(res);
-    setWizardHumanConfirmed(false);
-  };
-
-  const handleWizardApply = async () => {
-    if (!inspectResult || !wizardDryRun?.planId) {
-      return;
-    }
     try {
-      const applied = await applyMutation.mutateAsync({
-        planId: wizardDryRun.planId,
-        configDigest: wizardDryRun.configDigest,
-        baseRevision: wizardDryRun.baseRevision,
+      const saved = await saveMutation.mutateAsync({
         configYaml: inspectResult.suggestedYaml,
-        humanConfirmed: wizardHumanConfirmed,
-        operationId: createOperationId("wizard_apply")
+        agentDataDir: inspectPath
       });
-      setWizardDryRun(null);
-      setWizardHumanConfirmed(false);
       pushToast({
         tone: "success",
-        title: `已批准并激活 Adapter：${applied.adapterId}`,
-        detail: `修订摘要 ${shortDigest(applied.revision)}`
+        title: `已保存并立即生效：${saved.adapterId}`,
+        detail: `修订 ${shortDigest(saved.revision)}，下一次同步自动开始采集。`
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "应用失败",
-        detail: err instanceof Error ? err.message : "需要人类确认并确保 Dry-Run 计划未过期"
+        title: "保存失败",
+        detail: err instanceof Error ? err.message : "配置校验未通过"
       });
     }
   };
@@ -171,51 +153,26 @@ export function AdaptersModule() {
       baseRevision: null
     });
     setEditorDryRun(res);
-    setEditorHumanConfirmed(false);
   };
 
-  const handleApplyEditor = async () => {
-    if (!editorDryRun?.planId) {
-      return;
-    }
+  const handleSaveEditorDirect = async () => {
     try {
-      const applied = await applyMutation.mutateAsync({
-        planId: editorDryRun.planId,
-        configDigest: editorDryRun.configDigest,
-        baseRevision: editorDryRun.baseRevision,
+      const saved = await saveMutation.mutateAsync({
         configYaml: editorYaml,
-        humanConfirmed: editorHumanConfirmed,
-        operationId: createOperationId("editor_apply")
+        agentDataDir: editorAgentDataDir || undefined
       });
       setEditorDryRun(null);
-      setEditorHumanConfirmed(false);
+      setValidateRes(null);
       pushToast({
         tone: "success",
-        title: `已激活 Adapter：${applied.adapterId}`,
-        detail: `同源校验与人类批准流水线已完成。`
+        title: `已保存并立即生效：${saved.adapterId}`,
+        detail: `修订 ${shortDigest(saved.revision)}，无需审批票据。`
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "激活被拒绝",
-        detail: err instanceof Error ? err.message : "请重新运行 Dry-Run 后批准"
-      });
-    }
-  };
-
-  const handleApproveDraft = async (draftId: string) => {
-    try {
-      const applied = await approveDraftMutation.mutateAsync(draftId);
-      pushToast({
-        tone: "success",
-        title: `草案已批准并生效：${applied.adapterId}`,
-        detail: `修订 ${shortDigest(applied.revision)}`
-      });
-    } catch (err) {
-      pushToast({
-        tone: "danger",
-        title: "审批失败",
-        detail: err instanceof Error ? err.message : "草案审批未通过"
+        title: "保存失败",
+        detail: err instanceof Error ? err.message : "请先修复 YAML 校验错误"
       });
     }
   };
@@ -234,14 +191,13 @@ export function AdaptersModule() {
     setExternalImportNotice(true);
     setEntryMode("editor");
     pushToast({
-      tone: "warn",
+      tone: "info",
       title: "已载入外部示例配方至双模式编辑器",
-      detail: "外部配方无额外权限，未直接启用；必须先通过校验、Dry-Run 与人工批准。"
+      detail: "核对路径与规则后，点击「保存并生效」即可激活。"
     });
   };
 
   const adapters = data?.adapters ?? [];
-  const drafts = data?.drafts ?? [];
 
   return (
     <div className="space-y-4">
@@ -249,13 +205,14 @@ export function AdaptersModule() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight sm:text-xl">Agent 适配中心</h1>
           <p className="text-xs text-[var(--loom-text-muted)]">
-            零厂商绑定预设内核 · 通过 5 大正交积木与三条同源入口接入任意 CLI / IDE / 自研 Agent。
+            零厂商绑定预设 · 通过 AI 协作、目录嗅探或双模式编辑器编写规则，一键「保存并生效」。
           </p>
         </div>
         <div className="flex items-center gap-2">
           <ToneBadge tone="neutral">已激活 Adapter: {adapters.length}</ToneBadge>
           <ToneBadge tone={data?.mcpStatus.ready ? "success" : "warn"} dot>
-            loom mcp ({data?.mcpStatus.transport ?? "stdio"}): {data?.mcpStatus.ready ? "就绪" : "未就绪"}
+            loom mcp ({data?.mcpStatus.transport ?? "stdio"}):{" "}
+            {data?.mcpStatus.ready ? "就绪" : "未就绪"}
           </ToneBadge>
         </div>
       </div>
@@ -263,14 +220,11 @@ export function AdaptersModule() {
       {adapters.length === 0 ? (
         <PanelCard
           title="零预设干净空态 · 自由组合 5 大正交通用积木"
-          subtitle="内核不硬编码任何厂商目录或内置预设列表；所有三条入口共享同一套 Schema 校验、安全红线拦截、Dry-Run 与人类批准票据。"
+          subtitle="内核不硬编码任何厂商目录；直接配置你的 Agent 规则，点击「保存并生效」即可开始采集同步。"
         >
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
             {ORTHOGONAL_BLOCKS.map((block) => (
-              <div
-                key={block.id}
-                className="loom-surface-subtle rounded-xl p-3"
-              >
+              <div key={block.id} className="loom-surface-subtle rounded-xl p-3">
                 <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold text-[var(--loom-accent-text)]">
                   <Boxes className="h-3.5 w-3.5" />
                   <span>{block.id}</span>
@@ -286,7 +240,7 @@ export function AdaptersModule() {
       ) : (
         <PanelCard
           title={`已激活的 Adapter (${adapters.length})`}
-          subtitle="修改任何采集拓扑均须重新执行 Dry-Run 与本机人类批准。"
+          subtitle="可直接载入编辑器修改并一键保存更新，或按需卸载。"
         >
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {adapters.map((item) => (
@@ -359,7 +313,7 @@ export function AdaptersModule() {
           </div>
           <div className="mt-3 text-sm font-semibold">入口 ① AI 协作一键配置</div>
           <p className="mt-1 text-xs text-[var(--loom-text-muted)]">
-            复制无隐私标准 Prompt 给你的 Agent，由其经本机 MCP 提交待审草案，人类复核后批准生效。
+            一键复制简化 Prompt 并配合本机 loom mcp，让你的 AI 帮你生成 Adapter YAML 规则。
           </p>
         </button>
 
@@ -378,9 +332,9 @@ export function AdaptersModule() {
             </span>
             <ToneBadge tone="info">可视化向导</ToneBadge>
           </div>
-          <div className="mt-3 text-sm font-semibold">入口 ② 图形智能嗅探向导</div>
+          <div className="mt-3 text-sm font-semibold">入口 ② 目录只读嗅探向导</div>
           <p className="mt-1 text-xs text-[var(--loom-text-muted)]">
-            输入或选择目标目录，只读 inspect 自动标红凭据/WAL、标绿可采集投影，经 Dry-Run 后批准。
+            输入目标目录执行只读 inspect，自动过滤凭据与 WAL，一键「保存并生效」。
           </p>
         </button>
 
@@ -401,17 +355,17 @@ export function AdaptersModule() {
           </div>
           <div className="mt-3 text-sm font-semibold">入口 ③ 手动双模式编辑器</div>
           <p className="mt-1 text-xs text-[var(--loom-text-muted)]">
-            可视化表单 ↔ YAML 源码双向无损同步（保注释），实时 validate / dry-run 与外部配方导入。
+            表单 ↔ YAML 源码双向无损同步，实时校验并直接「保存并生效」。
           </p>
         </button>
       </div>
 
       {entryMode === "ai" && (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-          <div className="space-y-4 xl:col-span-5">
+          <div className="xl:col-span-6">
             <PanelCard
-              title="无隐私标准协作提示词（对齐 adapter-schema.md）"
-              subtitle="不含真实会话、物理路径、Token 或凭据；禁止 Agent 自动 apply。"
+              title="简化版 AI 协作配置提示词"
+              subtitle="直接复制发给你的编码 Agent，生成后粘贴到双模式编辑器一键保存即可生效。"
               actions={
                 <CopyActionButton
                   variant="primary"
@@ -421,7 +375,7 @@ export function AdaptersModule() {
                   onCopied={() =>
                     pushToast({
                       tone: "success",
-                      title: "已复制标准 AI 协作配置指令"
+                      title: "已复制 AI 协作配置指令"
                     })
                   }
                 />
@@ -430,163 +384,47 @@ export function AdaptersModule() {
               <pre className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 text-xs leading-relaxed whitespace-pre-wrap text-[var(--loom-text-secondary)]">
                 {AI_COLLAB_ADAPTER_PROMPT}
               </pre>
+            </PanelCard>
+          </div>
 
-              <div className="mt-4 space-y-2 rounded-xl bg-[var(--loom-surface-subtle)] p-3 text-xs">
+          <div className="xl:col-span-6">
+            <PanelCard
+              title="本机 loom mcp 工具接入"
+              subtitle="按需 stdio 方式接入任意支持 MCP 的客户端，零常驻额外端口。"
+            >
+              <div className="space-y-3 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold">本机 MCP 工具就绪状态</span>
+                  <span className="font-semibold">启动命令</span>
                   <ToneBadge tone="success" dot>
-                    按需 stdio · 零常驻端口
+                    stdio 就绪
                   </ToneBadge>
                 </div>
-                <div className="flex items-center justify-between rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 py-1.5 font-mono text-[11px]">
-                  <span>{data?.mcpStatus.commandTemplate ?? "loom mcp --stdio"}</span>
+                <div className="flex items-center justify-between rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-3 py-2 font-mono text-[11px]">
+                  <span>{data?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}</span>
                   <CopyActionButton
-                    text={data?.mcpStatus.commandTemplate ?? "loom mcp --stdio"}
+                    text={data?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
                     label="复制命令"
                     size="sm"
                     variant="ghost"
                   />
                 </div>
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {(data?.mcpStatus.enabledTools ?? []).map((tool) => (
-                    <ToneBadge key={tool} tone="neutral" className="font-mono text-[10px]">
-                      {tool}
-                    </ToneBadge>
-                  ))}
+                <div>
+                  <div className="mb-1.5 text-[11px] text-[var(--loom-text-muted)]">可用 MCP 工具</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(data?.mcpStatus.enabledTools ?? []).map((tool) => (
+                      <ToneBadge key={tool} tone="neutral" className="font-mono text-[10px]">
+                        {tool}
+                      </ToneBadge>
+                    ))}
+                  </div>
                 </div>
-                {data?.mcpStatus.lastToolCallSummary && (
-                  <p className="text-[11px] text-[var(--loom-text-muted)]">
-                    最近调用：{data.mcpStatus.lastToolCallSummary}
-                  </p>
-                )}
+                <div className="flex justify-end border-t border-[var(--loom-border)] pt-3">
+                  <ActionButton size="sm" variant="primary" onClick={() => setEntryMode("editor")}>
+                    <Code2 className="h-3.5 w-3.5" />
+                    <span>前往双模式编辑器粘贴并保存</span>
+                  </ActionButton>
+                </div>
               </div>
-            </PanelCard>
-          </div>
-
-          <div className="xl:col-span-7">
-            <PanelCard
-              title={`待审配置草案队列 (${drafts.length})`}
-              subtitle="来自 MCP propose_adapter，尚未生效；请核对红绿路径与风险差异后由人类批准 Apply。"
-            >
-              {drafts.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-[var(--loom-border)] p-8 text-center text-xs text-[var(--loom-text-muted)]">
-                  当前没有待审草案。你可以复制左侧指令给 Agent 生成草案，或切换到入口 ② / ③ 配置。
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {drafts.map((draft) => {
-                    const expanded = expandedDraftId === draft.draftId;
-                    return (
-                      <div
-                        key={draft.draftId}
-                        className="rounded-2xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/65 p-4 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono text-sm font-semibold">
-                              {draft.adapterId}
-                            </span>
-                            <ToneBadge tone="warn">待人工批准</ToneBadge>
-                            <span className="font-mono text-[11px] text-[var(--loom-text-muted)]">
-                              planId: {draft.planId}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            {draft.blocks.map((block) => (
-                              <ToneBadge key={block} tone="accent" className="font-mono text-[10px]">
-                                {block}
-                              </ToneBadge>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                          <div className="rounded-xl border border-[var(--loom-success)]/25 bg-[var(--loom-success-soft)] p-2.5">
-                            <div className="flex items-center gap-1.5 font-semibold text-[var(--loom-success)]">
-                              <ShieldCheck className="h-3.5 w-3.5" />
-                              <span>绿标允许投影范围</span>
-                            </div>
-                            <ul className="mt-1.5 space-y-1 font-mono text-[11px] text-[var(--loom-text-secondary)]">
-                              {draft.allowedSelectors.map((sel) => (
-                                <li key={sel}>• {sel}</li>
-                              ))}
-                            </ul>
-                          </div>
-
-                          <div className="rounded-xl border border-[var(--loom-danger)]/25 bg-[var(--loom-danger-soft)] p-2.5">
-                            <div className="flex items-center gap-1.5 font-semibold text-[var(--loom-danger)]">
-                              <ShieldAlert className="h-3.5 w-3.5" />
-                              <span>红标已自动拦截类别</span>
-                            </div>
-                            <ul className="mt-1.5 space-y-1 text-[11px] text-[var(--loom-text-secondary)]">
-                              {draft.deniedCategories.map((cat) => (
-                                <li key={cat}>• {cat}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        </div>
-
-                        <div className="mt-3 space-y-1">
-                          <div className="font-medium text-[var(--loom-text)]">
-                            Dry-Run 变更风险摘要
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {draft.changes.map((chg) => (
-                              <ToneBadge
-                                key={chg.pointer}
-                                tone={chg.risk === "ordinary" ? "neutral" : "warn"}
-                                className="font-mono text-[10px]"
-                              >
-                                {chg.action} {chg.pointer} ({chg.risk})
-                              </ToneBadge>
-                            ))}
-                          </div>
-                        </div>
-
-                        {expanded && (
-                          <div className="mt-3">
-                            <YamlCodeEditor
-                              value={draft.configYaml}
-                              readOnly
-                              heightClass="h-56"
-                            />
-                          </div>
-                        )}
-
-                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--loom-border)] pt-3">
-                          <ActionButton
-                            size="sm"
-                            variant="ghost"
-                            onClick={() =>
-                              setExpandedDraftId(expanded ? null : draft.draftId)
-                            }
-                          >
-                            <span>{expanded ? "收起完整 YAML" : "展开完整 YAML 审阅"}</span>
-                          </ActionButton>
-                          <div className="flex items-center gap-2">
-                            <ActionButton
-                              size="sm"
-                              variant="danger"
-                              onClick={() => void handleDeleteAdapter(draft.draftId)}
-                            >
-                              <span>拒绝并丢弃</span>
-                            </ActionButton>
-                            <ActionButton
-                              size="sm"
-                              variant="primary"
-                              disabled={approveDraftMutation.isPending}
-                              onClick={() => void handleApproveDraft(draft.draftId)}
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              <span>批准并应用到本机</span>
-                            </ActionButton>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </PanelCard>
           </div>
         </div>
@@ -594,8 +432,8 @@ export function AdaptersModule() {
 
       {entryMode === "wizard" && (
         <PanelCard
-          title="入口 ② 图形智能嗅探向导（inspect → 勾选投影 → dry-run → 批准应用）"
-          subtitle="只读探测目标目录，绝不输出真实聊天正文、绝对路径或凭据样例。"
+          title="入口 ② 目录只读嗅探向导（inspect → 一键保存并生效）"
+          subtitle="只读探测目标目录结构，自动排除登录凭据与活跃 WAL，无需审批票据即可保存激活。"
         >
           <div className="space-y-4 text-xs">
             <div className="flex flex-wrap items-center gap-2">
@@ -603,7 +441,7 @@ export function AdaptersModule() {
                 type="text"
                 value={inspectPath}
                 onChange={(e) => setInspectPath(e.target.value)}
-                placeholder="输入虚构或已授权 Agent 数据目录，例如 /Users/alice/.demo-cli-agent"
+                placeholder="输入 Agent 数据目录，例如 /Users/alice/.demo-cli-agent"
                 className="min-w-[260px] flex-1 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-3 py-2 font-mono text-xs focus:border-[var(--loom-accent)] focus:outline-none"
               />
               <ActionButton
@@ -618,7 +456,7 @@ export function AdaptersModule() {
                 size="sm"
                 onClick={() => setInspectPath("/Users/alice/.demo-ide-db")}
               >
-                <span>示例 SQLite 混库目录</span>
+                <span>示例 SQLite 目录</span>
               </ActionButton>
               <ActionButton
                 variant="primary"
@@ -637,7 +475,7 @@ export function AdaptersModule() {
                     <div className="mb-2 flex items-center justify-between">
                       <span className="flex items-center gap-1.5 font-semibold text-[var(--loom-success)]">
                         <ShieldCheck className="h-4 w-4" />
-                        绿标结构发现（勾选要纳入的投影）
+                        可采集结构发现
                       </span>
                       <span className="font-mono text-[10px] text-[var(--loom-text-muted)]">
                         {inspectResult.inspectionId}
@@ -688,7 +526,7 @@ export function AdaptersModule() {
                   <div className="rounded-2xl border border-[var(--loom-danger)]/30 bg-[var(--loom-danger-soft)]/60 p-3.5">
                     <div className="mb-2 flex items-center gap-1.5 font-semibold text-[var(--loom-danger)]">
                       <ShieldAlert className="h-4 w-4" />
-                      红标已拦截高危类别（硬拒绝，不可放宽）
+                      默认自动排除项
                     </div>
                     <div className="space-y-2">
                       {inspectResult.deniedCategories.map((denied) => (
@@ -713,6 +551,7 @@ export function AdaptersModule() {
                     variant="secondary"
                     onClick={() => {
                       handleYamlEdit(inspectResult.suggestedYaml);
+                      setEditorAgentDataDir(inspectPath);
                       setEntryMode("editor");
                     }}
                   >
@@ -721,53 +560,13 @@ export function AdaptersModule() {
                   </ActionButton>
                   <ActionButton
                     variant="primary"
-                    disabled={selectedFindings.length === 0 || dryRunMutation.isPending}
-                    onClick={() => void handleWizardDryRun()}
+                    disabled={selectedFindings.length === 0 || saveMutation.isPending}
+                    onClick={() => void handleWizardSaveDirect()}
                   >
-                    <PlayCircle className="h-3.5 w-3.5" />
-                    <span>执行 Dry-Run 差异预演</span>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>{saveMutation.isPending ? "保存中..." : "保存并生效"}</span>
                   </ActionButton>
                 </div>
-
-                {wizardDryRun && (
-                  <div className="space-y-3 rounded-2xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="font-semibold">
-                        Dry-Run 预演通过 · planId:{" "}
-                        <code className="font-mono">{wizardDryRun.planId}</code>
-                      </div>
-                      <ToneBadge tone="success">
-                        摘要 {shortDigest(wizardDryRun.configDigest)}
-                      </ToneBadge>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {wizardDryRun.changes.map((chg) => (
-                        <ToneBadge key={chg.pointer} tone="warn" className="font-mono text-[10px]">
-                          {chg.action} {chg.pointer} ({chg.risk})
-                        </ToneBadge>
-                      ))}
-                    </div>
-                    <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-2.5">
-                      <input
-                        type="checkbox"
-                        checked={wizardHumanConfirmed}
-                        onChange={(e) => setWizardHumanConfirmed(e.target.checked)}
-                        className="accent-[var(--loom-accent)]"
-                      />
-                      <span>我已核对绿标采集投影与红标硬拦截结果，签发本机人类批准票据并应用。</span>
-                    </label>
-                    <div className="flex justify-end">
-                      <ActionButton
-                        variant="primary"
-                        disabled={!wizardHumanConfirmed || applyMutation.isPending}
-                        onClick={() => void handleWizardApply()}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>批准并激活 Adapter</span>
-                      </ActionButton>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -776,13 +575,13 @@ export function AdaptersModule() {
 
       {entryMode === "editor" && (
         <PanelCard
-          title="入口 ③ 手动双模式编辑器（可视化表单 ↔ CodeMirror 6 YAML 双向无损同步）"
-          subtitle="底层通过 eemeli/yaml 文档树局部更新，切换编辑时完整保留你的 # 注释与键顺序。"
+          title="入口 ③ 手动双模式编辑器（表单 ↔ CodeMirror 6 YAML 双向同步）"
+          subtitle="点击「保存并生效」直接通过后端校验并立即激活，无需审批票据。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <ActionButton size="sm" variant="secondary" onClick={handleImportExternalRecipe}>
                 <FileUp className="h-3.5 w-3.5" />
-                <span>导入可选外部配方</span>
+                <span>导入示例配方</span>
               </ActionButton>
               <ActionButton
                 size="sm"
@@ -794,24 +593,44 @@ export function AdaptersModule() {
               </ActionButton>
               <ActionButton
                 size="sm"
-                variant="primary"
+                variant="secondary"
                 disabled={dryRunMutation.isPending}
                 onClick={() => void handleDryRunEditor()}
               >
                 <PlayCircle className="h-3.5 w-3.5" />
-                <span>Dry-Run 预演</span>
+                <span>Dry-Run 预览</span>
+              </ActionButton>
+              <ActionButton
+                size="sm"
+                variant="primary"
+                disabled={saveMutation.isPending || Boolean(yamlParseWarning)}
+                onClick={() => void handleSaveEditorDirect()}
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{saveMutation.isPending ? "保存中..." : "保存并生效"}</span>
               </ActionButton>
             </div>
           }
         >
           {externalImportNotice && (
-            <div className="mb-3 flex items-center gap-2 rounded-xl border border-[var(--loom-warn)]/35 bg-[var(--loom-warn-soft)] px-3 py-2 text-xs text-[var(--loom-warn)]">
+            <div className="mb-3 flex items-center gap-2 rounded-xl border border-[var(--loom-info)]/35 bg-[var(--loom-info-soft)] px-3 py-2 text-xs text-[var(--loom-info)]">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>
-                当前已载入外部示例配方（<strong>非官方绑定预设</strong>，未自动生效）。必须通过 Schema 校验、红线拦截、Dry-Run 与人工批准后才能启用。
-              </span>
+              <span>已载入外部示例配方，请核对逻辑根与字段映射后点击「保存并生效」。</span>
             </div>
           )}
+
+          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-2.5 text-xs">
+            <span className="shrink-0 font-medium text-[var(--loom-text-secondary)]">
+              Agent 数据目录（可选）：
+            </span>
+            <input
+              type="text"
+              value={editorAgentDataDir}
+              onChange={(e) => setEditorAgentDataDir(e.target.value)}
+              placeholder="留空则沿用已绑定目录，或填写例如 /Users/alice/.demo-cli-agent"
+              className="min-w-[240px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 py-1 font-mono text-xs focus:border-[var(--loom-accent)] focus:outline-none"
+            />
+          </div>
 
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
             <div className="space-y-3 rounded-2xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 p-3.5 text-xs xl:col-span-5">
@@ -918,7 +737,7 @@ export function AdaptersModule() {
               {formState.sourceKind === "sqliteSlice" && (
                 <div className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3">
                   <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--loom-text-muted)]">精确数据库相对路径（禁 WAL）</span>
+                    <span className="text-[11px] text-[var(--loom-text-muted)]">精确数据库相对路径（跳过 WAL）</span>
                     <input
                       value={formState.sqlitePathSegments}
                       onChange={(e) => handleFormPatch({ sqlitePathSegments: e.target.value })}
@@ -1058,7 +877,7 @@ export function AdaptersModule() {
             >
               <div className="font-semibold">
                 {validateRes.valid
-                  ? `Schema 与安全红线校验通过 · configDigest: ${shortDigest(validateRes.configDigest ?? "")}`
+                  ? `Schema 校验通过 · configDigest: ${shortDigest(validateRes.configDigest ?? "")}`
                   : `校验未通过（发现 ${validateRes.issues.length} 项问题）`}
               </div>
               {validateRes.issues.length > 0 && (
@@ -1079,11 +898,11 @@ export function AdaptersModule() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-semibold">
                   {editorDryRun.planId
-                    ? `Dry-Run 计划已生成 · planId: ${editorDryRun.planId}`
-                    : "Dry-Run 已被安全规则或校验阻断"}
+                    ? `Dry-Run 预览通过 · 摘要 ${shortDigest(editorDryRun.configDigest)}`
+                    : "Dry-Run 发现阻断项"}
                 </div>
                 <ToneBadge tone={editorDryRun.planId ? "success" : "danger"}>
-                  {editorDryRun.planId ? "可批准提交" : "阻断"}
+                  {editorDryRun.planId ? "可直接保存生效" : "需修复"}
                 </ToneBadge>
               </div>
               {editorDryRun.issues.length > 0 && (
@@ -1095,35 +914,26 @@ export function AdaptersModule() {
                   ))}
                 </ul>
               )}
+              {editorDryRun.changes.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {editorDryRun.changes.map((chg) => (
+                    <ToneBadge key={chg.pointer} tone="neutral" className="font-mono text-[10px]">
+                      {chg.action} {chg.pointer}
+                    </ToneBadge>
+                  ))}
+                </div>
+              )}
               {editorDryRun.planId && (
-                <>
-                  <div className="flex flex-wrap gap-1.5">
-                    {editorDryRun.changes.map((chg) => (
-                      <ToneBadge key={chg.pointer} tone="warn" className="font-mono text-[10px]">
-                        {chg.action} {chg.pointer} ({chg.risk})
-                      </ToneBadge>
-                    ))}
-                  </div>
-                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-2.5">
-                    <input
-                      type="checkbox"
-                      checked={editorHumanConfirmed}
-                      onChange={(e) => setEditorHumanConfirmed(e.target.checked)}
-                      className="accent-[var(--loom-accent)]"
-                    />
-                    <span>我已审查上述 Dry-Run 差异，确认由本机签发人类批准票据并激活该 Adapter。</span>
-                  </label>
-                  <div className="flex justify-end">
-                    <ActionButton
-                      variant="primary"
-                      disabled={!editorHumanConfirmed || applyMutation.isPending}
-                      onClick={() => void handleApplyEditor()}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>批准并 Apply</span>
-                    </ActionButton>
-                  </div>
-                </>
+                <div className="flex justify-end">
+                  <ActionButton
+                    variant="primary"
+                    disabled={saveMutation.isPending}
+                    onClick={() => void handleSaveEditorDirect()}
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>保存并生效</span>
+                  </ActionButton>
+                </div>
               )}
             </div>
           )}

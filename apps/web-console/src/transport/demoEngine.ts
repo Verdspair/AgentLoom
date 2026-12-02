@@ -5,24 +5,28 @@ import {
 import type {
   AdapterSummary,
   AdaptersResponse,
-  ApplyAdapterRequest,
-  ApplyAdapterResponse,
   ConflictsResponse,
+  DiscoverPeersResponse,
   DryRunResponse,
   EnvPrepareResponse,
   HealthResponse,
   InspectResponse,
   LoomEventFrame,
-  NetworkAdminResponse,
+  NetworkResponse,
   OverviewResponse,
-  PairingSessionResponse,
+  PeerSummary,
+  PeersResponse,
   RefineSessionRequest,
   RefineSessionResponse,
+  SaveAdapterResponse,
   SessionRecord,
   SettingsResponse,
+  SyncNowResponse,
   UhlHandoffResponse,
   ValidateAdapterResponse,
-  WorkspaceRole,
+  WorkspaceEnvDiffResponse,
+  WorkspaceSyncMode,
+  WorkspaceSyncModeResponse,
   WorkspacesResponse
 } from "../types/loom";
 import { createInitialDemoState, type DemoStoreSnapshot } from "./demoDataset";
@@ -35,7 +39,9 @@ function syntheticDigest(seed: string): string {
     h1 = Math.imul(h1 ^ ch, 0x01000193);
     h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
   }
-  const block = ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")).repeat(4);
+  const block = (
+    (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0")
+  ).repeat(4);
   return `sha256:${block.slice(0, 64)}`;
 }
 
@@ -43,39 +49,21 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-const SYNTHETIC_DEMO_MNEMONIC_WORDS = [
-  "amber",
-  "bridge",
-  "cedar",
-  "delta",
-  "ember",
-  "frost",
-  "glade",
-  "harbor",
-  "ivory",
-  "jasper",
-  "kelp",
-  "lantern",
-  "meadow",
-  "nebula",
-  "olive",
-  "prism",
-  "quartz",
-  "ridge",
-  "solstice",
-  "timber",
-  "umbra",
-  "velvet",
-  "willow",
-  "zenith"
-];
+function normalizePeerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error("请输入有效的局域网设备地址，例如 http://198.51.100.22:18790");
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  return `http://${trimmed}`;
+}
 
 export class DemoLoomEngine {
   private state: DemoStoreSnapshot;
   private seq = 48210;
   private listeners = new Set<(frame: LoomEventFrame) => void>();
-  private plans = new Map<string, { adapterId: string; configDigest: string; configYaml: string }>();
-  private appliedOperations = new Map<string, ApplyAdapterResponse>();
 
   constructor() {
     this.state = createInitialDemoState();
@@ -107,29 +95,136 @@ export class DemoLoomEngine {
     }
   }
 
+  private rebuildNetworkFromPeers(): void {
+    const localDevice = {
+      deviceId: this.state.network.localDeviceId,
+      deviceName: this.state.network.localDeviceName,
+      platform: "macos",
+      online: true,
+      isLocal: true,
+      endpointHint: this.state.network.localListenAddr,
+      latencyMs: 0,
+      transportMode: "direct-lan-http"
+    };
+    const peerDevices = this.state.peers.map((peer) => ({
+      deviceId: peer.id,
+      deviceName: peer.name,
+      platform: peer.platform,
+      online: peer.online,
+      isLocal: false,
+      endpointHint: peer.baseUrl,
+      latencyMs: peer.latencyMs,
+      transportMode: peer.online ? "direct-lan-http" : "offline"
+    }));
+    const edges = this.state.peers.map((peer) => ({
+      id: `edge-${peer.id}`,
+      source: this.state.network.localDeviceId,
+      target: peer.id,
+      protocolLabel: "LAN HTTP Sync",
+      state: peer.online ? ("direct" as const) : ("offline" as const),
+      latencyMs: peer.latencyMs
+    }));
+    this.state.network.devices = [localDevice, ...peerDevices];
+    this.state.network.edges = edges;
+  }
+
   getHealth(): HealthResponse {
     return {
       status: "ok",
       daemonVersion: "0.1.0-demo",
       deviceId: this.state.overview.localDeviceId,
       deviceName: this.state.overview.localDeviceName,
-      transportKind: "http-loopback",
-      adminUnlocked:
-        this.state.network.adminVaultState === "unlocked_keychain" ||
-        this.state.network.adminVaultState === "unlocked_session",
-      adminTrustedKeychain: this.state.network.adminVaultState === "unlocked_keychain",
-      policyFrozen: this.state.network.policyFrozen,
+      platform: "macos",
+      transportKind: "http-lan",
       resources: clone(this.state.overview.resources)
+    };
+  }
+
+  syncNow(): SyncNowResponse {
+    const onlinePeers = this.state.peers.filter((p) => p.online);
+    const capturedRecords = Math.max(1, this.state.adapters.adapters.length * 2);
+    let pushedBundles = 0;
+    let pulledBundles = 0;
+    for (const peer of onlinePeers) {
+      peer.pushedBundles += 1;
+      peer.pulledBundles += 1;
+      pushedBundles += 1;
+      pulledBundles += 1;
+    }
+    this.emit("sync.progress", "SYNC_CYCLE_COMPLETED");
+    return {
+      status: "ok",
+      capturedRecords,
+      pushedBundles,
+      pulledBundles,
+      observedAt: new Date().toISOString()
+    };
+  }
+
+  getPeers(): PeersResponse {
+    return { peers: clone(this.state.peers) };
+  }
+
+  addPeer(baseUrl: string, name?: string): PeersResponse {
+    const normalized = normalizePeerUrl(baseUrl);
+    const existing = this.state.peers.find((p) => p.baseUrl === normalized);
+    const hostLabel = normalized.replace(/^https?:\/\//, "").split(":")[0] || "lan-peer";
+    const resolvedName = name?.trim() || existing?.name || `peer-${hostLabel.replace(/\./g, "-")}`;
+    const peerId = existing?.id ?? `peer_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 6)}`;
+    const nextPeer: PeerSummary = {
+      id: peerId,
+      name: resolvedName,
+      baseUrl: normalized,
+      platform: existing?.platform ?? "linux",
+      online: true,
+      latencyMs: 2,
+      pulledBundles: existing?.pulledBundles ?? 1,
+      pushedBundles: existing?.pushedBundles ?? 1,
+      lastError: null,
+      addedAt: existing?.addedAt ?? new Date().toISOString()
+    };
+    this.state.peers = [
+      ...this.state.peers.filter((p) => p.baseUrl !== normalized && p.id !== peerId),
+      nextPeer
+    ];
+    this.rebuildNetworkFromPeers();
+    this.emit("sync.progress", "PEER_ADDED", { deviceId: peerId });
+    return { peers: clone(this.state.peers) };
+  }
+
+  removePeer(peerId: string): PeersResponse {
+    this.state.peers = this.state.peers.filter((p) => p.id !== peerId);
+    this.rebuildNetworkFromPeers();
+    this.emit("sync.progress", "PEER_REMOVED", { deviceId: peerId });
+    return { peers: clone(this.state.peers) };
+  }
+
+  discoverLanPeers(): DiscoverPeersResponse {
+    return {
+      discovered: [
+        {
+          instanceName: "alice-linux._agentloom._tcp.local.",
+          host: "198.51.100.41",
+          port: 18790,
+          baseUrl: "http://198.51.100.41:18790"
+        },
+        {
+          instanceName: "alice-win._agentloom._tcp.local.",
+          host: "198.51.100.22",
+          port: 18790,
+          baseUrl: "http://198.51.100.22:18790"
+        }
+      ]
     };
   }
 
   getOverview(): OverviewResponse {
     const openForks = this.state.conflicts.conflicts.filter((c) => c.status === "open").length;
-    const onlineCount = this.state.network.devices.filter((d) => d.online && !d.revoked).length;
+    const onlinePeers = this.state.peers.filter((p) => p.online).length;
     this.state.overview.activeForkCount = openForks;
-    this.state.overview.pendingDraftCount = this.state.adapters.drafts.length;
-    this.state.overview.onlineDevices = onlineCount;
-    this.state.overview.totalDevices = this.state.network.devices.filter((d) => !d.revoked).length;
+    this.state.overview.pendingDraftCount = 0;
+    this.state.overview.onlineDevices = 1 + onlinePeers;
+    this.state.overview.totalDevices = 1 + this.state.peers.length;
     return clone(this.state.overview);
   }
 
@@ -177,8 +272,8 @@ export class DemoLoomEngine {
       "确认目标设备工作区路径映射后继续后续开发"
     ];
     const pathRefs = [
-      { rootId: session.workspaceId, segments: ["src", "auth_guard.ts"] },
-      { rootId: session.workspaceId, segments: ["tests", "auth_guard.test.ts"] }
+      { rootId: session.workspaceId, segments: ["src", "route_guard.ts"] },
+      { rootId: session.workspaceId, segments: ["tests", "route_guard.test.ts"] }
     ];
     const markdown = [
       `# UHL 通用接力包 · ${session.workspaceName}`,
@@ -202,7 +297,7 @@ export class DemoLoomEngine {
       sessionId: session.id,
       workspaceId: session.workspaceId,
       checkpointRef: session.checkpointRef,
-      mcpResourceUri: `agentloom://workspace/${session.workspaceId}/handoff/${session.checkpointRef}/session-digest/${session.id}`,
+      mcpResourceUri: `agentloom://workspace/${session.workspaceId}/handoff/${session.checkpointRef}/SessionDigest/${session.id}`,
       completeness: session.quality === "partial" ? "partial" : "complete",
       quality: session.quality,
       markdown,
@@ -216,20 +311,20 @@ export class DemoLoomEngine {
         highlights,
         openTasks,
         referencedPathRefs: pathRefs,
-        redactedSecretsNote: "已按硬策略剥离平台登录态、Cookie、Token 与未授权项目秘密。"
+        redactedSecretsNote: "已自动过滤平台登录态、Cookie、Token 与本地绝对路径。"
       },
       outboundProjectionPreview: [
         `[workspace=${session.workspaceId}] [branch=${session.branch}] [quality=${session.quality}]`,
         `summary: ${session.summary}`,
-        "pathRefs: src/auth_guard.ts, tests/auth_guard.test.ts",
-        "redacted: auth_state=blocked, env_secrets=excluded, physical_paths=stripped"
+        "pathRefs: src/route_guard.ts, tests/route_guard.test.ts",
+        "redacted: auth_state=blocked, physical_paths=stripped"
       ].join("\n")
     };
   }
 
   refineSession(sessionId: string, req: RefineSessionRequest): RefineSessionResponse {
     if (!req.approvedOutboundPreview) {
-      throw new Error("必须先人工预览并确认脱敏投影后才能调用模型润色");
+      throw new Error("请先勾选确认脱敏投影预览后再调用模型润色");
     }
     const session =
       this.state.overview.sessions.find((item) => item.id === sessionId) ??
@@ -238,12 +333,12 @@ export class DemoLoomEngine {
     return {
       sessionId: session.id,
       destinationAlias: req.destinationAlias || cfg.destinationAlias,
-      model: cfg.model,
+      model: cfg.enabled ? cfg.model : "deterministic-local",
       refinedSummary: `【润色附加注解】${session.workspaceName} 在 ${session.branch} 分支已完成阶段性核心改造：${session.summary} 建议接手后直接运行验证套件并核查待办项。`,
       bulletHighlights: [
         `核心进展：${session.title}`,
-        `可信基线：检查点 ${session.checkpointRef}（只读注解，不改写原始 UHL ID）`,
-        `出站目的地：${req.destinationAlias || cfg.destinationAlias}（已脱敏）`
+        `基线检查点：${session.checkpointRef}（只读注解，不改写原始 UHL）`,
+        `出站目的地：${req.destinationAlias || cfg.destinationAlias}`
       ],
       isAdvisoryOverlay: true,
       fallbackUsed: !cfg.enabled,
@@ -362,17 +457,12 @@ export class DemoLoomEngine {
       deniedCategories: [
         {
           category: "platform_login",
-          reason: "命中平台登录态与 OAuth/Cookie 凭据结构，核心硬拒绝离机且不可解除。",
+          reason: "命中平台登录态与 OAuth/Cookie 凭据结构，默认排除不离机。",
           hardDeny: true
         },
         {
           category: "sqlite_live_wal",
-          reason: "检测到实时 -wal/-shm 或锁文件，禁止直接复制，仅允许经 Online Backup 安全切片。",
-          hardDeny: true
-        },
-        {
-          category: "private_key_material",
-          reason: "疑似设备或 SSH 私钥材料，已自动从候选范围剥离。",
+          reason: "检测到实时 -wal/-shm 或锁文件，自动跳过以避免数据库损坏。",
           hardDeny: true
         }
       ],
@@ -395,11 +485,6 @@ export class DemoLoomEngine {
     const configDigest = syntheticDigest(configYaml);
     const adapterId = check.adapterId ?? "invalid-adapter";
     const planId = check.valid ? `plan_${Date.now().toString(36)}` : null;
-
-    if (planId) {
-      this.plans.set(planId, { adapterId, configDigest, configYaml });
-    }
-
     const existing = this.state.adapters.adapters.find((a) => a.id === adapterId);
 
     return {
@@ -449,40 +534,23 @@ export class DemoLoomEngine {
             { layer: "default", value: 65536 },
             { layer: "adapter", value: 32768 }
           ]
-        },
-        {
-          pointer: "/security/blockPlatformAuthState",
-          effective: true,
-          winner: "default",
-          chain: [{ layer: "default", value: true }],
-          restriction: "hard_deny"
         }
       ],
-      approvalRequired: true,
+      approvalRequired: false,
       issues: check.issues
     };
   }
 
-  applyAdapter(req: ApplyAdapterRequest): ApplyAdapterResponse {
-    if (!req.humanConfirmed) {
-      throw new Error("需要本机人类确认批准票据后才能激活 Adapter");
-    }
-    const existingOp = this.appliedOperations.get(req.operationId);
-    if (existingOp) {
-      return { ...existingOp, replayed: true };
-    }
-    const check = validateAdapterYamlLocal(req.configYaml);
+  saveAdapter(configYaml: string, _agentDataDir?: string): SaveAdapterResponse {
+    const check = validateAdapterYamlLocal(configYaml);
     if (!check.valid || !check.adapterId) {
-      throw new Error("Adapter 配置校验未通过，拒绝激活");
-    }
-    const plan = this.plans.get(req.planId);
-    if (!plan && !this.state.adapters.drafts.some((d) => d.planId === req.planId)) {
-      throw new Error("PLAN_STALE: 未找到有效的 Dry-Run 计划，请重新执行预演");
+      const firstMsg = check.issues[0]?.message ?? "Adapter 配置校验未通过";
+      throw new Error(firstMsg);
     }
     const adapterId = check.adapterId;
     const prev = this.state.adapters.adapters.find((a) => a.id === adapterId);
-    const revision = syntheticDigest(`${adapterId}:${req.configYaml}:${Date.now()}`);
-    const blocks = deriveBlocksFromYaml(req.configYaml);
+    const revision = syntheticDigest(`${adapterId}:${configYaml}:${Date.now()}`);
+    const blocks = deriveBlocksFromYaml(configYaml);
     const summary: AdapterSummary = {
       id: adapterId,
       displayName: adapterId,
@@ -490,48 +558,28 @@ export class DemoLoomEngine {
       blocks: blocks.length > 0 ? blocks : ["TextLogBlock", "UhlHandoffBlock"],
       sourceCount: 1,
       state: "active",
-      fingerprint: syntheticDigest(req.configYaml),
+      fingerprint: syntheticDigest(configYaml),
       updatedAt: new Date().toISOString(),
-      configYaml: req.configYaml
+      configYaml
     };
     this.state.adapters.adapters = [
       summary,
       ...this.state.adapters.adapters.filter((a) => a.id !== adapterId)
     ];
-    this.state.adapters.drafts = this.state.adapters.drafts.filter((d) => d.planId !== req.planId);
-
-    const response: ApplyAdapterResponse = {
-      operationId: req.operationId,
+    this.emit("adapter.drafts", "ADAPTER_SAVED");
+    return {
+      operationId: `save_${Date.now().toString(36)}`,
       adapterId,
       revision,
       previousRevision: prev?.revision ?? null,
       state: "active",
       replayed: false
     };
-    this.appliedOperations.set(req.operationId, response);
-    this.emit("adapter.drafts", "ADAPTER_APPLIED");
-    return response;
-  }
-
-  approveDraft(draftId: string, operationId: string): ApplyAdapterResponse {
-    const draft = this.state.adapters.drafts.find((item) => item.draftId === draftId);
-    if (!draft) {
-      throw new Error("待审草案不存在或已处理");
-    }
-    return this.applyAdapter({
-      planId: draft.planId,
-      configDigest: draft.configDigest,
-      baseRevision: draft.baseRevision,
-      configYaml: draft.configYaml,
-      humanConfirmed: true,
-      operationId
-    });
   }
 
   deleteAdapter(adapterId: string): { deleted: boolean; adapterId: string } {
     const before = this.state.adapters.adapters.length;
     this.state.adapters.adapters = this.state.adapters.adapters.filter((a) => a.id !== adapterId);
-    this.state.adapters.drafts = this.state.adapters.drafts.filter((d) => d.draftId !== adapterId);
     this.emit("adapter.drafts", "ADAPTER_REMOVED");
     return {
       deleted: this.state.adapters.adapters.length < before,
@@ -568,6 +616,58 @@ export class DemoLoomEngine {
     return clone(this.state.workspaces);
   }
 
+  updateWorkspaceSyncMode(
+    workspaceId: string,
+    syncMode: WorkspaceSyncMode
+  ): WorkspaceSyncModeResponse {
+    const ws = this.state.workspaces.workspaces.find((item) => item.id === workspaceId);
+    if (ws) {
+      ws.syncMode = syncMode;
+    }
+    this.emit("catalog.status", "WORKSPACE_SYNC_MODE_UPDATED", { workspaceId });
+    return { workspaceId, syncMode };
+  }
+
+  getWorkspaceEnvDiff(workspaceId: string): WorkspaceEnvDiffResponse {
+    const ws = this.state.workspaces.workspaces.find((item) => item.id === workspaceId);
+    const syncMode = ws?.syncMode ?? "history_only";
+    const envs = ws?.environments ?? [];
+    const nowIso = new Date().toISOString();
+    const lockfiles = envs.map((env) => ({
+      relativePath: env.manifestPath.split(" ")[0] ?? env.manifestPath,
+      ecosystem: env.toolchain,
+      digest: env.expectedFingerprint,
+      bytes: 4096
+    }));
+    const combinedDigest = syntheticDigest(`${workspaceId}:${lockfiles.map((l) => l.digest).join(",")}`);
+    return {
+      workspaceId,
+      syncMode,
+      localFingerprint: {
+        workspaceId,
+        os: "macos",
+        arch: "aarch64",
+        lockfiles,
+        combinedDigest,
+        observedAt: nowIso
+      },
+      plan: {
+        workspaceId,
+        fingerprintDigest: combinedDigest,
+        targetOs: "macos",
+        targetArch: "aarch64",
+        state: envs.some((e) => e.localStatus !== "matched") ? "plan_ready" : "verified",
+        steps: envs.map((env) => ({
+          ecosystem: env.toolchain,
+          commandPreview: env.commandPreview,
+          required: env.localStatus !== "optional",
+          requiresNetwork: env.localStatus !== "matched"
+        })),
+        createdAt: nowIso
+      }
+    };
+  }
+
   prepareWorkspaceEnv(workspaceId: string, envId: string): EnvPrepareResponse {
     const ws = this.state.workspaces.workspaces.find((item) => item.id === workspaceId);
     const env = ws?.environments.find((item) => item.id === envId);
@@ -581,10 +681,10 @@ export class DemoLoomEngine {
       envId,
       status: "completed",
       logs: [
-        `[authorized] 工作区 ${workspaceId} 已确认本地预热授权`,
+        `[local] 工作区 ${workspaceId} 执行本地环境准备`,
         `[exec] 运行本机声明式重建命令：${cmd}`,
         "[verify] 锁文件依赖解析完成，无跨机二进制搬运",
-        "[done] 声明式环境指纹已与清单一致"
+        "[done] 本机环境指纹已与清单一致"
       ],
       updatedStatus: "matched"
     };
@@ -617,7 +717,7 @@ export class DemoLoomEngine {
         triggerReason: `分叉裁决前自动快照（${strategy}）`,
         sizeBytes: 2_120_000,
         createdAt: new Date().toISOString(),
-        epoch: this.state.network.policyEpoch,
+        epoch: 4,
         restorable: true
       });
       this.trimSnapshotsToRetention();
@@ -641,7 +741,7 @@ export class DemoLoomEngine {
       triggerReason: `回滚 ${snapshotId} 前的自动防误操作快照`,
       sizeBytes: snap.sizeBytes,
       createdAt: new Date().toISOString(),
-      epoch: this.state.network.policyEpoch,
+      epoch: snap.epoch,
       restorable: true
     });
     this.trimSnapshotsToRetention();
@@ -650,7 +750,7 @@ export class DemoLoomEngine {
   }
 
   updateRollbackRetention(keepLatestSnapshots: number): ConflictsResponse {
-    const clamped = Math.max(1, Math.min(50, Math.round(keepLatestSnapshots)));
+    const clamped = Math.max(1, Math.min(100, Math.round(keepLatestSnapshots)));
     this.state.conflicts.rollbackRetention.keepLatestSnapshots = clamped;
     this.trimSnapshotsToRetention();
     const prov = this.state.settings.provenance.find(
@@ -715,287 +815,53 @@ export class DemoLoomEngine {
     return { freedMB, archivedCount, skippedProtectedIds };
   }
 
-  getNetworkAdmin(): NetworkAdminResponse {
+  getNetwork(): NetworkResponse {
+    this.rebuildNetworkFromPeers();
     return clone(this.state.network);
   }
 
-  runNetworkDiagnostics(targetDeviceId: string): NetworkAdminResponse {
-    this.state.network.diagnosticTargetDeviceId = targetDeviceId;
+  diagnoseNetwork(target: string): NetworkResponse {
+    const cleanTarget = target.trim() || "http://198.51.100.22:18790";
+    this.state.network.diagnosticTarget = cleanTarget;
     const nowIso = new Date().toISOString();
-    const target = this.state.network.devices.find((d) => d.deviceId === targetDeviceId);
-    const isNas = target?.deviceId === "dev_alice_nas";
-    const isOffline = !target?.online;
+    const hostPort = cleanTarget
+      .replace(/^https?:\/\//, "")
+      .split("/")[0] ?? cleanTarget;
+    const host = hostPort.split(":")[0] ?? hostPort;
+    const isFakeIp = host.startsWith("198.18.") || host.startsWith("198.19.");
+    const matchedPeer = this.state.peers.find(
+      (p) => p.baseUrl === cleanTarget || p.baseUrl.includes(hostPort)
+    );
+    const offline = matchedPeer ? !matchedPeer.online : isFakeIp;
 
     this.state.network.diagnosticSteps = [
       {
         step: 1,
-        layerName: "L1 · 本机授权策略与接口边界",
-        plane: "both",
-        verdict: "detected_ok",
-        evidence: `仅探测已登记目标 ${target?.deviceName ?? targetDeviceId}，未扫描局域网子网。`,
+        layerName: "地址与 FakeIP 检查",
+        status: isFakeIp ? "blocked" : "ok",
+        detail: isFakeIp
+          ? `目标地址 ${host} 落入 198.18.0.0/16 FakeIP 保留网段，已被代理软件接管解析。`
+          : `目标地址 ${host} 未命中 FakeIP 网段，可直接走局域网直连。`,
+        suggestion: isFakeIp
+          ? "请在代理客户端（如 Mihomo/Clash 的 fake-ip-filter 或 Surge 的 always-real-ip）中放行该局域网主机，或改填真实局域网 IPv4 地址。"
+          : null,
         observedAt: nowIso
       },
       {
         step: 2,
-        layerName: "L2 · 发现与静态地址候选",
-        plane: "control",
-        verdict: isOffline ? "suspected_blocked" : "detected_ok",
-        evidence: isOffline
-          ? "未发现当前在线的局域网候选地址，目标可能尚未启动或处于休眠。"
-          : `命中静态与 mDNS 候选端点 ${target?.endpointHint ?? "198.51.100.22:18791"}。`,
-        observedAt: nowIso
-      },
-      {
-        step: 3,
-        layerName: "L3 · DNS 与代理 FakeIP/TUN 识别",
-        plane: "control",
-        verdict: isNas ? "detected_ok" : "suspected_blocked",
-        evidence: isNas
-          ? "直连已批准静态 IP，未经过 FakeIP 解析接管。"
-          : "发现代理 TUN 网卡 utun4 与 FakeIP（198.18.0.0/15）解析冲突：目标域名被返回 FakeIP。",
-        observedAt: nowIso,
-        bypassSuggestion: isNas
-          ? undefined
-          : `建议在代理客户端配置中仅为 ${target?.deviceName ?? "目标"}.local 加入 fake-ip-filter / always-real-ip，并仅对 ${target?.endpointHint.split(":")[0] ?? "198.51.100.22"}/32 配置 route-exclude-address；切勿新建第二张 TUN 或放开整段私网。`
-      },
-      {
-        step: 4,
-        layerName: "L4 · 有效路由与出口接口",
-        plane: "both",
-        verdict: isOffline ? "unknown" : "detected_ok",
-        evidence: isOffline
-          ? "目标未达，无法确认有效回程路由。"
-          : "出站路由命中局域网接口 en0，无公网中继外泄。",
-        observedAt: nowIso
-      },
-      {
-        step: 5,
-        layerName: "L5 · 传输层 TCP / 可选 UDP 连通性",
-        plane: "control",
-        verdict: isOffline ? "suspected_blocked" : "detected_ok",
-        evidence: isOffline
-          ? "TCP 握手超时（不将超时推断为写权已释放）。"
-          : `TCP/QUIC 连通正常，往返延迟 ${target?.latencyMs ?? 1.4}ms。`,
-        observedAt: nowIso
-      },
-      {
-        step: 6,
-        layerName: "L6 · TLS 1.3 与 SPKI 公钥固定验证",
-        plane: "control",
-        verdict: isOffline ? "unknown" : "detected_ok",
-        evidence: isOffline
-          ? "等待传输层恢复后再核验双向 SPKI 指纹。"
-          : `双向 TLS 1.3 通过，匹配已固定指纹 ${target?.spkiFingerprint ?? "SPKI-DEMO"}。`,
-        observedAt: nowIso
-      },
-      {
-        step: 7,
-        layerName: "L7 · 工作区 RBAC 授权与 Sidecar 业务签收",
-        plane: "data",
-        verdict: isOffline ? "unknown" : "detected_ok",
-        evidence: isOffline
-          ? "控制面未连通，数据面状态保持未知。"
-          : "工作区角色校验与 Syncthing Sidecar 密文签收均已独立核验通过。",
+        layerName: "TCP 连通性检测",
+        status: offline ? "blocked" : "ok",
+        detail: offline
+          ? `无法连接 ${hostPort}：请确认对端已运行 loom daemon 且本机防火墙已放行对应端口。`
+          : `连接 ${hostPort} 成功，往返延迟 ${matchedPeer?.latencyMs ?? 2} ms。`,
+        suggestion: offline
+          ? "在对端运行 loom daemon --bind 0.0.0.0:18790 并核对两台设备是否处于同一局域网。"
+          : null,
         observedAt: nowIso
       }
     ];
 
-    this.emit("system.resources", "NETWORK_DIAGNOSTIC_COMPLETED", { deviceId: targetDeviceId });
-    return clone(this.state.network);
-  }
-
-  startPairing(): PairingSessionResponse {
-    const rand = Math.random().toString(16).slice(2, 6).toUpperCase();
-    return {
-      pairingId: `pair_${Date.now().toString(36)}`,
-      shortCode: `AL-${rand}-${Math.floor(1000 + Math.random() * 9000)}`,
-      qrPayload: `agentloom-pair://v1?domain=${this.state.network.trustDomainId}&pin=${this.state.network.adminRootFingerprint}&challenge=${rand}`,
-      adminRootFingerprint: this.state.network.adminRootFingerprint,
-      localDeviceFingerprint: "SPKI-4A12-90FE-33BC-81D0",
-      policyHeadDigest: this.state.network.policyHeadDigest,
-      expiresInSeconds: 30
-    };
-  }
-
-  completePairing(req: {
-    pairingCode: string;
-    deviceName: string;
-    platform: "macos" | "windows" | "linux" | "android-apk" | "android-termux";
-    workspaceId: string;
-    role: WorkspaceRole;
-  }): NetworkAdminResponse {
-    if (req.platform === "android-termux") {
-      this.state.network.termuxNode.status = "paired_online";
-      this.state.network.termuxNode.authorizedWorkspaces[req.workspaceId] = req.role;
-      const existing = this.state.network.devices.find((d) => d.deviceId === "dev_alice_termux");
-      if (existing) {
-        existing.online = true;
-        existing.endpointHint = "本机独立 Termux 沙箱（已配对）";
-        existing.workspaceRoles[req.workspaceId] = req.role;
-      }
-    } else {
-      const id = `dev_${req.deviceName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${Date.now().toString(36).slice(-3)}`;
-      this.state.network.devices.push({
-        deviceId: id,
-        deviceName: req.deviceName || "alice-new-node",
-        platform: req.platform,
-        online: true,
-        isLocal: false,
-        isAdminDevice: false,
-        keychainTrusted: false,
-        spkiFingerprint: `SPKI-${Math.random().toString(16).slice(2, 6).toUpperCase()}-44A1-88E0`,
-        endpointHint: "198.51.100.77:18791",
-        latencyMs: 1.9,
-        transportMode: "direct-lan-quic",
-        workspaceRoles: {
-          "demo-app": req.workspaceId === "demo-app" ? req.role : "None",
-          "pinecone-docs": req.workspaceId === "pinecone-docs" ? req.role : "None"
-        },
-        envSecretAccess: {
-          "demo-app": { enabled: false, allowedKeys: [], purpose: "" },
-          "pinecone-docs": { enabled: false, allowedKeys: [], purpose: "" }
-        },
-        revoked: false
-      });
-      this.state.network.edges.push({
-        id: `e_mac_${id}`,
-        source: "dev_alice_mac",
-        target: id,
-        protocolLabel: "LAN QUIC · 1.9ms",
-        state: "direct",
-        latencyMs: 1.9
-      });
-    }
-    this.state.network.policyEpoch += 1;
-    this.emit("admin.policy", "DEVICE_PAIRED");
-    return clone(this.state.network);
-  }
-
-  initAdminVault(passphrase: string, trustLocalDevice: boolean): {
-    mnemonicWords: string[];
-    adminRootFingerprint: string;
-    keychainTrusted: boolean;
-  } {
-    if (passphrase.trim().length < 8) {
-      throw new Error("主口令长度至少需要 8 个字符");
-    }
-    this.state.network.adminVaultState = trustLocalDevice
-      ? "unlocked_keychain"
-      : "unlocked_session";
-    const local = this.state.network.devices.find((d) => d.isLocal);
-    if (local) {
-      local.isAdminDevice = true;
-      local.keychainTrusted = trustLocalDevice;
-    }
-    this.emit("admin.policy", "ADMIN_VAULT_INITIALIZED");
-    return {
-      mnemonicWords: [...SYNTHETIC_DEMO_MNEMONIC_WORDS],
-      adminRootFingerprint: this.state.network.adminRootFingerprint,
-      keychainTrusted: trustLocalDevice
-    };
-  }
-
-  unlockAdminVault(passphrase: string, trustLocalDevice: boolean): NetworkAdminResponse {
-    if (passphrase.trim().length < 4) {
-      throw new Error("请输入管理员口令以解锁密库");
-    }
-    this.state.network.adminVaultState = trustLocalDevice
-      ? "unlocked_keychain"
-      : "unlocked_session";
-    const local = this.state.network.devices.find((d) => d.isLocal);
-    if (local) {
-      local.keychainTrusted = trustLocalDevice;
-    }
-    this.emit("admin.policy", "ADMIN_VAULT_UNLOCKED");
-    return clone(this.state.network);
-  }
-
-  lockAdminVault(): NetworkAdminResponse {
-    this.state.network.adminVaultState = "locked";
-    const local = this.state.network.devices.find((d) => d.isLocal);
-    if (local) {
-      local.keychainTrusted = false;
-    }
-    this.emit("admin.policy", "ADMIN_VAULT_LOCKED");
-    return clone(this.state.network);
-  }
-
-  updateDeviceRole(deviceId: string, workspaceId: string, role: WorkspaceRole): NetworkAdminResponse {
-    if (this.state.network.adminVaultState === "locked") {
-      throw new Error("管理员密库当前已锁定，请先解锁后再签署角色变更");
-    }
-    const dev = this.state.network.devices.find((d) => d.deviceId === deviceId);
-    if (dev) {
-      dev.workspaceRoles[workspaceId] = role;
-      if (role === "BlindVault" || role === "None") {
-        dev.envSecretAccess[workspaceId] = {
-          enabled: false,
-          allowedKeys: [],
-          purpose: role === "BlindVault" ? "BlindVault 永不接收明文秘密" : ""
-        };
-      }
-      if (deviceId === "dev_alice_termux") {
-        this.state.network.termuxNode.authorizedWorkspaces[workspaceId] = role;
-      }
-    }
-    this.state.network.policyEpoch += 1;
-    this.emit("admin.policy", "RBAC_ROLE_UPDATED", { deviceId, workspaceId });
-    return clone(this.state.network);
-  }
-
-  revokeDevice(deviceId: string): NetworkAdminResponse {
-    if (this.state.network.adminVaultState === "locked") {
-      throw new Error("管理员密库当前已锁定，请先解锁后再执行吊销");
-    }
-    const dev = this.state.network.devices.find((d) => d.deviceId === deviceId);
-    if (dev && !dev.isLocal) {
-      dev.revoked = true;
-      dev.online = false;
-      dev.transportMode = "offline";
-      for (const wsId of Object.keys(dev.workspaceRoles)) {
-        dev.workspaceRoles[wsId] = "None";
-      }
-      for (const wsId of Object.keys(dev.envSecretAccess)) {
-        dev.envSecretAccess[wsId] = { enabled: false, allowedKeys: [], purpose: "" };
-      }
-      if (deviceId === "dev_alice_termux") {
-        this.state.network.termuxNode.status = "revoked";
-      }
-      this.state.network.policyEpoch += 1;
-      this.state.network.policyHeadDigest = syntheticDigest(
-        `revoke:${deviceId}:${this.state.network.policyEpoch}`
-      );
-      this.emit("admin.policy", "DEVICE_REVOKED_EPOCH_ROTATED", { deviceId });
-    }
-    return clone(this.state.network);
-  }
-
-  updateEnvSecretAccess(
-    deviceId: string,
-    workspaceId: string,
-    enabled: boolean,
-    allowedKeys: string[],
-    purpose: string
-  ): NetworkAdminResponse {
-    if (this.state.network.adminVaultState === "locked") {
-      throw new Error("请先解锁管理员模式再授权项目 .env 加密通道");
-    }
-    const dev = this.state.network.devices.find((d) => d.deviceId === deviceId);
-    if (dev) {
-      if (dev.workspaceRoles[workspaceId] === "BlindVault") {
-        throw new Error("BlindVault 设备禁止接收明文 .env / MCP 秘密");
-      }
-      if (enabled) {
-        this.state.network.envSecretChannelEnabled = true;
-      }
-      dev.envSecretAccess[workspaceId] = {
-        enabled,
-        allowedKeys,
-        purpose
-      };
-    }
-    this.state.network.policyEpoch += 1;
-    this.emit("admin.policy", "ENV_SECRET_ACCESS_UPDATED", { deviceId, workspaceId });
+    this.emit("system.resources", "NETWORK_DIAGNOSTIC_COMPLETED");
     return clone(this.state.network);
   }
 
@@ -1007,8 +873,7 @@ export class DemoLoomEngine {
     if (patch.notificationTiers) {
       this.state.settings.notificationTiers = {
         ...this.state.settings.notificationTiers,
-        ...patch.notificationTiers,
-        policyFreezeAndRevoke: "system_alert"
+        ...patch.notificationTiers
       };
     }
     if (patch.triggers) {
@@ -1016,23 +881,11 @@ export class DemoLoomEngine {
     }
     if (patch.refiner) {
       const nextUrl = patch.refiner.baseUrl ?? this.state.settings.refiner.baseUrl;
-      const isLoopback =
-        nextUrl.startsWith("http://127.0.0.1") ||
-        nextUrl.startsWith("http://localhost") ||
-        nextUrl.startsWith("http://[::1]");
       this.state.settings.refiner = {
         ...this.state.settings.refiner,
         ...patch.refiner,
-        isLoopback,
-        requirePreviewBeforeSend: true
+        isLoopback: nextUrl.includes("127.0.0.1") || nextUrl.includes("localhost")
       };
-      const refineProv = this.state.settings.provenance.find(
-        (entry) => entry.pointer === "/handoff/refine/enabled"
-      );
-      if (refineProv) {
-        refineProv.effective = this.state.settings.refiner.enabled;
-        refineProv.winner = "workspace";
-      }
     }
     if (patch.appearance) {
       this.state.settings.appearance = {
@@ -1040,10 +893,6 @@ export class DemoLoomEngine {
         ...patch.appearance
       };
     }
-    if (patch.inspectContext) {
-      this.state.settings.inspectContext = { ...patch.inspectContext };
-    }
-    this.state.settings.configFingerprint = `cfg_${Date.now().toString(16).slice(-8)}`;
     return clone(this.state.settings);
   }
 }

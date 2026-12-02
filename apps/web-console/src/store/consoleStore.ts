@@ -8,6 +8,8 @@ export interface ToastNotice {
   detail?: string;
 }
 
+export type NetworkHubTab = "peers" | "diagnose" | "android";
+
 interface ConsoleState {
   activeModule: ConsoleModuleId;
   sidebarCollapsed: boolean;
@@ -19,7 +21,7 @@ interface ConsoleState {
   recentEvents: LoomEventFrame[];
   toasts: ToastNotice[];
   selectedConflictId: string | null;
-  networkInitialTab: "topology" | "admin" | "secrets" | "diagnose" | "android";
+  networkInitialTab: NetworkHubTab;
   setActiveModule: (moduleId: ConsoleModuleId) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setThemePreference: (pref: "system" | "dark" | "light") => void;
@@ -30,7 +32,7 @@ interface ConsoleState {
   pushToast: (toast: Omit<ToastNotice, "id">) => void;
   dismissToast: (id: string) => void;
   openConflictInCenter: (conflictId: string) => void;
-  openNetworkTab: (tab: "topology" | "admin" | "secrets" | "diagnose" | "android") => void;
+  openNetworkTab: (tab: NetworkHubTab) => void;
 }
 
 export const useConsoleStore = create<ConsoleState>((set) => ({
@@ -44,7 +46,7 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   recentEvents: [],
   toasts: [],
   selectedConflictId: null,
-  networkInitialTab: "topology",
+  networkInitialTab: "peers",
   setActiveModule: (activeModule) => set({ activeModule }),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setThemePreference: (themePreference) => set({ themePreference }),

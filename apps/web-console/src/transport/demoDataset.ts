@@ -1,8 +1,9 @@
 import type {
   AdaptersResponse,
   ConflictsResponse,
-  NetworkAdminResponse,
+  NetworkResponse,
   OverviewResponse,
+  PeerSummary,
   SettingsResponse,
   WorkspacesResponse
 } from "../types/loom";
@@ -12,7 +13,8 @@ export interface DemoStoreSnapshot {
   adapters: AdaptersResponse;
   workspaces: WorkspacesResponse;
   conflicts: ConflictsResponse;
-  network: NetworkAdminResponse;
+  network: NetworkResponse;
+  peers: PeerSummary[];
   settings: SettingsResponse;
 }
 
@@ -25,9 +27,9 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       localDeviceId: "dev_alice_mac",
       localDeviceName: "alice-mac",
       onlineDevices: 4,
-      totalDevices: 6,
+      totalDevices: 5,
       activeForkCount: 1,
-      pendingDraftCount: 1,
+      pendingDraftCount: 0,
       pendingApplyQueue: [
         {
           queueId: "q_apply_01",
@@ -45,19 +47,19 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       todayActiveSessions: 4,
       todayTurns: 27,
       resources: {
-        coreDaemonMiB: 31.4,
+        coreDaemonMiB: 22.4,
         coreDaemonCpuPct: 0.2,
-        sidecarRunning: true,
-        sidecarMiB: 118.6,
-        sidecarCpuPct: 0.4,
-        webviewTransientMiB: 136.0,
+        sidecarRunning: false,
+        sidecarMiB: 0,
+        sidecarCpuPct: 0,
+        webviewTransientMiB: 96.0,
         catalogState: "ready",
         observedAt: nowIso
       },
       sessions: [
         {
           id: "sess_demo_01",
-          title: "拆分 API 鉴权边界并补充单元测试",
+          title: "拆分 API 路由边界并补充单元测试",
           workspaceId: "demo-app",
           workspaceName: "demo-app",
           deviceId: "dev_alice_win",
@@ -69,7 +71,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           quality: "sealed",
           status: "queued_apply",
           turnCount: 14,
-          summary: "已完成路由级权限中间件拆分，新增 18 条合成测试用例，待目标 CLI 退出后自动应用最新检查点。",
+          summary: "已完成路由级中间件拆分，新增 18 条合成测试用例，待目标 CLI 退出后自动应用最新检查点。",
           updatedAt: minAgo(2),
           canResumeLocally: true,
           latestSnapshotId: "snap_0042",
@@ -107,11 +109,11 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           adapterId: "demo-cli",
           agentLabel: "CodeAgent-A",
           branch: "docs/path-ref",
-          syncStage: "encrypted_durable",
+          syncStage: "verified_applied",
           quality: "sealed",
           status: "ready",
           turnCount: 6,
-          summary: "密文副本已持久落盘至 alice-nas 盲仓，已整理 PathRef 跨平台示例文档。",
+          summary: "已通过局域网 HTTP 同步至本地，并整理跨平台 PathRef 映射示例文档。",
           updatedAt: minAgo(41),
           canResumeLocally: true,
           latestSnapshotId: "snap_0040",
@@ -134,7 +136,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           summary: "已接收部分增量对象，仍有 2 个依赖块正在同步，暂不可本机原生续接但可预览 UHL 摘要。",
           updatedAt: minAgo(76),
           canResumeLocally: false,
-          resumeBlockedReason: "对象闭包尚未完整（当前仅处于“已接收”阶段），缺少 2 个不可变对象。",
+          resumeBlockedReason: "增量同步尚未补齐全部依赖对象，点击「立即同步」重试拉取。",
           checkpointRef: "chk_demo_app_0088"
         }
       ]
@@ -143,34 +145,25 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       mcpStatus: {
         ready: true,
         transport: "stdio",
-        commandTemplate: "loom mcp --stdio",
+        commandTemplate: "loom mcp --mode adapter",
         enabledTools: [
           "inspect_agent_dir",
           "get_adapter_schema",
           "dry_run_adapter",
           "propose_adapter"
         ],
-        lastToolCallSummary: "propose_adapter · 4 分钟前 · 已创建待审草案 draft_mcp_01（未生效）"
+        lastToolCallSummary: null
       },
-      adapters: [],
-      drafts: [
+      adapters: [
         {
-          draftId: "draft_mcp_01",
-          adapterId: "demo-cli",
-          planId: "plan_8a3f2c91",
-          configDigest: "sha256:128f7073a32e6f5bb53c66f1523a4cd4fa1a17fcfd4c810c0aa1a4ec3230616f",
-          baseRevision: null,
-          proposedBy: "mcp-propose",
+          id: "demo-cli",
+          displayName: "demo-cli",
+          revision: "rev_demo_cli_01",
           blocks: ["TextLogBlock", "AgentGraphBlock", "UhlHandoffBlock"],
-          allowedSelectors: [
-            "agentdata/sessions/*.jsonl",
-            "fields: /record_id, /session_id, /role, /message/text, /observed_at"
-          ],
-          deniedCategories: [
-            "platform_login（已自动拦截 auth/session 凭据文件）",
-            "sqlite_live_wal（禁止直读活跃 WAL/SHM）"
-          ],
-          expiresAt: new Date(Date.now() + 25 * 60_000).toISOString(),
+          sourceCount: 1,
+          state: "active",
+          fingerprint: "sha256:128f7073a32e6f5bb53c66f1523a4cd4fa1a17fcfd4c810c0aa1a4ec3230616f",
+          updatedAt: minAgo(12),
           configYaml: [
             "version: 1",
             "kind: Adapter",
@@ -198,13 +191,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             "    rollbackSnapshots: 10",
             "  graphEnabled: true",
             "  handoffEnabled: true"
-          ].join("\n"),
-          changes: [
-            { pointer: "/roots/agentdata", action: "add", risk: "capture_scope" },
-            { pointer: "/sources/session-log", action: "add", risk: "capture_scope" },
-            { pointer: "/options/capture/maxRecordBytes", action: "add", risk: "ordinary" },
-            { pointer: "/options/retain/rollbackSnapshots", action: "add", risk: "ordinary" }
-          ]
+          ].join("\n")
         }
       ]
     },
@@ -215,6 +202,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           name: "demo-app",
           rootId: "demo-app",
           defaultBranch: "main",
+          syncMode: "history_only",
           lastCheckpointAt: minAgo(2),
           mappings: [
             {
@@ -271,14 +259,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               expectedFingerprint: "sha256:71aa992200ccbb4411223344556677889900aabbccddeeff1122334455667788",
               localStatus: "drifted",
               commandPreview: "mise install"
-            },
-            {
-              id: "env_devc_demo",
-              toolchain: "DevContainer",
-              manifestPath: ".devcontainer/devcontainer.json",
-              expectedFingerprint: "sha256:33001122aabbccdd445566778899aabbccddeeff00112233445566778899aabb",
-              localStatus: "optional",
-              commandPreview: "devcontainer up --workspace-folder ."
             }
           ]
         },
@@ -287,6 +267,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           name: "pinecone-docs",
           rootId: "pinecone-docs",
           defaultBranch: "main",
+          syncMode: "history_only",
           lastCheckpointAt: minAgo(41),
           mappings: [
             {
@@ -301,13 +282,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               deviceName: "alice-win",
               platform: "windows",
               physicalRoot: "D:\\work\\pinecone-docs",
-              verified: true
-            },
-            {
-              deviceId: "dev_alice_nas",
-              deviceName: "alice-nas",
-              platform: "linux",
-              physicalRoot: "/srv/loom-blind-vault/pinecone-docs",
               verified: true
             }
           ],
@@ -330,7 +304,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           category: "Skills",
           version: "v14",
           syncScope: "alice-mac · alice-win · alice-win-wsl",
-          rolePermission: "Owner",
           status: "synced",
           itemCount: 12,
           containsScripts: true
@@ -341,7 +314,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           category: "Rules",
           version: "v6",
           syncScope: "alice-mac · alice-win",
-          rolePermission: "Owner",
           status: "synced",
           itemCount: 7,
           containsScripts: false
@@ -351,8 +323,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           name: "handoff-prompt-templates",
           category: "Prompt",
           version: "v3",
-          syncScope: "全网 4 台已授权设备",
-          rolePermission: "Owner",
+          syncScope: "局域网全部已添加设备",
           status: "synced",
           itemCount: 5,
           containsScripts: false
@@ -368,7 +339,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           agentLabel: "CodeAgent-A",
           dateKey: "today",
           displayTime: "14:22",
-          summary: "完成路由权限中间件拆分与 18 条合成单元测试，生成已封存 Checkpoint。",
+          summary: "完成路由中间件拆分与 18 条合成单元测试，生成已封存 Checkpoint。",
           turnCount: 14
         },
         {
@@ -407,14 +378,14 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           displayTime: "21:15",
           summary: "验证 WSL2 本地文件监控路径剪枝规则，排除 node_modules 与 target。",
           turnCount: 6,
-          syncGapNote: "尚有 2 个对象未完成闭包校验"
+          syncGapNote: "尚有 2 个对象待拉取"
         }
       ],
       unsyncedGaps: [
         {
           workspaceId: "demo-app",
           deviceName: "alice-win-wsl",
-          detail: "2 个增量对象处于已接收状态，尚未完成授权闭包校验。"
+          detail: "2 个增量对象待拉取完成。"
         },
         {
           workspaceId: "demo-app",
@@ -422,7 +393,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           detail: "分支 feat/cache-guard 存在离线并发分叉，尚未合并或选定基线。"
         }
       ],
-      nonCausalTimeNotice: "说明：日报与时间线时间戳仅用于人类阅读排序，不参与任何同步因果判定或冲突覆盖裁决。"
+      nonCausalTimeNotice: "说明：日报与时间线时间戳仅用于本地阅读排序，不参与冲突覆盖裁决。"
     },
     conflicts: {
       conflicts: [
@@ -447,7 +418,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               {
                 turnNumber: 13,
                 turnId: "turn_a_13",
-                promptSummary: "优化本地缓存按 epoch 失效的惰性清理逻辑",
+                promptSummary: "优化本地缓存按版本失效的惰性清理逻辑",
                 toolsUsed: ["read_file(cache.rs)", "edit(cache.rs)"],
                 artifactDelta: "+42 / -8 行 · src/cache.rs",
                 observedAt: minAgo(28)
@@ -478,7 +449,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               {
                 turnNumber: 14,
                 turnId: "turn_b_14",
-                promptSummary: "增加 Restart Manager 占用诊断用例并验证回退队列",
+                promptSummary: "增加占用诊断用例并验证等待队列",
                 toolsUsed: ["edit(cache_test.rs)", "run_tests"],
                 artifactDelta: "+37 / -4 行 · tests/cache_test.rs",
                 observedAt: minAgo(18)
@@ -489,19 +460,19 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             pathRef: "demo-app/src/cache_guard.ts",
             caseCollision: false,
             leftCode: [
-              "export function invalidateByEpoch(epoch: number, current: number): boolean {",
-              "  if (epoch < current) {",
+              "export function invalidateBySeq(seq: number, current: number): boolean {",
+              "  if (seq < current) {",
               "    return true;",
               "  }",
               "  return false;",
               "}"
             ].join("\n"),
             rightCode: [
-              "export function invalidateByEpoch(epoch: number, current: number, locked: boolean): boolean {",
+              "export function invalidateBySeq(seq: number, current: number, locked: boolean): boolean {",
               "  if (locked) {",
               "    return false;",
               "  }",
-              "  return epoch < current;",
+              "  return seq < current;",
               "}"
             ].join("\n")
           },
@@ -536,7 +507,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       rollbackRetention: {
         keepLatestSnapshots: 10,
         minAllowed: 1,
-        maxAllowed: 50
+        maxAllowed: 100
       },
       snapshots: [
         {
@@ -545,7 +516,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "demo-app",
           adapterId: "demo-cli",
           agentLabel: "CodeAgent-A",
-          triggerReason: "写前自动静默快照（快进应用）",
+          triggerReason: "写前自动快照（快进应用）",
           sizeBytes: 1_890_000,
           createdAt: minAgo(5),
           epoch: 4,
@@ -557,7 +528,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "demo-app",
           adapterId: "demo-ide",
           agentLabel: "IdeAgent-B",
-          triggerReason: "写前自动静默快照（队列退出应用）",
+          triggerReason: "写前自动快照（队列退出应用）",
           sizeBytes: 2_480_000,
           createdAt: minAgo(32),
           epoch: 4,
@@ -569,7 +540,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "pinecone-docs",
           adapterId: "demo-cli",
           agentLabel: "CodeAgent-A",
-          triggerReason: "写前自动静默快照（资产同步）",
+          triggerReason: "写前自动快照（资产同步）",
           sizeBytes: 960_000,
           createdAt: minAgo(95),
           epoch: 3,
@@ -592,14 +563,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           attachmentsMB: 148,
           snapshotsMB: 72,
           cacheMB: 51
-        },
-        {
-          deviceId: "dev_alice_nas",
-          deviceName: "alice-nas (盲仓)",
-          sessionsMB: 410,
-          attachmentsMB: 220,
-          snapshotsMB: 0,
-          cacheMB: 24
         },
         {
           deviceId: "dev_alice_android",
@@ -632,7 +595,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           deviceId: "dev_alice_mac",
           deviceName: "alice-mac",
           category: "large_attachments",
-          title: "历史设计截图大附件（19 份，已同步至盲仓）",
+          title: "历史设计截图大附件（19 份，已同步至局域网设备）",
           itemCount: 19,
           sizeMB: 94,
           inactiveDays: 45,
@@ -669,19 +632,60 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         }
       ]
     },
+    peers: [
+      {
+        id: "dev_alice_win",
+        name: "alice-win",
+        baseUrl: "http://198.51.100.22:18790",
+        platform: "windows",
+        online: true,
+        latencyMs: 1,
+        pulledBundles: 12,
+        pushedBundles: 14,
+        lastError: null,
+        addedAt: minAgo(180)
+      },
+      {
+        id: "dev_alice_win_wsl",
+        name: "alice-win-wsl",
+        baseUrl: "http://198.51.100.23:18790",
+        platform: "wsl2",
+        online: true,
+        latencyMs: 2,
+        pulledBundles: 5,
+        pushedBundles: 6,
+        lastError: null,
+        addedAt: minAgo(120)
+      },
+      {
+        id: "dev_alice_android",
+        name: "alice-android",
+        baseUrl: "http://198.51.100.64:18790",
+        platform: "android-apk",
+        online: true,
+        latencyMs: 6,
+        pulledBundles: 3,
+        pushedBundles: 4,
+        lastError: null,
+        addedAt: minAgo(60)
+      },
+      {
+        id: "dev_alice_termux",
+        name: "alice-android-termux",
+        baseUrl: "http://198.51.100.65:18790",
+        platform: "android-termux",
+        online: false,
+        latencyMs: null,
+        pulledBundles: 0,
+        pushedBundles: 0,
+        lastError: "目标未启动 loom daemon",
+        addedAt: minAgo(30)
+      }
+    ],
     network: {
-      trustDomainId: "domain_alice_lab_01",
-      adminRootFingerprint: "ROOT-9F4C-81B2-E73A-04D1",
-      policyHeadDigest: "sha256:6b21a9f0c812e441098a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
-      policyEpoch: 4,
-      policyFrozen: false,
-      adminVaultState: "unlocked_keychain",
-      keychainBackendLabel: "macOS 本地 Keychain（非 iCloud 同步）",
-      envSecretChannelEnabled: false,
-      workspaces: [
-        { id: "demo-app", name: "demo-app" },
-        { id: "pinecone-docs", name: "pinecone-docs" }
-      ],
+      localDeviceId: "dev_alice_mac",
+      localDeviceName: "alice-mac",
+      localListenAddr: "http://198.51.100.10:18790",
       devices: [
         {
           deviceId: "dev_alice_mac",
@@ -689,29 +693,9 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           platform: "macos",
           online: true,
           isLocal: true,
-          isAdminDevice: true,
-          keychainTrusted: true,
-          spkiFingerprint: "SPKI-4A12-90FE-33BC-81D0",
-          endpointHint: "198.51.100.10:18791",
-          latencyMs: 0.4,
-          transportMode: "direct-lan-quic",
-          workspaceRoles: {
-            "demo-app": "Owner",
-            "pinecone-docs": "Owner"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: true,
-              allowedKeys: ["DEMO_API_BASE", "MCP_LOCAL_TOKEN"],
-              purpose: "主力开发机本地联调"
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            }
-          },
-          revoked: false
+          endpointHint: "http://198.51.100.10:18790",
+          latencyMs: 0,
+          transportMode: "direct-lan-http"
         },
         {
           deviceId: "dev_alice_win",
@@ -719,90 +703,19 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           platform: "windows",
           online: true,
           isLocal: false,
-          isAdminDevice: false,
-          keychainTrusted: false,
-          spkiFingerprint: "SPKI-7C84-11DA-55E2-9B44",
-          endpointHint: "198.51.100.22:18791",
-          latencyMs: 1.3,
-          transportMode: "direct-lan-quic",
-          workspaceRoles: {
-            "demo-app": "Member",
-            "pinecone-docs": "Viewer"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: false,
-              allowedKeys: ["DEMO_API_BASE"],
-              purpose: "Windows 测试机按需联调"
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            }
-          },
-          revoked: false
+          endpointHint: "http://198.51.100.22:18790",
+          latencyMs: 1,
+          transportMode: "direct-lan-http"
         },
         {
           deviceId: "dev_alice_win_wsl",
           deviceName: "alice-win-wsl",
           platform: "wsl2",
-          parentDeviceId: "dev_alice_win",
           online: true,
           isLocal: false,
-          isAdminDevice: false,
-          keychainTrusted: false,
-          spkiFingerprint: "SPKI-2E61-88CB-10AF-6C39",
-          endpointHint: "198.51.100.23:18791",
-          latencyMs: 2.1,
-          transportMode: "direct-lan-quic",
-          workspaceRoles: {
-            "demo-app": "Member",
-            "pinecone-docs": "None"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            }
-          },
-          revoked: false
-        },
-        {
-          deviceId: "dev_alice_nas",
-          deviceName: "alice-nas",
-          platform: "linux",
-          online: true,
-          isLocal: false,
-          isAdminDevice: false,
-          keychainTrusted: false,
-          spkiFingerprint: "SPKI-8B03-44FA-77C1-2D18",
-          endpointHint: "198.51.100.50:22000",
-          latencyMs: 1.8,
-          transportMode: "sidecar-ciphertext",
-          workspaceRoles: {
-            "demo-app": "BlindVault",
-            "pinecone-docs": "BlindVault"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: "BlindVault 永不接收明文秘密"
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: "BlindVault 永不接收明文秘密"
-            }
-          },
-          revoked: false
+          endpointHint: "http://198.51.100.23:18790",
+          latencyMs: 2,
+          transportMode: "direct-lan-http"
         },
         {
           deviceId: "dev_alice_android",
@@ -810,178 +723,77 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           platform: "android-apk",
           online: true,
           isLocal: false,
-          isAdminDevice: true,
-          keychainTrusted: true,
-          spkiFingerprint: "SPKI-5D91-22AC-90E4-1F73",
-          endpointHint: "198.51.100.64:18791",
-          latencyMs: 6.4,
-          transportMode: "anchor-relay",
-          workspaceRoles: {
-            "demo-app": "Viewer",
-            "pinecone-docs": "Owner"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            }
-          },
-          revoked: false
+          endpointHint: "http://198.51.100.64:18790",
+          latencyMs: 6,
+          transportMode: "direct-lan-http"
         },
         {
           deviceId: "dev_alice_termux",
           deviceName: "alice-android-termux",
           platform: "android-termux",
-          parentDeviceId: "dev_alice_android",
           online: false,
           isLocal: false,
-          isAdminDevice: false,
-          keychainTrusted: false,
-          spkiFingerprint: "SPKI-91C4-66B0-3E28-7A05",
-          endpointHint: "本机独立 Termux 沙箱（未配对）",
+          endpointHint: "http://198.51.100.65:18790",
           latencyMs: null,
-          transportMode: "local-sandbox",
-          workspaceRoles: {
-            "demo-app": "None",
-            "pinecone-docs": "None"
-          },
-          envSecretAccess: {
-            "demo-app": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            },
-            "pinecone-docs": {
-              enabled: false,
-              allowedKeys: [],
-              purpose: ""
-            }
-          },
-          revoked: false
+          transportMode: "offline"
         }
       ],
       edges: [
         {
-          id: "e_mac_win",
+          id: "edge-dev_alice_win",
           source: "dev_alice_mac",
           target: "dev_alice_win",
-          protocolLabel: "LAN QUIC · 1.3ms",
+          protocolLabel: "LAN HTTP Sync",
           state: "direct",
-          latencyMs: 1.3
+          latencyMs: 1
         },
         {
-          id: "e_mac_nas",
+          id: "edge-dev_alice_win_wsl",
           source: "dev_alice_mac",
-          target: "dev_alice_nas",
-          protocolLabel: "Sidecar 密文仓 · 1.8ms",
-          state: "sidecar",
-          latencyMs: 1.8
-        },
-        {
-          id: "e_win_wsl",
-          source: "dev_alice_win",
           target: "dev_alice_win_wsl",
-          protocolLabel: "WSL2 宿主静态端点 · 0.8ms",
+          protocolLabel: "LAN HTTP Sync",
           state: "direct",
-          latencyMs: 0.8
+          latencyMs: 2
         },
         {
-          id: "e_mac_android",
+          id: "edge-dev_alice_android",
           source: "dev_alice_mac",
           target: "dev_alice_android",
-          protocolLabel: "LAN / 锚点按需 · 6.4ms",
-          state: "anchor",
-          latencyMs: 6.4
+          protocolLabel: "LAN HTTP Sync",
+          state: "direct",
+          latencyMs: 6
         },
         {
-          id: "e_android_termux",
-          source: "dev_alice_android",
+          id: "edge-dev_alice_termux",
+          source: "dev_alice_mac",
           target: "dev_alice_termux",
-          protocolLabel: "独立沙箱 · 需单独配对",
+          protocolLabel: "LAN HTTP Sync",
           state: "offline",
           latencyMs: null
         }
       ],
-      diagnosticTargetDeviceId: "dev_alice_win",
+      diagnosticTarget: "http://198.51.100.22:18790",
       diagnosticSteps: [
         {
           step: 1,
-          layerName: "L1 · 本机授权策略与接口边界",
-          plane: "both",
-          verdict: "detected_ok",
-          evidence: "目标设备 dev_alice_win 已登记在当前 epoch=4 策略内，仅探测已批准接口 en0，未扫描子网。",
+          layerName: "地址与 FakeIP 检查",
+          status: "ok",
+          detail: "目标地址 198.51.100.22 为直连局域网 IPv4，未落入 198.18.0.0/16 FakeIP 段。",
+          suggestion: null,
           observedAt: nowIso
         },
         {
           step: 2,
-          layerName: "L2 · 发现与静态地址候选",
-          plane: "control",
-          verdict: "detected_ok",
-          evidence: "命中已批准静态端点 198.51.100.22:18791 与 mDNS 候选记录。",
-          observedAt: nowIso
-        },
-        {
-          step: 3,
-          layerName: "L3 · DNS 与代理 FakeIP/TUN 识别",
-          plane: "control",
-          verdict: "suspected_blocked",
-          evidence: "检测到代理 TUN 接口 utun4 与 FakeIP 段（198.18.0.0/15）接管特征：alice-win.local 解析结果与局域网 mDNS 真实地址不一致。",
-          observedAt: nowIso,
-          bypassSuggestion: "请勿新建第二张 TUN 或开放整段私网。在自有代理配置（Mihomo fake-ip-filter / Surge always-real-ip）中仅为 alice-win.local 添加 DNS 例外，并在 route-exclude-address 中放行 198.51.100.22/32。"
-        },
-        {
-          step: 4,
-          layerName: "L4 · 有效路由与出口接口",
-          plane: "both",
-          verdict: "detected_ok",
-          evidence: "静态 IP 候选直走 en0 局域网路由，未绕行默认公网出口。",
-          observedAt: nowIso
-        },
-        {
-          step: 5,
-          layerName: "L5 · 传输层 TCP / 可选 UDP 连通性",
-          plane: "control",
-          verdict: "detected_ok",
-          evidence: "TCP 18791 握手耗时 1.3ms，UDP QUIC 保活正常。",
-          observedAt: nowIso
-        },
-        {
-          step: 6,
-          layerName: "L6 · TLS 1.3 与 SPKI 公钥固定验证",
-          plane: "control",
-          verdict: "detected_ok",
-          evidence: "双向 TLS 1.3 握手通过，对端 SPKI 指纹匹配 SPKI-7C84-11DA-55E2-9B44。",
-          observedAt: nowIso
-        },
-        {
-          step: 7,
-          layerName: "L7 · 工作区 RBAC 授权与 Sidecar 业务签收",
-          plane: "data",
-          verdict: "detected_ok",
-          evidence: "demo-app 角色 Member 有效；Syncthing Sidecar 数据面最新对象签收正常（控制面与数据面已分别独立验证）。",
+          layerName: "TCP 连通性检测",
+          status: "ok",
+          detail: "连接 198.51.100.22:18790 成功，耗时 1 ms。",
+          suggestion: null,
           observedAt: nowIso
         }
-      ],
-      termuxNode: {
-        status: "unpaired",
-        deviceId: "dev_alice_termux",
-        fingerprint: "SPKI-91C4-66B0-3E28-7A05",
-        abiLabel: "aarch64 · Android API 34 (NDK 单二进制)",
-        sandboxIsolationNotice: "Termux 节点与本 Android APK 处于两个完全隔离的沙箱，拥有独立设备身份；APK 不会自动下放管理员权限或 Android Keystore 给 Termux，须核对指纹并逐工作区显式授权。",
-        authorizedWorkspaces: {
-          "demo-app": "None",
-          "pinecone-docs": "None"
-        }
-      }
+      ]
     },
     settings: {
-      configFingerprint: "cfg_91b4e2a8",
+      configFingerprint: "local-direct",
       inspectContext: {
         deviceId: "dev_alice_mac",
         adapterId: "demo-cli",
@@ -1028,7 +840,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "global", value: false },
             { layer: "workspace", value: false }
           ],
-          description: "可选 OpenAI-Compatible 润色开关，默认关闭；开启云端地址须按工作区批准。"
+          description: "可选 OpenAI-Compatible 润色开关，默认关闭。"
         },
         {
           pointer: "/security/blockPlatformAuthState",
@@ -1036,7 +848,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           winner: "default",
           chain: [{ layer: "default", value: true }],
           restriction: "hard_deny",
-          description: "平台登录态、OAuth/Cookie/凭据库硬拒绝离机，任何配置层级不可放宽。"
+          description: "平台登录态、OAuth/Cookie/凭据库默认过滤不离机。"
         },
         {
           pointer: "/security/requireWriteBarrier",
@@ -1055,21 +867,20 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "global", value: 10000 }
           ],
           restriction: "policy_cap",
-          description: "本机策略上限约束单次目录扫描文件数。"
+          description: "单次目录扫描文件数上限。"
         }
       ],
       notificationTiers: {
         routineSyncAndQueue: "silent_log",
-        forkAndValidation: "system_alert",
-        policyFreezeAndRevoke: "system_alert"
+        forkAndValidation: "tray_badge"
       },
       triggers: [
         {
           id: "trg_01",
           enabled: true,
-          eventTopic: "checkpoint.ready",
+          eventTopic: "sync.progress",
           allowedAction: "refresh_catalog_projection",
-          description: "新封存检查点就绪时刷新本地 catalog.sqlite 索引投影。",
+          description: "同步采集完成后刷新本地 catalog.sqlite 索引投影。",
           throttleSeconds: 5
         },
         {
@@ -1087,14 +898,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           allowedAction: "queue_local_daily_report",
           description: "跨日边界时排队生成纯本地确定性工作日报。",
           throttleSeconds: 300
-        },
-        {
-          id: "trg_04",
-          enabled: false,
-          eventTopic: "adapter.draft.created",
-          allowedAction: "show_local_notification",
-          description: "MCP 提交待审配置草案时提醒人类复核。",
-          throttleSeconds: 10
         }
       ],
       refiner: {
@@ -1103,7 +906,6 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         model: "local-summary-8b",
         destinationAlias: "local-ollama",
         isLoopback: true,
-        apiKeyStoredInKeychain: false,
         approvedWorkspaceIds: ["demo-app"],
         requirePreviewBeforeSend: true
       },
@@ -1113,12 +915,12 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         linuxBrowserFallback: false
       },
       resources: {
-        coreDaemonMiB: 31.4,
+        coreDaemonMiB: 22.4,
         coreDaemonCpuPct: 0.2,
-        sidecarRunning: true,
-        sidecarMiB: 118.6,
-        sidecarCpuPct: 0.4,
-        webviewTransientMiB: 136.0,
+        sidecarRunning: false,
+        sidecarMiB: 0,
+        sidecarCpuPct: 0,
+        webviewTransientMiB: 96.0,
         catalogState: "ready",
         observedAt: nowIso
       }

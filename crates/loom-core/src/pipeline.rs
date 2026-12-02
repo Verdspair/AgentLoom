@@ -1,0 +1,581 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use loom_adapter::{
+    LogicalRecord, PathRef, ScanLimits, SourceSpec, SqliteReadMode, SqliteSliceBlock, TextCursor,
+    TextLogBlock, WorkspaceAssetBlock, parse_adapter_yaml, resolve_path_ref,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use crate::catalog::BatchPublishMeta;
+use crate::engine::LoomEngine;
+use crate::env_coord::{EnvCoordinator, WorkspaceEnvFingerprint, WorkspaceSyncMode};
+use crate::error::{CoreError, Result};
+use crate::event_bus::LoomEventKind;
+use crate::store::{CaptureQuality, CheckpointManifest, sha256_prefixed};
+use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBundle {
+    pub version: u16,
+    pub bundle_id: String,
+    pub workspace_id: String,
+    pub checkpoint_ref: String,
+    pub adapter_id: String,
+    pub origin_device: String,
+    pub published_at: DateTime<Utc>,
+    pub manifest: CheckpointManifest,
+    pub uhl_batch: UhlBatch,
+    pub env_fingerprint: Option<WorkspaceEnvFingerprint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSummary {
+    pub workspace_id: String,
+    pub adapter_id: String,
+    pub checkpoint_ref: String,
+    pub captured_records: usize,
+    pub uhl_record_count: usize,
+    pub outbox_bundle_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestSummary {
+    pub ingested_files: usize,
+    pub skipped_already_ingested: usize,
+    pub rejected_files: usize,
+    pub materialized_records: usize,
+    pub ingested_checkpoints: Vec<String>,
+}
+
+pub struct SyncPipeline;
+
+impl SyncPipeline {
+    pub fn capture_adapter(
+        engine: &mut LoomEngine,
+        workspace_id: &str,
+        adapter_id: &str,
+        device_id: &str,
+        sync_mode: WorkspaceSyncMode,
+        workspace_dir: Option<&Path>,
+    ) -> Result<CaptureSummary> {
+        let entry = engine
+            .active_adapters()
+            .get(adapter_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("active adapter {adapter_id} not found")))?;
+        let parsed = parse_adapter_yaml(&entry.config_yaml)?;
+        let limits = ScanLimits::default();
+        let mut cursors = load_cursors(engine.data_dir())?;
+        let mut all_records: Vec<LogicalRecord> = Vec::new();
+        let mut asset_count: usize = 0;
+
+        for (source_id, spec) in &parsed.document.sources {
+            match spec {
+                SourceSpec::TextLog(text_spec) => {
+                    let Some(binding) = engine.root_binding(&text_spec.root_id).cloned() else {
+                        continue;
+                    };
+                    let matched_files =
+                        find_matching_files(&binding.local_directory, &text_spec.glob, &limits)?;
+                    for (rel_segments, abs_path) in matched_files {
+                        let cursor_key =
+                            format!("{adapter_id}:{source_id}:{}", rel_segments.join("/"));
+                        let path_ref = PathRef::new(text_spec.root_id.clone(), rel_segments)?;
+                        let prev_cursor = cursors.get(&cursor_key);
+                        if let Ok((capture, next_cursor)) = TextLogBlock::collect(
+                            &abs_path,
+                            &path_ref,
+                            source_id,
+                            text_spec,
+                            &limits,
+                            prev_cursor,
+                        ) {
+                            cursors.insert(cursor_key, next_cursor);
+                            all_records.extend(capture.records);
+                        }
+                    }
+                }
+                SourceSpec::SqliteSlice(sql_spec) => {
+                    let Some(binding) = engine.root_binding(sql_spec.path.root_id()).cloned()
+                    else {
+                        continue;
+                    };
+                    let path_ref = PathRef::new(
+                        sql_spec.path.root_id().to_string(),
+                        sql_spec.path.segments().to_vec(),
+                    )?;
+                    let resolved = resolve_path_ref(&binding.local_directory, &path_ref)?;
+                    if resolved.exists()
+                        && let Ok(capture) = SqliteSliceBlock::collect(
+                            &resolved,
+                            source_id,
+                            &sql_spec.tables,
+                            &limits,
+                            SqliteReadMode::Direct,
+                        )
+                    {
+                        all_records.extend(capture.records);
+                    }
+                }
+                SourceSpec::WorkspaceAssets(asset_spec) => {
+                    if sync_mode == WorkspaceSyncMode::HistoryOnly {
+                        continue;
+                    }
+                    let Some(binding) = engine.root_binding(asset_spec.base.root_id()).cloned()
+                    else {
+                        continue;
+                    };
+                    if let Ok(capture) = WorkspaceAssetBlock::collect(
+                        &binding.local_directory,
+                        source_id,
+                        asset_spec,
+                        &limits,
+                    ) {
+                        asset_count += capture.assets.len();
+                    }
+                }
+            }
+        }
+        save_cursors(engine.data_dir(), &cursors)?;
+
+        if all_records.is_empty() && asset_count == 0 {
+            return Ok(CaptureSummary {
+                workspace_id: workspace_id.to_string(),
+                adapter_id: adapter_id.to_string(),
+                checkpoint_ref: String::new(),
+                captured_records: 0,
+                uhl_record_count: 0,
+                outbox_bundle_id: None,
+            });
+        }
+
+        let now = Utc::now();
+        let seed_bytes = serde_jcs::to_vec(&all_records)
+            .map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+        let batch_hash = sha256_prefixed(&seed_bytes);
+        let short_hash = &batch_hash[7..19];
+        let checkpoint_ref = format!("cp_{}_{}", now.format("%Y%m%d%H%M%S"), short_hash);
+        let bundle_id = format!("{workspace_id}__{adapter_id}__{checkpoint_ref}");
+
+        let mut by_session: BTreeMap<String, Vec<LogicalRecord>> = BTreeMap::new();
+        for rec in &all_records {
+            by_session
+                .entry(rec.session_id.clone())
+                .or_default()
+                .push(rec.clone());
+        }
+
+        let mut uhl_records = Vec::new();
+        let mut frontier = Vec::new();
+        let mut required_refs = Vec::new();
+
+        for (session_id, recs) in &by_session {
+            let raw_session_bytes =
+                serde_jcs::to_vec(recs).map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+            let obj_digest = engine.store.put_object(&raw_session_bytes)?;
+            required_refs.push(obj_digest);
+            let last_rec = recs.last().expect("non-empty session");
+            let goal_text: String = recs
+                .first()
+                .map(|r| r.text.chars().take(240).collect())
+                .unwrap_or_else(|| "Captured session progress".into());
+            let decisions: Vec<Value> = recs
+                .iter()
+                .rev()
+                .take(5)
+                .map(|r| {
+                    let snippet: String = r.text.chars().take(200).collect();
+                    json!({
+                        "text": format!("[{}] {}", r.role.as_deref().unwrap_or("unknown"), snippet),
+                        "provenance": {
+                            "sourceRef": format!("rec_{}", &r.content_digest[7..19]),
+                            "origin": "observed",
+                            "completeness": "complete"
+                        }
+                    })
+                })
+                .collect();
+
+            let digest_rec = seal_uhl_record(json!({
+                "kind": "SessionDigest",
+                "version": "1.0",
+                "workspaceId": workspace_id,
+                "checkpointRef": checkpoint_ref,
+                "derivation": {
+                    "recipeId": "agentloom.core.uhl",
+                    "recipeVersion": "1.0.0",
+                    "policyRef": format!("pol_{adapter_id}")
+                },
+                "completeness": "complete",
+                "provenance": [{
+                    "sourceRef": format!("adapter_{adapter_id}"),
+                    "origin": "observed",
+                    "completeness": "complete"
+                }],
+                "sessionRef": sanitize_ref(session_id),
+                "branchHeads": [{
+                    "branchRef": format!("dev_{}", sanitize_ref(device_id)),
+                    "eventRef": sanitize_ref(&last_rec.record_id),
+                    "provenance": {
+                        "sourceRef": format!("adapter_{adapter_id}"),
+                        "origin": "observed",
+                        "completeness": "complete"
+                    }
+                }],
+                "goal": {
+                    "text": goal_text,
+                    "provenance": {
+                        "sourceRef": format!("adapter_{adapter_id}"),
+                        "origin": "observed",
+                        "completeness": "complete"
+                    }
+                },
+                "decisions": decisions,
+                "taskRefs": [],
+                "evidence": [],
+                "unresolved": [],
+                "privacyLabels": ["workspace"]
+            }))?;
+            frontier.push(
+                digest_rec
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            uhl_records.push(digest_rec);
+        }
+
+        let env_fingerprint = if sync_mode != WorkspaceSyncMode::HistoryOnly {
+            workspace_dir
+                .and_then(|dir| EnvCoordinator::fingerprint_workspace(workspace_id, dir).ok())
+        } else {
+            None
+        };
+
+        let manifest = CheckpointManifest {
+            checkpoint_ref: checkpoint_ref.clone(),
+            workspace_id: workspace_id.to_string(),
+            parent_checkpoints: vec![],
+            branch_id: format!("dev-{}", sanitize_ref(device_id)),
+            capture_quality: CaptureQuality::Observed,
+            session_frontier: frontier,
+            required_refs,
+            optional_refs: vec![],
+            env_fingerprint_ref: env_fingerprint.as_ref().map(|e| e.combined_digest.clone()),
+            created_at: now,
+        };
+        engine.store.put_manifest(&manifest)?;
+
+        let uhl_batch = UhlBatch {
+            workspace_id: workspace_id.to_string(),
+            checkpoint_ref: checkpoint_ref.clone(),
+            records: uhl_records,
+        };
+        engine.catalog.publish_uhl_batch(
+            &uhl_batch,
+            &BatchPublishMeta {
+                adapter_id: adapter_id.to_string(),
+                device_id: device_id.to_string(),
+                published_at: now,
+            },
+        )?;
+
+        let uhl_count = uhl_batch.records.len();
+        let bundle = SyncBundle {
+            version: 1,
+            bundle_id: bundle_id.clone(),
+            workspace_id: workspace_id.to_string(),
+            checkpoint_ref: checkpoint_ref.clone(),
+            adapter_id: adapter_id.to_string(),
+            origin_device: device_id.to_string(),
+            published_at: now,
+            manifest,
+            uhl_batch,
+            env_fingerprint,
+        };
+        let bundle_bytes = serde_json::to_vec(&bundle)?;
+        engine
+            .store
+            .write_outbox_bundle(&bundle_id, &bundle_bytes)?;
+        engine.event_bus.publish(
+            LoomEventKind::CheckpointPublished,
+            Some(workspace_id.to_string()),
+            Some(adapter_id.to_string()),
+            format!(
+                "captured {} records -> {}",
+                all_records.len(),
+                checkpoint_ref
+            ),
+            false,
+        );
+
+        Ok(CaptureSummary {
+            workspace_id: workspace_id.to_string(),
+            adapter_id: adapter_id.to_string(),
+            checkpoint_ref,
+            captured_records: all_records.len(),
+            uhl_record_count: uhl_count,
+            outbox_bundle_id: Some(bundle_id),
+        })
+    }
+
+    pub fn ingest_bundle_bytes(
+        engine: &mut LoomEngine,
+        bytes: &[u8],
+    ) -> Result<Option<SyncBundle>> {
+        let bundle: SyncBundle = serde_json::from_slice(bytes)?;
+        let mut seen = load_ingested_set(engine.data_dir())?;
+        if seen.contains(&bundle.bundle_id) {
+            return Ok(None);
+        }
+        bundle.uhl_batch.validate()?;
+        engine.store.write_inbox_bundle(&bundle.bundle_id, bytes)?;
+        engine.store.put_manifest(&bundle.manifest)?;
+        engine.catalog.publish_uhl_batch(
+            &bundle.uhl_batch,
+            &BatchPublishMeta {
+                adapter_id: bundle.adapter_id.clone(),
+                device_id: bundle.origin_device.clone(),
+                published_at: bundle.published_at,
+            },
+        )?;
+        seen.insert(bundle.bundle_id.clone());
+        save_ingested_set(engine.data_dir(), &seen)?;
+        engine.event_bus.publish(
+            LoomEventKind::HandoffUpdated,
+            Some(bundle.workspace_id.clone()),
+            Some(bundle.adapter_id.clone()),
+            format!(
+                "synced {} from {} at {}",
+                bundle.checkpoint_ref,
+                bundle.origin_device,
+                format_utc_millis(bundle.published_at)
+            ),
+            false,
+        );
+        Ok(Some(bundle))
+    }
+
+    pub fn ingest_inbox(engine: &mut LoomEngine) -> Result<IngestSummary> {
+        let mut seen = load_ingested_set(engine.data_dir())?;
+        let inbox = engine.store.inbox_dir();
+        let mut ingested_files = 0usize;
+        let mut skipped_already_ingested = 0usize;
+        let mut rejected_files = 0usize;
+        let mut materialized_records = 0usize;
+        let mut ingested_checkpoints = Vec::new();
+
+        let mut entries: Vec<PathBuf> = fs::read_dir(&inbox)?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.ends_with(".loom.json"))
+            })
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let Ok(bytes) = fs::read(&path) else {
+                rejected_files += 1;
+                continue;
+            };
+            let Ok(bundle) = serde_json::from_slice::<SyncBundle>(&bytes) else {
+                rejected_files += 1;
+                continue;
+            };
+            if seen.contains(&bundle.bundle_id) {
+                skipped_already_ingested += 1;
+                continue;
+            }
+            if bundle.uhl_batch.validate().is_err() {
+                rejected_files += 1;
+                continue;
+            }
+            engine.store.put_manifest(&bundle.manifest)?;
+            engine.catalog.publish_uhl_batch(
+                &bundle.uhl_batch,
+                &BatchPublishMeta {
+                    adapter_id: bundle.adapter_id.clone(),
+                    device_id: bundle.origin_device.clone(),
+                    published_at: bundle.published_at,
+                },
+            )?;
+            materialized_records += bundle.uhl_batch.records.len();
+            ingested_checkpoints.push(bundle.checkpoint_ref.clone());
+            ingested_files += 1;
+            seen.insert(bundle.bundle_id.clone());
+            engine.event_bus.publish(
+                LoomEventKind::HandoffUpdated,
+                Some(bundle.workspace_id.clone()),
+                Some(bundle.adapter_id.clone()),
+                format!(
+                    "ingested {} from {}",
+                    bundle.checkpoint_ref, bundle.origin_device
+                ),
+                false,
+            );
+        }
+        save_ingested_set(engine.data_dir(), &seen)?;
+        Ok(IngestSummary {
+            ingested_files,
+            skipped_already_ingested,
+            rejected_files,
+            materialized_records,
+            ingested_checkpoints,
+        })
+    }
+}
+
+fn find_matching_files(
+    root: &Path,
+    glob: &loom_adapter::GlobPattern,
+    limits: &ScanLimits,
+) -> Result<Vec<(Vec<String>, PathBuf)>> {
+    let mut matches = Vec::new();
+    let mut visited = 0usize;
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .max_depth(limits.max_depth)
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        visited += 1;
+        if visited > limits.max_files {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let segments: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(ToString::to_string))
+            .collect();
+        if !segments.is_empty() && glob.matches(&segments) {
+            matches.push((segments, entry.path().to_path_buf()));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(matches)
+}
+
+fn sanitize_ref(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphanumeric() {
+        out.insert(0, 'r');
+    }
+    out
+}
+
+fn load_cursors(data_dir: &Path) -> Result<BTreeMap<String, TextCursor>> {
+    let path = data_dir.join("capture-cursors.json");
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn save_cursors(data_dir: &Path, cursors: &BTreeMap<String, TextCursor>) -> Result<()> {
+    let path = data_dir.join("capture-cursors.json");
+    let tmp = data_dir.join(format!(".cursors.tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec_pretty(cursors)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_ingested_set(data_dir: &Path) -> Result<BTreeSet<String>> {
+    let path = data_dir.join("ingested-bundles.json");
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn save_ingested_set(data_dir: &Path, set: &BTreeSet<String>) -> Result<()> {
+    let path = data_dir.join("ingested-bundles.json");
+    let tmp = data_dir.join(format!(".ingested.tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec_pretty(set)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_adapter::{RootBinding, RootKind};
+
+    #[test]
+    fn captures_writes_bundle_and_ingests_cleanly_across_two_nodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent_dir = tmp.path().join("agent-a");
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"r1\",\"session_id\":\"sess-1\",\"role\":\"user\",\"message\":{\"text\":\"Simple zero-key AgentLoom sync\"}}\n",
+        )
+        .unwrap();
+
+        let mut engine_a = LoomEngine::open(&tmp.path().join("node-a")).unwrap();
+        let mut engine_b = LoomEngine::open(&tmp.path().join("node-b")).unwrap();
+        engine_a.bind_root(
+            "agentdata",
+            RootBinding {
+                kind: RootKind::AgentData,
+                local_directory: agent_dir,
+            },
+        );
+        let yaml = "version: 1\nkind: Adapter\nid: demo-cli\nroots:\n  agentdata: agentData\nsources:\n  logs:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        engine_a.activate_adapter_yaml(yaml).unwrap();
+
+        let cap = SyncPipeline::capture_adapter(
+            &mut engine_a,
+            "demo-app",
+            "demo-cli",
+            "alice-mac",
+            WorkspaceSyncMode::HistoryOnly,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cap.captured_records, 1);
+        let bundle_id = cap.outbox_bundle_id.unwrap();
+        let bytes = engine_a.store.read_outbox_bundle(&bundle_id).unwrap();
+
+        let ingested = SyncPipeline::ingest_bundle_bytes(&mut engine_b, &bytes).unwrap();
+        assert!(ingested.is_some());
+        assert!(
+            SyncPipeline::ingest_bundle_bytes(&mut engine_b, &bytes)
+                .unwrap()
+                .is_none()
+        );
+
+        let hits = engine_b
+            .catalog
+            .search("zero-key", Some("demo-app"), Some("demo-cli"), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+}

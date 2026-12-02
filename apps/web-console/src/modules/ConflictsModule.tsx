@@ -51,7 +51,7 @@ export function ConflictsModule() {
   const retention = data?.rollbackRetention ?? {
     keepLatestSnapshots: 10,
     minAllowed: 1,
-    maxAllowed: 50
+    maxAllowed: 100
   };
   const diskUsage = data?.diskUsageByDevice ?? [];
   const candidates = data?.cleanupCandidates ?? [];
@@ -124,7 +124,7 @@ export function ConflictsModule() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight sm:text-xl">冲突、回滚与磁盘清理中心</h1>
           <p className="text-xs text-[var(--loom-text-muted)]">
-            双轨语义化会话分叉对比、Rollback Vault 时光机（默认保留最近 10 份）与跨机磁盘清理。
+            双轨语义化会话分叉对比、Rollback Vault 时光机（保留最近 N 份）与跨机磁盘清理。
           </p>
         </div>
 
@@ -165,195 +165,206 @@ export function ConflictsModule() {
 
       {activeTab === "forks" && (
         <div className="space-y-4">
-          {conflicts.map((conflict) => (
+          {conflicts.length === 0 ? (
             <PanelCard
-              key={conflict.id}
-              title={`${conflict.workspaceName} · ${conflict.agentLabel} (${conflict.branch})`}
-              subtitle="离线并发修改已完整保留双分叉，绝不按墙钟时间覆盖；替换侧仍保留只读快照。"
-              actions={
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <ToneBadge tone={conflict.status === "open" ? "warn" : "success"} dot>
-                    {conflict.status === "open"
-                      ? "FORKED · 待裁决"
-                      : `已处置 (${conflict.resolvedStrategy ?? "done"})`}
-                  </ToneBadge>
-                  <ActionButton
-                    size="sm"
-                    variant={diffViewMode === "turns" ? "primary" : "secondary"}
-                    onClick={() => setDiffViewMode("turns")}
-                  >
-                    <span>语义 Turn Diff</span>
-                  </ActionButton>
-                  {conflict.fileDiff && (
-                    <ActionButton
-                      size="sm"
-                      variant={diffViewMode === "file" ? "primary" : "secondary"}
-                      onClick={() => setDiffViewMode("file")}
-                    >
-                      <span>代码文件 Diff</span>
-                    </ActionButton>
-                  )}
-                  {conflict.configConflict && (
-                    <ActionButton
-                      size="sm"
-                      variant={diffViewMode === "config" ? "primary" : "secondary"}
-                      onClick={() => setDiffViewMode("config")}
-                    >
-                      <span>YAML 配置 Merge</span>
-                    </ActionButton>
-                  )}
-                </div>
-              }
+              title="当前无离线并发分叉"
+              subtitle="局域网设备同步状态一致，无需人工合并。"
             >
-              <div className="mb-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-3 py-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setAncestorExpanded(!ancestorExpanded)}
-                  className="flex w-full cursor-pointer items-center justify-between text-left"
-                >
-                  <span>
-                    公共因果祖先：<strong>Turn #{conflict.commonAncestor.turnNumber}</strong> ·{" "}
-                    {conflict.commonAncestor.summary}
-                  </span>
-                  {ancestorExpanded ? (
-                    <ChevronUp className="h-4 w-4 text-[var(--loom-text-muted)]" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-[var(--loom-text-muted)]" />
-                  )}
-                </button>
-                {ancestorExpanded && (
-                  <div className="mt-2 border-t border-[var(--loom-border)] pt-2 font-mono text-[11px] text-[var(--loom-text-muted)]">
-                    CheckpointRef: {conflict.commonAncestor.checkpointRef} · 两个离线分支从此因果节点分岔。
-                  </div>
-                )}
-              </div>
-
-              {diffViewMode === "turns" && (
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                  {[
-                    { key: "A", branch: conflict.branchA, accent: "border-[var(--loom-accent)]/35" },
-                    { key: "B", branch: conflict.branchB, accent: "border-[var(--loom-info)]/35" }
-                  ].map(({ key, branch, accent }) => (
-                    <div
-                      key={key}
-                      className={`rounded-2xl border ${accent} bg-[var(--loom-surface-subtle)]/55 p-3.5 text-xs`}
-                    >
-                      <div className="mb-2.5 flex items-center justify-between">
-                        <span className="font-semibold">{branch.label}</span>
-                        <ToneBadge tone={key === "A" ? "accent" : "info"}>
-                          {branch.deviceName}
-                        </ToneBadge>
-                      </div>
-                      <div className="space-y-2.5">
-                        {branch.turns.map((turn) => (
-                          <div
-                            key={turn.turnId}
-                            className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3"
-                          >
-                            <div className="flex items-center justify-between text-[11px] text-[var(--loom-text-muted)]">
-                              <span className="font-mono font-semibold text-[var(--loom-text)]">
-                                Turn #{turn.turnNumber}
-                              </span>
-                              <span>{formatRelativeIso(turn.observedAt)}</span>
-                            </div>
-                            <p className="mt-1 font-medium text-[var(--loom-text)]">
-                              {turn.promptSummary}
-                            </p>
-                            <div className="mt-2 flex flex-wrap gap-1">
-                              {turn.toolsUsed.map((tool) => (
-                                <span
-                                  key={tool}
-                                  className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-secondary)]"
-                                >
-                                  {tool}
-                                </span>
-                              ))}
-                            </div>
-                            <div className="mt-1.5 font-mono text-[11px] text-[var(--loom-success)]">
-                              产物变更：{turn.artifactDelta}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {diffViewMode === "file" && conflict.fileDiff && (
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold">{conflict.fileDiff.pathRef}</span>
-                    <ToneBadge tone="info">双轨并排代码对比</ToneBadge>
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                    <pre className="overflow-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-[11px] leading-relaxed">
-                      {conflict.fileDiff.leftCode}
-                    </pre>
-                    <pre className="overflow-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-[11px] leading-relaxed">
-                      {conflict.fileDiff.rightCode}
-                    </pre>
-                  </div>
-                </div>
-              )}
-
-              {diffViewMode === "config" && conflict.configConflict && (
-                <div className="space-y-2 text-xs">
-                  <div className="text-[var(--loom-text-muted)]">
-                    CodeMirror 6 MergeView 配置差异对比（保存仍须经过统一校验与 Dry-Run）
-                  </div>
-                  <YamlMergeViewer
-                    leftDoc={conflict.configConflict.leftYaml}
-                    rightDoc={conflict.configConflict.rightYaml}
-                    heightClass="h-60"
-                  />
-                </div>
-              )}
-
-              <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] pt-3">
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  disabled={resolveMutation.isPending}
-                  onClick={() => void handleResolve(conflict.id, "keep_both")}
-                >
-                  <span>保留双分叉并行</span>
-                </ActionButton>
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  disabled={resolveMutation.isPending}
-                  onClick={() => void handleResolve(conflict.id, "select_baseline_a")}
-                >
-                  <span>选分支 A 为基线</span>
-                </ActionButton>
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  disabled={resolveMutation.isPending}
-                  onClick={() => void handleResolve(conflict.id, "select_baseline_b")}
-                >
-                  <span>选分支 B 为基线</span>
-                </ActionButton>
-                <ActionButton
-                  size="sm"
-                  variant="primary"
-                  disabled={resolveMutation.isPending}
-                  onClick={() => void handleResolve(conflict.id, "generate_fused_uhl")}
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>生成融合 UHL 接力包</span>
-                </ActionButton>
+              <div className="rounded-2xl border border-dashed border-[var(--loom-border)] p-8 text-center text-xs text-[var(--loom-text-muted)]">
+                暂无冲突分叉记录。
               </div>
             </PanelCard>
-          ))}
+          ) : (
+            conflicts.map((conflict) => (
+              <PanelCard
+                key={conflict.id}
+                title={`${conflict.workspaceName} · ${conflict.agentLabel} (${conflict.branch})`}
+                subtitle="离线并发修改已完整保留双分叉，绝不按墙钟时间覆盖；替换侧仍保留只读快照。"
+                actions={
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ToneBadge tone={conflict.status === "open" ? "warn" : "success"} dot>
+                      {conflict.status === "open"
+                        ? "FORKED · 待裁决"
+                        : `已处置 (${conflict.resolvedStrategy ?? "done"})`}
+                    </ToneBadge>
+                    <ActionButton
+                      size="sm"
+                      variant={diffViewMode === "turns" ? "primary" : "secondary"}
+                      onClick={() => setDiffViewMode("turns")}
+                    >
+                      <span>语义 Turn Diff</span>
+                    </ActionButton>
+                    {conflict.fileDiff && (
+                      <ActionButton
+                        size="sm"
+                        variant={diffViewMode === "file" ? "primary" : "secondary"}
+                        onClick={() => setDiffViewMode("file")}
+                      >
+                        <span>代码文件 Diff</span>
+                      </ActionButton>
+                    )}
+                    {conflict.configConflict && (
+                      <ActionButton
+                        size="sm"
+                        variant={diffViewMode === "config" ? "primary" : "secondary"}
+                        onClick={() => setDiffViewMode("config")}
+                      >
+                        <span>YAML 配置 Merge</span>
+                      </ActionButton>
+                    )}
+                  </div>
+                }
+              >
+                <div className="mb-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-3 py-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setAncestorExpanded(!ancestorExpanded)}
+                    className="flex w-full cursor-pointer items-center justify-between text-left"
+                  >
+                    <span>
+                      公共因果祖先：<strong>Turn #{conflict.commonAncestor.turnNumber}</strong> ·{" "}
+                      {conflict.commonAncestor.summary}
+                    </span>
+                    {ancestorExpanded ? (
+                      <ChevronUp className="h-4 w-4 text-[var(--loom-text-muted)]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[var(--loom-text-muted)]" />
+                    )}
+                  </button>
+                  {ancestorExpanded && (
+                    <div className="mt-2 border-t border-[var(--loom-border)] pt-2 font-mono text-[11px] text-[var(--loom-text-muted)]">
+                      CheckpointRef: {conflict.commonAncestor.checkpointRef} · 两个离线分支从此因果节点分岔。
+                    </div>
+                  )}
+                </div>
+
+                {diffViewMode === "turns" && (
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    {[
+                      { key: "A", branch: conflict.branchA, accent: "border-[var(--loom-accent)]/35" },
+                      { key: "B", branch: conflict.branchB, accent: "border-[var(--loom-info)]/35" }
+                    ].map(({ key, branch, accent }) => (
+                      <div
+                        key={key}
+                        className={`rounded-2xl border ${accent} bg-[var(--loom-surface-subtle)]/55 p-3.5 text-xs`}
+                      >
+                        <div className="mb-2.5 flex items-center justify-between">
+                          <span className="font-semibold">{branch.label}</span>
+                          <ToneBadge tone={key === "A" ? "accent" : "info"}>
+                            {branch.deviceName}
+                          </ToneBadge>
+                        </div>
+                        <div className="space-y-2.5">
+                          {branch.turns.map((turn) => (
+                            <div
+                              key={turn.turnId}
+                              className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3"
+                            >
+                              <div className="flex items-center justify-between text-[11px] text-[var(--loom-text-muted)]">
+                                <span className="font-mono font-semibold text-[var(--loom-text)]">
+                                  Turn #{turn.turnNumber}
+                                </span>
+                                <span>{formatRelativeIso(turn.observedAt)}</span>
+                              </div>
+                              <p className="mt-1 font-medium text-[var(--loom-text)]">
+                                {turn.promptSummary}
+                              </p>
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {turn.toolsUsed.map((tool) => (
+                                  <span
+                                    key={tool}
+                                    className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-secondary)]"
+                                  >
+                                    {tool}
+                                  </span>
+                                ))}
+                              </div>
+                              <div className="mt-1.5 font-mono text-[11px] text-[var(--loom-success)]">
+                                产物变更：{turn.artifactDelta}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {diffViewMode === "file" && conflict.fileDiff && (
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-semibold">{conflict.fileDiff.pathRef}</span>
+                      <ToneBadge tone="info">双轨并排代码对比</ToneBadge>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                      <pre className="overflow-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-[11px] leading-relaxed">
+                        {conflict.fileDiff.leftCode}
+                      </pre>
+                      <pre className="overflow-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-[11px] leading-relaxed">
+                        {conflict.fileDiff.rightCode}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+
+                {diffViewMode === "config" && conflict.configConflict && (
+                  <div className="space-y-2 text-xs">
+                    <div className="text-[var(--loom-text-muted)]">
+                      CodeMirror 6 MergeView 配置差异对比
+                    </div>
+                    <YamlMergeViewer
+                      leftDoc={conflict.configConflict.leftYaml}
+                      rightDoc={conflict.configConflict.rightYaml}
+                      heightClass="h-60"
+                    />
+                  </div>
+                )}
+
+                <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] pt-3">
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={resolveMutation.isPending}
+                    onClick={() => void handleResolve(conflict.id, "keep_both")}
+                  >
+                    <span>保留双分叉并行</span>
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={resolveMutation.isPending}
+                    onClick={() => void handleResolve(conflict.id, "select_baseline_a")}
+                  >
+                    <span>选分支 A 为基线</span>
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={resolveMutation.isPending}
+                    onClick={() => void handleResolve(conflict.id, "select_baseline_b")}
+                  >
+                    <span>选分支 B 为基线</span>
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="primary"
+                    disabled={resolveMutation.isPending}
+                    onClick={() => void handleResolve(conflict.id, "generate_fused_uhl")}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>生成融合 UHL 接力包</span>
+                  </ActionButton>
+                </div>
+              </PanelCard>
+            ))
+          )}
         </div>
       )}
 
       {activeTab === "rollback" && (
         <PanelCard
           title="Rollback Vault 时光机回滚"
-          subtitle="每次自动应用或人工回滚前均静默留存写前快照；回滚永不复活已撤销设备的权限或绕过当前 epoch。"
+          subtitle="每次自动应用或人工回滚前均自动留存写前快照，可按需调整本地保留最近 N 份。"
           actions={
             <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-3 py-1.5 text-xs">
               <span className="text-[var(--loom-text-secondary)]">本地快照保留最近</span>
@@ -393,7 +404,7 @@ export function ConflictsModule() {
                   <th className="py-2 pr-3 font-medium">快照 ID</th>
                   <th className="py-2 pr-3 font-medium">触发原因</th>
                   <th className="py-2 pr-3 font-medium">工作区 / Agent</th>
-                  <th className="py-2 pr-3 font-medium">Epoch</th>
+                  <th className="py-2 pr-3 font-medium">序号</th>
                   <th className="py-2 pr-3 font-medium">体积</th>
                   <th className="py-2 pr-3 font-medium">时间</th>
                   <th className="py-2 text-right font-medium">操作</th>
@@ -410,7 +421,7 @@ export function ConflictsModule() {
                       <span className="font-mono font-medium">{snap.workspaceName}</span> ·{" "}
                       {snap.agentLabel}
                     </td>
-                    <td className="py-2.5 pr-3 font-mono">e{snap.epoch}</td>
+                    <td className="py-2.5 pr-3 font-mono">#{snap.epoch}</td>
                     <td className="py-2.5 pr-3 font-mono">{formatBytes(snap.sizeBytes)}</td>
                     <td className="py-2.5 pr-3 text-[var(--loom-text-muted)]">
                       {formatRelativeIso(snap.createdAt)}

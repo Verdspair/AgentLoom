@@ -30,15 +30,17 @@ const LAYER_LABELS: Record<ConfigLayer, string> = {
   workspace: "workspace"
 };
 
-function restrictionLabel(kind?: RestrictionKind): { label: string; tone: "danger" | "warn" | "neutral" } | null {
+function restrictionLabel(
+  kind?: RestrictionKind
+): { label: string; tone: "danger" | "warn" | "neutral" } | null {
   if (!kind) {
     return null;
   }
   if (kind === "hard_deny") {
-    return { label: "hard_deny · 核心硬锁", tone: "danger" };
+    return { label: "hard_deny · 核心硬保护", tone: "danger" };
   }
   if (kind === "policy_cap") {
-    return { label: "policy_cap · 策略上限", tone: "warn" };
+    return { label: "policy_cap · 安全上限", tone: "warn" };
   }
   return { label: "unsupported", tone: "neutral" };
 }
@@ -91,7 +93,7 @@ export function SettingsModule() {
     pushToast({
       tone: "success",
       title: effectiveRefiner.enabled
-        ? "已更新可选摘要润色配置（每次发送仍须人工预览确认）"
+        ? "已更新可选摘要润色配置（发送前仍需预览脱敏投影）"
         : "已保持可选摘要润色关闭（纯确定性零 LLM 模式）"
     });
   };
@@ -125,7 +127,7 @@ export function SettingsModule() {
         <div>
           <h1 className="text-lg font-semibold tracking-tight sm:text-xl">策略配置、触发器与系统设置</h1>
           <p className="text-xs text-[var(--loom-text-muted)]">
-            四级配置继承溯源、允许列表 EventBus 触发器与通知分级、默认关闭的可选润色设置与诚实资源指示。
+            四级配置继承溯源、允许列表 EventBus 触发器与通知分级、可选 OpenAI-Compatible 润色设置与资源指示。
           </p>
         </div>
 
@@ -156,7 +158,7 @@ export function SettingsModule() {
       {activeTab === "provenance" && (
         <PanelCard
           title="四级配置继承与 Effective Config 溯源检查器"
-          subtitle={`固定覆盖顺序：Global → Device → Adapter → Workspace · 结构指纹 ${data?.configFingerprint ?? "--"}`}
+          subtitle={`固定覆盖顺序：Global → Device → Adapter → Workspace · 配置指纹 ${data?.configFingerprint ?? "--"}`}
           actions={
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <ToneBadge tone="neutral" className="font-mono">
@@ -179,7 +181,7 @@ export function SettingsModule() {
                   <th className="py-2 pr-3 font-medium">最终生效值</th>
                   <th className="py-2 pr-3 font-medium">胜出层级</th>
                   <th className="py-2 pr-3 font-medium">继承覆盖链</th>
-                  <th className="py-2 font-medium">硬限制 / 说明</th>
+                  <th className="py-2 font-medium">说明</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--loom-border)]">
@@ -241,7 +243,7 @@ export function SettingsModule() {
           <div className="space-y-4 lg:col-span-7">
             <PanelCard
               title="轻量 EventBus 自动化触发器"
-              subtitle="仅允许触发允许列表内的无侵入动作，内置节流去重；严禁配置任意 Shell 命令，索引重建期自动抑制。"
+              subtitle="仅允许触发允许列表内的无侵入动作，内置节流去重；严禁配置任意 Shell 命令。"
               actions={
                 <ActionButton
                   size="sm"
@@ -250,7 +252,7 @@ export function SettingsModule() {
                   onClick={() => void handleSaveTriggers()}
                 >
                   <Save className="h-3.5 w-3.5" />
-                  <span>保存触发与通知策略</span>
+                  <span>保存触发与通知设置</span>
                 </ActionButton>
               }
             >
@@ -299,8 +301,8 @@ export function SettingsModule() {
 
           <div className="space-y-4 lg:col-span-5">
             <PanelCard
-              title="通知分级策略（默认安静）"
-              subtitle="日常同步与运行中排队不打扰弹窗，仅异常与策略冻结触发系统级提醒。"
+              title="通知分级设置（默认安静）"
+              subtitle="日常同步与运行中排队不打扰弹窗，仅离线分叉与校验失败按需提醒。"
             >
               <div className="space-y-3 text-xs">
                 <label className="flex items-center justify-between gap-2">
@@ -338,28 +340,20 @@ export function SettingsModule() {
                     }
                     className="rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 text-xs"
                   >
+                    <option value="tray_badge">仅托盘角标（默认）</option>
                     <option value="system_alert">非阻断系统提醒</option>
-                    <option value="tray_badge">仅托盘角标</option>
                   </select>
                 </label>
-
-                <div className="flex items-center justify-between gap-2 border-t border-[var(--loom-border)] pt-2.5">
-                  <span className="flex items-center gap-1.5">
-                    <Lock className="h-3.5 w-3.5 text-[var(--loom-danger)]" />
-                    策略冻结与吊销阻断
-                  </span>
-                  <ToneBadge tone="danger">锁定：系统级高优提醒</ToneBadge>
-                </div>
               </div>
             </PanelCard>
 
             <PanelCard
-              title="近期元数据事件流（零正文/零秘密）"
-              subtitle="仅包含事件类别、作用域与原因码，前端按需拉取受权视图。"
+              title="近期元数据事件流"
+              subtitle="仅包含事件类别、作用域与原因码，不包含会话正文。"
             >
               {recentEvents.length === 0 ? (
                 <div className="text-xs text-[var(--loom-text-muted)]">
-                  尚无新增事件；执行任意操作后将在此展示元数据事件帧。
+                  尚无新增事件；执行任意同步或配置保存后将在此展示元数据事件帧。
                 </div>
               ) : (
                 <div className="loom-scrollbar max-h-44 space-y-1.5 overflow-y-auto font-mono text-[11px]">
@@ -383,7 +377,7 @@ export function SettingsModule() {
       {activeTab === "refiner" && effectiveRefiner && (
         <PanelCard
           title="可选 OpenAI-Compatible 摘要润色设置（默认关闭）"
-          subtitle="零 LLM 即可完整使用 UHL 接力与本地日报；启用后每次发送前仍强制弹窗由人类预览脱敏投影，失败自动静默回退确定性摘要。"
+          subtitle="零 LLM 即可完整使用 UHL 接力与本地日报；启用后每次发送前仍先预览脱敏投影，失败自动回退确定性摘要。"
           actions={
             <ActionButton
               size="sm"
@@ -401,7 +395,7 @@ export function SettingsModule() {
               <div>
                 <div className="font-semibold">启用可选 OpenAI-Compatible 精炼润色</div>
                 <div className="mt-0.5 text-[11px] text-[var(--loom-text-muted)]">
-                  默认关闭；润色结果作为只读附加层展示，绝不覆盖原始 UHL 对象 ID。
+                  默认关闭；润色结果作为只读附加层展示，不覆盖原始 UHL 对象。
                 </div>
               </div>
               <input
@@ -454,14 +448,14 @@ export function SettingsModule() {
               <ToneBadge tone={isLoopbackPreview ? "success" : "warn"} dot>
                 {isLoopbackPreview
                   ? "本机回环地址（数据不出机）"
-                  : "非本机回环地址（须按工作区显式批准出机）"}
+                  : "非本机回环地址（发送前请核对脱敏预览）"}
               </ToneBadge>
               <ToneBadge tone="info">
                 <Lock className="h-3 w-3" />
-                每次发送前强制人工预览确认
+                每次发送前预览脱敏投影
               </ToneBadge>
               <span className="text-[11px] text-[var(--loom-text-muted)]">
-                API Key（如有）仅通过本机 OS 钥匙串托管，绝不写入配置明文、日志、UHL 或浏览器存储。
+                如需对接本机 Ollama / vLLM / OpenAI-Compatible 服务，在环境变量或本地启动参数提供接口凭证即可，不写入浏览器存储。
               </span>
             </div>
           </div>
@@ -473,7 +467,7 @@ export function SettingsModule() {
           <div className="lg:col-span-6">
             <PanelCard
               title="外观与窗口生命周期"
-              subtitle="桌面端默认关窗即销毁 WebView 仅留零 WebView 托盘，保障极低日常常驻内存。"
+              subtitle="桌面端默认关窗即销毁 WebView 仅留托盘，保障极低日常常驻内存。"
             >
               <div className="space-y-3 text-xs">
                 <label className="flex items-center justify-between gap-2">
@@ -515,9 +509,9 @@ export function SettingsModule() {
 
                 <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3">
                   <div>
-                    <div className="font-medium">Linux 零 WebView 浏览器兜底（ui.mode = browser）</div>
+                    <div className="font-medium">Linux 浏览器打开控制台</div>
                     <div className="text-[11px] text-[var(--loom-text-muted)]">
-                      遇到 Wayland + NVIDIA 下 WebKitGTK 异常时改用系统浏览器打开本机认证 WebUI。
+                      遇到 WebKitGTK 渲染异常时改用系统浏览器打开本机 Web 控制台。
                     </div>
                   </div>
                   <input
@@ -535,8 +529,8 @@ export function SettingsModule() {
 
           <div className="lg:col-span-6">
             <PanelCard
-              title="实时资源指示（按进程边界诚实分列）"
-              subtitle="下方靶值标注为工程验收靶值，待四端实机测量核验。"
+              title="实时资源指示"
+              subtitle="单进程轻量运行，按进程边界展示本机资源占用。"
             >
               <div className="space-y-2.5 text-xs">
                 <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] p-3">
@@ -546,7 +540,7 @@ export function SettingsModule() {
                       Core Daemon (loom daemon)
                     </div>
                     <div className="text-[11px] text-[var(--loom-text-muted)]">
-                      空闲靶值 &lt;40 MiB（上限 &lt;64 MiB）
+                      局域网 HTTP 同步与本地检索守护进程
                     </div>
                   </div>
                   <div className="text-right font-mono">
@@ -559,30 +553,9 @@ export function SettingsModule() {
 
                 <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] p-3">
                   <div>
-                    <div className="font-semibold">Syncthing Sidecar</div>
+                    <div className="font-semibold">当前管理台窗口（瞬态）</div>
                     <div className="text-[11px] text-[var(--loom-text-muted)]">
-                      整栈（Core + Sidecar）空闲靶值 &lt;200 MiB
-                    </div>
-                  </div>
-                  <div className="text-right font-mono">
-                    <div className="font-semibold">
-                      {data.resources.sidecarRunning
-                        ? `${data.resources.sidecarMiB.toFixed(1)} MiB`
-                        : "未运行 · 0 MiB"}
-                    </div>
-                    <div className="text-[11px] text-[var(--loom-text-muted)]">
-                      {data.resources.sidecarRunning
-                        ? `${data.resources.sidecarCpuPct.toFixed(1)}% CPU`
-                        : "待机"}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between rounded-xl bg-[var(--loom-surface-subtle)] p-3">
-                  <div>
-                    <div className="font-semibold">当前 WebView 管理台窗口（瞬态）</div>
-                    <div className="text-[11px] text-[var(--loom-text-muted)]">
-                      关闭窗口即销毁回收，不计入常驻后台预算
+                      关闭窗口即回收，不计入常驻后台预算
                     </div>
                   </div>
                   <div className="font-mono font-semibold">

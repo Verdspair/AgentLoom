@@ -227,8 +227,8 @@ impl ApplyCoordinator {
             return Err(CoreError::NotFound(format!("lease {scope} not found")));
         };
         if existing.holder_device != holder_device {
-            return Err(CoreError::Unauthorized(
-                "only current lease holder may explicitly release write authority".into(),
+            return Err(CoreError::Conflict(
+                "lease is held by a different device".into(),
             ));
         }
         Ok(self.active_leases.remove(scope).expect("present"))

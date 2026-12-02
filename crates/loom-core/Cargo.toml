@@ -5,13 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-loom-crypto = { path = "../loom-crypto" }
 loom-adapter = { path = "../loom-adapter" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_jcs.workspace = true
-ciborium.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
@@ -21,7 +19,6 @@ jsonschema.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-regex.workspace = true
 walkdir.workspace = true
 sysinfo.workspace = true
 
