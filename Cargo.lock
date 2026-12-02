@@ -1127,7 +1127,6 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
- "sysinfo",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1141,18 +1140,15 @@ name = "loom-net"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "hex",
  "if-addrs",
  "mdns-sd",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
