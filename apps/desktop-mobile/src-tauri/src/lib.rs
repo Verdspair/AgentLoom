@@ -22,6 +22,7 @@ async fn loom_rpc(
     }
     let url = format!("{}{}", daemon_base_url(), path);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
