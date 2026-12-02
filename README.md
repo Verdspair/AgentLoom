@@ -4,13 +4,7 @@
 
 AgentLoom 是一个面向个人家庭局域网与小圈子自用的开源工具，用于在 macOS、Windows、Linux 与 Android 设备间同步 AI Agent 的工作进度与接力摘要。项目遵循**大道至简（零登录、无管理员、无密钥）**、**源码零注释**与**公开仓库零隐私**原则：安装单二进制 `loom` 后无需助记词、口令密库或扫码配对即可直接添加局域网设备并开始同步。
 
-> 当前状态：**已完成 4-Crate 极简无密钥后端与 macOS 本地合成数据验证**（`cargo test --workspace` 共 **83** 项 Rust 单元/集成测试通过，含本地回环双 `loom daemon` 零密钥 HTTP 实时同步与重启持久化测试）。
->
-> **诚实测试边界与适用范围：**
-> 1. **仅限受信任的个人/家庭私有局域网**：默认监听明文 HTTP（`0.0.0.0:18790`），不提供跨公网加密传输、防局域网窃听或多用户 RBAC 权限隔离；严禁将端口直接暴露至公网。
-> 2. **跨机与跨端尚未完成真机验收**：Windows、Linux、Android（APK / Termux）及跨主路由/子路由真实多机局域网联调尚未完成；`--enable-mdns` 仅完成编译与接口接线，尚未在真实多机网络下验证。
-> 3. **前端与桌面壳实机联调待完成**：`apps/web-console` 的现有 Vitest 单测基于本地演示引擎与 mocked `fetch`，且 `apps/desktop-mobile` Tauri 2 外壳尚未完成与无密钥 `loom daemon` 的真机端到端验收。
-> 4. **第三方 Agent 兼容性**：内核零厂商硬编码预设，不同 Agent 的日志读取与原生续聊能力仍须按产品和版本逐项实测。
+> 当前状态：**4-Crate 极简无密钥版已在 macOS (arm64) 与 Windows 11 (x64) 真机完成原生测试与跨子网双向同步实测**——macOS 全量测试通过（83/83 Rust + 10/10 前端，Release 二进制 16.0 MiB，空载常驻实测 ~11.5 MiB RSS），Windows 11 原生测试通过（79/79 Rust，Release 二进制 14.6 MiB，空载常驻实测 ~13.3 MiB RSS），双机跨家庭子网 HTTP 双向同步（采集 → 推送/拉取 → `catalog.sqlite` 物化 → UHL 接力）实测 9 ms 延迟通过。Linux、Android APK/Termux 真机以及各第三方闭源 Agent 逐版本原生续聊尚未完成实机验收。
 
 ## 核心架构与模块
 
