@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for AgentLoom Console main window",
+  "description": "Default capability for AgentLoom main window and bundled loom sidecar",
   "windows": [
     "main"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "shell:default"
   ]
 }

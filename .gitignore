@@ -36,3 +36,6 @@ conversations/
 rollback-vault/
 .syncthing*/
 *.log
+apps/desktop-mobile/src-tauri/binaries/
+*.dmg
+*.msi

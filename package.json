@@ -1,0 +1,19 @@
+{
+  "name": "agentloom-workspace",
+  "private": true,
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @agentloom/web-console dev",
+    "build:web": "pnpm --filter @agentloom/web-console build",
+    "test:web": "pnpm --filter @agentloom/web-console test",
+    "typecheck": "pnpm --filter @agentloom/web-console exec tsc --noEmit",
+    "stage:sidecar": "python3 scripts/stage_sidecar.py",
+    "tauri": "pnpm --filter @agentloom/desktop-mobile tauri",
+    "tauri:dev": "pnpm --filter @agentloom/desktop-mobile tauri dev",
+    "tauri:build": "pnpm stage:sidecar && pnpm --filter @agentloom/desktop-mobile tauri build",
+    "check": "python3 scripts/repo_check.py && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && pnpm typecheck && pnpm test:web && pnpm build:web"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.10.0"
+  }
+}
