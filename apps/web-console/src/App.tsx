@@ -2,20 +2,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Suspense, lazy, useEffect } from "react";
 import { AppShell } from "./components/AppShell";
 import { useDaemonLifecycle } from "./hooks/useLoomApi";
-import { OverviewModule } from "./modules/OverviewModule";
+import { SessionsModule } from "./modules/SessionsModule";
 import { useConsoleStore } from "./store/consoleStore";
 
-const AdaptersModule = lazy(() =>
-  import("./modules/AdaptersModule").then((m) => ({ default: m.AdaptersModule }))
+const DevicesModule = lazy(() =>
+  import("./modules/DevicesModule").then((m) => ({ default: m.DevicesModule }))
 );
-const WorkspacesModule = lazy(() =>
-  import("./modules/WorkspacesModule").then((m) => ({ default: m.WorkspacesModule }))
-);
-const ConflictsModule = lazy(() =>
-  import("./modules/ConflictsModule").then((m) => ({ default: m.ConflictsModule }))
-);
-const NetworkAdminModule = lazy(() =>
-  import("./modules/NetworkAdminModule").then((m) => ({ default: m.NetworkAdminModule }))
+const SourcesModule = lazy(() =>
+  import("./modules/SourcesModule").then((m) => ({ default: m.SourcesModule }))
 );
 const SettingsModule = lazy(() =>
   import("./modules/SettingsModule").then((m) => ({ default: m.SettingsModule }))
@@ -52,8 +46,8 @@ function ThemeSynchronizer() {
 
 function ModuleLoadingFallback() {
   return (
-    <div className="loom-surface flex h-64 items-center justify-center rounded-2xl text-xs text-[var(--loom-text-muted)]">
-      正在加载模块视图...
+    <div className="flex flex-1 items-center justify-center text-sm text-[var(--loom-text-muted)]">
+      加载中...
     </div>
   );
 }
@@ -65,11 +59,9 @@ function ConsoleViewport() {
   return (
     <AppShell>
       <Suspense fallback={<ModuleLoadingFallback />}>
-        {activeModule === "overview" && <OverviewModule />}
-        {activeModule === "adapters" && <AdaptersModule />}
-        {activeModule === "workspaces" && <WorkspacesModule />}
-        {activeModule === "conflicts" && <ConflictsModule />}
-        {activeModule === "network" && <NetworkAdminModule />}
+        {activeModule === "sessions" && <SessionsModule />}
+        {activeModule === "devices" && <DevicesModule />}
+        {activeModule === "sources" && <SourcesModule />}
         {activeModule === "settings" && <SettingsModule />}
       </Suspense>
     </AppShell>

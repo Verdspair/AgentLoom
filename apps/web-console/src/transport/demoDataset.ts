@@ -47,12 +47,12 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       todayActiveSessions: 4,
       todayTurns: 27,
       resources: {
-        coreDaemonMiB: 22.4,
+        coreDaemonMiB: 11.4,
         coreDaemonCpuPct: 0.2,
         sidecarRunning: false,
         sidecarMiB: 0,
         sidecarCpuPct: 0,
-        webviewTransientMiB: 96.0,
+        webviewTransientMiB: 72.0,
         catalogState: "ready",
         observedAt: nowIso
       },
@@ -71,7 +71,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           quality: "sealed",
           status: "queued_apply",
           turnCount: 14,
-          summary: "已完成路由级中间件拆分，新增 18 条合成测试用例，待目标 CLI 退出后自动应用最新检查点。",
+          summary: "已完成路由中间件拆分并新增 18 条单元测试，目标程序退出后会自动应用最新进度。",
           updatedAt: minAgo(2),
           canResumeLocally: true,
           latestSnapshotId: "snap_0042",
@@ -91,10 +91,10 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           quality: "observed",
           status: "forked",
           turnCount: 9,
-          summary: "离线期间 alice-mac 与 alice-win 分别推进了缓存失效逻辑与并发边界测试，已自动保留双分叉。",
+          summary: "离线期间 alice-mac 与 alice-win 分别推进了缓存逻辑和测试，两边记录均已完整保留。",
           updatedAt: minAgo(18),
           canResumeLocally: false,
-          resumeBlockedReason: "存在未裁决的离线并发分叉，请先查看分叉或复制 UHL 接力包。",
+          resumeBlockedReason: "存在未处理的分叉，可先查看分叉或直接复制接力内容。",
           latestSnapshotId: "snap_0041",
           forkConflictId: "conf_fork_01",
           checkpointRef: "chk_demo_app_0091"
@@ -113,7 +113,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           quality: "sealed",
           status: "ready",
           turnCount: 6,
-          summary: "已通过局域网 HTTP 同步至本地，并整理跨平台 PathRef 映射示例文档。",
+          summary: "已同步至本机，整理了不同系统的项目路径映射示例文档。",
           updatedAt: minAgo(41),
           canResumeLocally: true,
           latestSnapshotId: "snap_0040",
@@ -133,10 +133,10 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           quality: "partial",
           status: "blocked",
           turnCount: 4,
-          summary: "已接收部分增量对象，仍有 2 个依赖块正在同步，暂不可本机原生续接但可预览 UHL 摘要。",
+          summary: "已收到部分记录，仍有少量数据等待同步，目前可以先预览或复制摘要。",
           updatedAt: minAgo(76),
           canResumeLocally: false,
-          resumeBlockedReason: "增量同步尚未补齐全部依赖对象，点击「立即同步」重试拉取。",
+          resumeBlockedReason: "部分记录仍在同步中，点击「同步」可重新拉取。",
           checkpointRef: "chk_demo_app_0088"
         }
       ]
@@ -225,7 +225,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               platform: "wsl2",
               physicalRoot: "/home/alice/projects/demo-app",
               verified: true,
-              wslBridgeHint: "WSL2 独立 Linux 节点：优先保存在发行版文件系统，避免跨 9P 扫描 /mnt/d"
+              wslBridgeHint: "建议放在 WSL Linux 目录以获得更好性能"
             },
             {
               deviceId: "dev_alice_android",
@@ -323,7 +323,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           name: "handoff-prompt-templates",
           category: "Prompt",
           version: "v3",
-          syncScope: "局域网全部已添加设备",
+          syncScope: "所有已连接设备",
           status: "synced",
           itemCount: 5,
           containsScripts: false
@@ -339,7 +339,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           agentLabel: "CodeAgent-A",
           dateKey: "today",
           displayTime: "14:22",
-          summary: "完成路由中间件拆分与 18 条合成单元测试，生成已封存 Checkpoint。",
+          summary: "完成路由中间件拆分与 18 条单元测试。",
           turnCount: 14
         },
         {
@@ -351,9 +351,9 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           agentLabel: "IdeAgent-B",
           dateKey: "today",
           displayTime: "13:05",
-          summary: "优化缓存失效链路，与 alice-win 形成离线并发分叉，等待双轨对比裁决。",
+          summary: "优化缓存失效逻辑，与 alice-win 产生 1 处分叉待处理。",
           turnCount: 9,
-          syncGapNote: "存在 1 处未合并离线分叉（FORKED）"
+          syncGapNote: "存在 1 处分叉待处理"
         },
         {
           id: "tl_03",
@@ -364,7 +364,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           agentLabel: "CodeAgent-A",
           dateKey: "today",
           displayTime: "11:40",
-          summary: "通过移动端复制 UHL 接力卡并校对跨平台 PathRef 映射规范。",
+          summary: "在手机端核对跨系统路径映射示例文档。",
           turnCount: 4
         },
         {
@@ -376,24 +376,19 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           agentLabel: "IdeAgent-B",
           dateKey: "yesterday",
           displayTime: "21:15",
-          summary: "验证 WSL2 本地文件监控路径剪枝规则，排除 node_modules 与 target。",
+          summary: "调试 WSL2 文件监听忽略规则，排除 node_modules 与 target。",
           turnCount: 6,
-          syncGapNote: "尚有 2 个对象待拉取"
+          syncGapNote: "尚有部分记录等待同步"
         }
       ],
       unsyncedGaps: [
         {
           workspaceId: "demo-app",
           deviceName: "alice-win-wsl",
-          detail: "2 个增量对象待拉取完成。"
-        },
-        {
-          workspaceId: "demo-app",
-          deviceName: "alice-mac ↔ alice-win",
-          detail: "分支 feat/cache-guard 存在离线并发分叉，尚未合并或选定基线。"
+          detail: "2 条增量记录等待同步。"
         }
       ],
-      nonCausalTimeNotice: "说明：日报与时间线时间戳仅用于本地阅读排序，不参与冲突覆盖裁决。"
+      nonCausalTimeNotice: ""
     },
     conflicts: {
       conflicts: [
@@ -407,13 +402,13 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           status: "open",
           commonAncestor: {
             turnNumber: 12,
-            summary: "完成 CacheGuard Trait 接口定义与只读索引契约评审",
+            summary: "完成 CacheGuard 接口定义与评审",
             checkpointRef: "chk_demo_app_0089"
           },
           branchA: {
             deviceId: "dev_alice_mac",
             deviceName: "alice-mac",
-            label: "分支 A · alice-mac (2 轮)",
+            label: "alice-mac（2 轮）",
             turns: [
               {
                 turnNumber: 13,
@@ -426,7 +421,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
               {
                 turnNumber: 14,
                 turnId: "turn_a_14",
-                promptSummary: "补充缓存失效后的索引重建降级断言",
+                promptSummary: "补充缓存失效后的索引重建断言",
                 toolsUsed: ["edit(cache.rs)", "run_tests"],
                 artifactDelta: "+24 / -2 行 · src/cache.rs",
                 observedAt: minAgo(21)
@@ -436,7 +431,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           branchB: {
             deviceId: "dev_alice_win",
             deviceName: "alice-win",
-            label: "分支 B · alice-win (2 轮)",
+            label: "alice-win（2 轮）",
             turns: [
               {
                 turnNumber: 13,
@@ -516,7 +511,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "demo-app",
           adapterId: "demo-cli",
           agentLabel: "CodeAgent-A",
-          triggerReason: "写前自动快照（快进应用）",
+          triggerReason: "同步前自动备份",
           sizeBytes: 1_890_000,
           createdAt: minAgo(5),
           epoch: 4,
@@ -528,7 +523,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "demo-app",
           adapterId: "demo-ide",
           agentLabel: "IdeAgent-B",
-          triggerReason: "写前自动快照（队列退出应用）",
+          triggerReason: "应用前自动备份",
           sizeBytes: 2_480_000,
           createdAt: minAgo(32),
           epoch: 4,
@@ -540,7 +535,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           workspaceName: "pinecone-docs",
           adapterId: "demo-cli",
           agentLabel: "CodeAgent-A",
-          triggerReason: "写前自动快照（资产同步）",
+          triggerReason: "同步前自动备份",
           sizeBytes: 960_000,
           createdAt: minAgo(95),
           epoch: 3,
@@ -581,7 +576,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           deviceId: "dev_alice_win",
           deviceName: "alice-win",
           category: "old_sessions",
-          title: "超过 30 天未活跃的旧会话日志（42 条）",
+          title: "30 天前旧会话记录（42 条）",
           itemCount: 42,
           sizeMB: 186,
           inactiveDays: 38,
@@ -595,7 +590,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           deviceId: "dev_alice_mac",
           deviceName: "alice-mac",
           category: "large_attachments",
-          title: "历史设计截图大附件（19 份，已同步至局域网设备）",
+          title: "历史截图附件（19 份）",
           itemCount: 19,
           sizeMB: 94,
           inactiveDays: 45,
@@ -609,7 +604,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           deviceId: "dev_alice_mac",
           deviceName: "alice-mac",
           category: "expired_snapshots",
-          title: "旧版本派生索引临时缓存",
+          title: "旧版临时缓存",
           itemCount: 6,
           sizeMB: 38,
           inactiveDays: 14,
@@ -623,7 +618,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           deviceId: "dev_alice_win_wsl",
           deviceName: "alice-win-wsl",
           category: "old_sessions",
-          title: "未同步完成的本地唯一会话副本（受保护）",
+          title: "未同步的本地记录（2 条）",
           itemCount: 2,
           sizeMB: 27,
           inactiveDays: 3,
@@ -678,7 +673,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         latencyMs: null,
         pulledBundles: 0,
         pushedBundles: 0,
-        lastError: "目标未启动 loom daemon",
+        lastError: "服务未启动",
         addedAt: minAgo(30)
       }
     ],
@@ -743,7 +738,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           id: "edge-dev_alice_win",
           source: "dev_alice_mac",
           target: "dev_alice_win",
-          protocolLabel: "LAN HTTP Sync",
+          protocolLabel: "直连",
           state: "direct",
           latencyMs: 1
         },
@@ -751,7 +746,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           id: "edge-dev_alice_win_wsl",
           source: "dev_alice_mac",
           target: "dev_alice_win_wsl",
-          protocolLabel: "LAN HTTP Sync",
+          protocolLabel: "直连",
           state: "direct",
           latencyMs: 2
         },
@@ -759,7 +754,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           id: "edge-dev_alice_android",
           source: "dev_alice_mac",
           target: "dev_alice_android",
-          protocolLabel: "LAN HTTP Sync",
+          protocolLabel: "直连",
           state: "direct",
           latencyMs: 6
         },
@@ -767,7 +762,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           id: "edge-dev_alice_termux",
           source: "dev_alice_mac",
           target: "dev_alice_termux",
-          protocolLabel: "LAN HTTP Sync",
+          protocolLabel: "离线",
           state: "offline",
           latencyMs: null
         }
@@ -776,15 +771,15 @@ export function createInitialDemoState(): DemoStoreSnapshot {
       diagnosticSteps: [
         {
           step: 1,
-          layerName: "地址与 FakeIP 检查",
+          layerName: "地址检查",
           status: "ok",
-          detail: "目标地址 198.51.100.22 为直连局域网 IPv4，未落入 198.18.0.0/16 FakeIP 段。",
+          detail: "目标地址 198.51.100.22 可直连。",
           suggestion: null,
           observedAt: nowIso
         },
         {
           step: 2,
-          layerName: "TCP 连通性检测",
+          layerName: "端口连通性",
           status: "ok",
           detail: "连接 198.51.100.22:18790 成功，耗时 1 ms。",
           suggestion: null,
@@ -808,7 +803,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "default", value: "silent_queue" },
             { layer: "global", value: "silent_queue" }
           ],
-          description: "目标 Agent 运行中时静默入队，退出并复验写屏障后自动应用。"
+          description: "目标程序运行时等待退出再应用"
         },
         {
           pointer: "/retain/rollbackSnapshots",
@@ -819,7 +814,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "global", value: 10 },
             { layer: "device", value: 10 }
           ],
-          description: "本机写前自动快照保留份数，按 FIFO 滚动清理。"
+          description: "本机保留的快照份数"
         },
         {
           pointer: "/capture/maxRecordBytes",
@@ -829,7 +824,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "default", value: 65536 },
             { layer: "adapter", value: 32768 }
           ],
-          description: "单条文本日志记录的字节上限。"
+          description: "单条记录体积上限"
         },
         {
           pointer: "/handoff/refine/enabled",
@@ -840,7 +835,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "global", value: false },
             { layer: "workspace", value: false }
           ],
-          description: "可选 OpenAI-Compatible 润色开关，默认关闭。"
+          description: "摘要模型开关"
         },
         {
           pointer: "/security/blockPlatformAuthState",
@@ -848,15 +843,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           winner: "default",
           chain: [{ layer: "default", value: true }],
           restriction: "hard_deny",
-          description: "平台登录态、OAuth/Cookie/凭据库默认过滤不离机。"
-        },
-        {
-          pointer: "/security/requireWriteBarrier",
-          effective: true,
-          winner: "default",
-          chain: [{ layer: "default", value: true }],
-          restriction: "hard_deny",
-          description: "禁止绕过进程与 OS 锁屏障写入第三方 Agent 目录。"
+          description: "跳过登录凭据与 Cookie"
         },
         {
           pointer: "/capture/maxScanFiles",
@@ -867,7 +854,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
             { layer: "global", value: 10000 }
           ],
           restriction: "policy_cap",
-          description: "单次目录扫描文件数上限。"
+          description: "单次扫描文件数上限"
         }
       ],
       notificationTiers: {
@@ -880,7 +867,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           enabled: true,
           eventTopic: "sync.progress",
           allowedAction: "refresh_catalog_projection",
-          description: "同步采集完成后刷新本地 catalog.sqlite 索引投影。",
+          description: "同步完成后自动刷新列表",
           throttleSeconds: 5
         },
         {
@@ -888,7 +875,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           enabled: true,
           eventTopic: "session.forked",
           allowedAction: "show_local_notification",
-          description: "检测到离线并发分叉时发出非阻断本机提醒。",
+          description: "发现会话分叉时提醒",
           throttleSeconds: 30
         },
         {
@@ -896,7 +883,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           enabled: false,
           eventTopic: "day.boundary",
           allowedAction: "queue_local_daily_report",
-          description: "跨日边界时排队生成纯本地确定性工作日报。",
+          description: "每日自动整理工作进度",
           throttleSeconds: 300
         }
       ],
@@ -915,12 +902,12 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         linuxBrowserFallback: false
       },
       resources: {
-        coreDaemonMiB: 22.4,
+        coreDaemonMiB: 11.4,
         coreDaemonCpuPct: 0.2,
         sidecarRunning: false,
         sidecarMiB: 0,
         sidecarCpuPct: 0,
-        webviewTransientMiB: 96.0,
+        webviewTransientMiB: 72.0,
         catalogState: "ready",
         observedAt: nowIso
       }

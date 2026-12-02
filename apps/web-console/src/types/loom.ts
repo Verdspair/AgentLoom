@@ -1,9 +1,7 @@
 export type ConsoleModuleId =
-  | "overview"
-  | "adapters"
-  | "workspaces"
-  | "conflicts"
-  | "network"
+  | "sessions"
+  | "devices"
+  | "sources"
   | "settings";
 
 export type ConnectionMode = "tauri-ipc" | "daemon-http" | "demo-offline";

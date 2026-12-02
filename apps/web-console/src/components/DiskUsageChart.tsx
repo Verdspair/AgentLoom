@@ -22,8 +22,8 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
       return;
     }
     const chart = echarts.init(el);
-    const axisColor = resolvedDark ? "#94a3b8" : "#4b5563";
-    const splitColor = resolvedDark ? "#232c3f" : "#e5e7eb";
+    const axisColor = resolvedDark ? "#a1a1aa" : "#52525b";
+    const splitColor = resolvedDark ? "rgba(255,255,255,0.08)" : "#e5e7eb";
 
     chart.setOption({
       tooltip: {
@@ -32,54 +32,57 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
       },
       legend: {
         top: 0,
+        left: 0,
+        itemWidth: 10,
+        itemHeight: 10,
         textStyle: { color: axisColor, fontSize: 12 }
       },
       grid: {
         left: 112,
-        right: 20,
-        top: 34,
+        right: 24,
+        top: 36,
         bottom: 24
       },
       xAxis: {
         type: "value",
         name: "MB",
-        nameTextStyle: { color: axisColor, fontSize: 11 },
-        axisLabel: { color: axisColor, fontSize: 11 },
+        nameTextStyle: { color: axisColor, fontSize: 12 },
+        axisLabel: { color: axisColor, fontSize: 12 },
         splitLine: { lineStyle: { color: splitColor } }
       },
       yAxis: {
         type: "category",
         data: data.map((item) => item.deviceName),
-        axisLabel: { color: axisColor, fontSize: 12 }
+        axisLabel: { color: axisColor, fontSize: 13 }
       },
       series: [
         {
-          name: "会话日志",
+          name: "会话记录",
           type: "bar",
           stack: "total",
-          barWidth: 18,
-          itemStyle: { color: "#6366f1", borderRadius: [0, 0, 0, 0] },
+          barWidth: 16,
+          itemStyle: { color: resolvedDark ? "#3b82f6" : "#2563eb" },
           data: data.map((item) => item.sessionsMB)
         },
         {
-          name: "大附件",
+          name: "附件",
           type: "bar",
           stack: "total",
-          itemStyle: { color: "#0ea5e9" },
+          itemStyle: { color: resolvedDark ? "#60a5fa" : "#64748b" },
           data: data.map((item) => item.attachmentsMB)
         },
         {
-          name: "回滚快照",
+          name: "快照",
           type: "bar",
           stack: "total",
-          itemStyle: { color: "#10b981" },
+          itemStyle: { color: resolvedDark ? "#22c55e" : "#16a34a" },
           data: data.map((item) => item.snapshotsMB)
         },
         {
-          name: "索引缓存",
+          name: "缓存",
           type: "bar",
           stack: "total",
-          itemStyle: { color: "#f59e0b", borderRadius: [0, 4, 4, 0] },
+          itemStyle: { color: resolvedDark ? "#71717a" : "#cbd5e1", borderRadius: [0, 3, 3, 0] },
           data: data.map((item) => item.cacheMB)
         }
       ]
@@ -93,5 +96,5 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
     };
   }, [data, resolvedDark]);
 
-  return <div ref={containerRef} className="h-56 w-full" />;
+  return <div ref={containerRef} className="h-52 w-full" />;
 }

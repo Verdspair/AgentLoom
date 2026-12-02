@@ -1,107 +1,123 @@
 import { Check, Copy, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { copyTextToClipboard } from "../lib/format";
-import type { CaptureQuality, SyncStage } from "../types/loom";
+import type { SessionStatus } from "../types/loom";
 
-export type BadgeTone = "neutral" | "accent" | "success" | "warn" | "danger" | "info";
+export type StatusTone = "neutral" | "success" | "warn" | "danger" | "info";
 
-const TONE_STYLES: Record<BadgeTone, string> = {
-  neutral:
-    "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)] border-[var(--loom-border)]",
-  accent:
-    "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)] border-[var(--loom-accent)]/25",
-  success:
-    "bg-[var(--loom-success-soft)] text-[var(--loom-success)] border-[var(--loom-success)]/25",
-  warn: "bg-[var(--loom-warn-soft)] text-[var(--loom-warn)] border-[var(--loom-warn)]/30",
-  danger:
-    "bg-[var(--loom-danger-soft)] text-[var(--loom-danger)] border-[var(--loom-danger)]/30",
-  info: "bg-[var(--loom-info-soft)] text-[var(--loom-info)] border-[var(--loom-info)]/25"
+const DOT_COLORS: Record<StatusTone, string> = {
+  neutral: "bg-[var(--loom-text-muted)]",
+  success: "bg-[var(--loom-success)]",
+  warn: "bg-[var(--loom-warn)]",
+  danger: "bg-[var(--loom-danger)]",
+  info: "bg-[var(--loom-info)]"
 };
 
-export function ToneBadge({
+const TEXT_COLORS: Record<StatusTone, string> = {
+  neutral: "text-[var(--loom-text-muted)]",
+  success: "text-[var(--loom-success)]",
+  warn: "text-[var(--loom-warn)]",
+  danger: "text-[var(--loom-danger)]",
+  info: "text-[var(--loom-info)]"
+};
+
+export function StatusDot({
   tone = "neutral",
-  dot = false,
-  children,
+  label,
   className = ""
 }: {
-  tone?: BadgeTone;
-  dot?: boolean;
-  children: ReactNode;
+  tone?: StatusTone;
+  label?: string;
   className?: string;
 }) {
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium leading-5 ${TONE_STYLES[tone]} ${className}`}
-    >
-      {dot && <span className="h-1.5 w-1.5 rounded-full bg-current" />}
-      {children}
+    <span className={`inline-flex items-center gap-1.5 text-[13px] ${className}`}>
+      <span className={`h-2 w-2 shrink-0 rounded-full ${DOT_COLORS[tone]}`} />
+      {label && <span className={tone === "neutral" ? "text-[var(--loom-text-muted)]" : TEXT_COLORS[tone]}>{label}</span>}
     </span>
   );
 }
 
-const SYNC_STAGE_META: Record<SyncStage, { label: string; tone: BadgeTone }> = {
-  received: { label: "已接收", tone: "neutral" },
-  encrypted_durable: { label: "密文持久副本", tone: "info" },
-  authorized_closure_ready: { label: "授权且闭包就绪", tone: "accent" },
-  verified_applied: { label: "已验证可恢复", tone: "success" }
-};
-
-export function SyncStageBadge({ stage }: { stage: SyncStage }) {
-  const meta = SYNC_STAGE_META[stage];
-  return (
-    <ToneBadge tone={meta.tone} dot>
-      {meta.label}
-    </ToneBadge>
-  );
+export function sessionStatusMeta(status: SessionStatus): { label: string; tone: StatusTone } {
+  switch (status) {
+    case "ready":
+      return { label: "已同步", tone: "success" };
+    case "queued_apply":
+      return { label: "待生效", tone: "info" };
+    case "forked":
+      return { label: "有分叉", tone: "warn" };
+    case "blocked":
+      return { label: "未连接", tone: "neutral" };
+  }
 }
 
-const QUALITY_META: Record<CaptureQuality, { label: string; tone: BadgeTone }> = {
-  sealed: { label: "sealed", tone: "success" },
-  observed: { label: "observed", tone: "info" },
-  partial: { label: "partial", tone: "warn" }
-};
-
-export function QualityBadge({ quality }: { quality: CaptureQuality }) {
-  const meta = QUALITY_META[quality];
-  return (
-    <ToneBadge tone={meta.tone} className="font-mono text-[11px]">
-      {meta.label}
-    </ToneBadge>
-  );
-}
-
-export function PanelCard({
-  title,
-  subtitle,
-  actions,
-  children,
-  className = ""
+export function SegmentedControl<T extends string>({
+  options,
+  value,
+  onChange,
+  size = "md"
 }: {
-  title?: string;
-  subtitle?: string;
-  actions?: ReactNode;
-  children: ReactNode;
-  className?: string;
+  options: Array<{ value: T; label: string; count?: number }>;
+  value: T;
+  onChange: (next: T) => void;
+  size?: "sm" | "md";
+}) {
+  const pad = size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-[13px]";
+  return (
+    <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] p-0.5">
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md font-medium transition-all ${pad} ${
+              active
+                ? "bg-[var(--loom-surface)] text-[var(--loom-text)] shadow-2xs"
+                : "text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
+            }`}
+          >
+            <span>{opt.label}</span>
+            {opt.count !== undefined && opt.count > 0 && (
+              <span className="text-xs text-[var(--loom-text-muted)]">{opt.count}</span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ToggleSwitch({
+  checked,
+  onChange,
+  disabled = false,
+  ariaLabel
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  ariaLabel?: string;
 }) {
   return (
-    <section className={`loom-surface rounded-2xl p-4 sm:p-5 ${className}`}>
-      {(title || actions) && (
-        <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            {title && (
-              <h2 className="text-sm font-semibold tracking-tight text-[var(--loom-text)] sm:text-base">
-                {title}
-              </h2>
-            )}
-            {subtitle && (
-              <p className="mt-0.5 text-xs text-[var(--loom-text-muted)]">{subtitle}</p>
-            )}
-          </div>
-          {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
-        </div>
-      )}
-      {children}
-    </section>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+        checked ? "bg-[var(--loom-accent)]" : "bg-[var(--loom-border-strong)]"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+          checked ? "translate-x-[18px]" : "translate-x-[3px]"
+        }`}
+      />
+    </button>
   );
 }
 
@@ -113,9 +129,10 @@ export function ActionButton({
   children,
   className = "",
   type = "button",
-  title
+  title,
+  "aria-label": ariaLabel
 }: {
-  variant?: "primary" | "secondary" | "ghost" | "danger" | "success";
+  variant?: "primary" | "secondary" | "ghost" | "danger";
   size?: "sm" | "md";
   disabled?: boolean;
   onClick?: () => void;
@@ -123,29 +140,30 @@ export function ActionButton({
   className?: string;
   type?: "button" | "submit";
   title?: string;
+  "aria-label"?: string;
 }) {
   const variantClasses: Record<string, string> = {
     primary:
-      "bg-[var(--loom-accent)] text-white border-transparent hover:opacity-92 shadow-xs",
+      "bg-[var(--loom-primary-bg)] text-[var(--loom-primary-text)] border-transparent hover:bg-[var(--loom-primary-hover)]",
     secondary:
-      "bg-[var(--loom-surface-subtle)] text-[var(--loom-text)] border-[var(--loom-border)] hover:bg-[var(--loom-surface-hover)]",
+      "bg-[var(--loom-surface)] text-[var(--loom-text)] border-[var(--loom-border)] hover:bg-[var(--loom-surface-subtle)]",
     ghost:
-      "bg-transparent text-[var(--loom-text-secondary)] border-transparent hover:bg-[var(--loom-surface-subtle)]",
+      "bg-transparent text-[var(--loom-text-secondary)] border-transparent hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)]",
     danger:
-      "bg-[var(--loom-danger-soft)] text-[var(--loom-danger)] border-[var(--loom-danger)]/30 hover:opacity-90",
-    success:
-      "bg-[var(--loom-success-soft)] text-[var(--loom-success)] border-[var(--loom-success)]/30 hover:opacity-90"
+      "bg-transparent text-[var(--loom-danger)] border-[var(--loom-border)] hover:bg-[var(--loom-danger-soft)] hover:border-transparent"
   };
 
-  const sizeClasses = size === "sm" ? "px-2.5 py-1.5 text-xs gap-1.5" : "px-3.5 py-2 text-xs sm:text-sm gap-2";
+  const sizeClasses =
+    size === "sm" ? "h-8 px-2.5 text-xs gap-1.5" : "h-9 px-3.5 text-[13px] gap-1.5";
 
   return (
     <button
       type={type}
       title={title}
+      aria-label={ariaLabel}
       disabled={disabled}
       onClick={onClick}
-      className={`inline-flex cursor-pointer items-center justify-center rounded-xl border font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 ${variantClasses[variant]} ${sizeClasses} ${className}`}
+      className={`inline-flex shrink-0 cursor-pointer items-center justify-center rounded-lg border font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${variantClasses[variant]} ${sizeClasses} ${className}`}
     >
       {children}
     </button>
@@ -184,17 +202,30 @@ export function CopyActionButton({
   );
 }
 
+export function EmptyState({
+  message,
+  action
+}: {
+  message: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
+      <p className="text-sm text-[var(--loom-text-muted)]">{message}</p>
+      {action}
+    </div>
+  );
+}
+
 export function ModalDialog({
   open,
   title,
-  subtitle,
   onClose,
   children,
   maxWidthClass = "max-w-2xl"
 }: {
   open: boolean;
   title: string;
-  subtitle?: string;
   onClose: () => void;
   children: ReactNode;
   maxWidthClass?: string;
@@ -205,24 +236,20 @@ export function ModalDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
       onClick={onClose}
     >
       <div
-        className={`loom-surface loom-scrollbar max-h-[88vh] w-full overflow-y-auto rounded-2xl p-5 shadow-2xl ${maxWidthClass}`}
+        className={`loom-surface loom-scrollbar max-h-[85vh] w-full overflow-y-auto rounded-xl p-6 shadow-xl ${maxWidthClass}`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-4 flex items-start justify-between gap-3 border-b border-[var(--loom-border)] pb-3">
-          <div>
-            <h3 className="text-base font-semibold text-[var(--loom-text)]">{title}</h3>
-            {subtitle && (
-              <p className="mt-0.5 text-xs text-[var(--loom-text-muted)]">{subtitle}</p>
-            )}
-          </div>
+        <div className="mb-5 flex items-center justify-between gap-4">
+          <h3 className="text-base font-semibold text-[var(--loom-text)]">{title}</h3>
           <button
             type="button"
             onClick={onClose}
-            className="cursor-pointer rounded-lg p-1.5 text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)]"
+            aria-label="关闭"
+            className="cursor-pointer rounded-md p-1 text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)]"
           >
             <X className="h-4 w-4" />
           </button>

@@ -8,11 +8,13 @@ export interface ToastNotice {
   detail?: string;
 }
 
-export type NetworkHubTab = "peers" | "diagnose" | "android";
+export type DevicesTab = "peers" | "topology" | "diagnose" | "android";
+export type SourcesTab = "agents" | "projects" | "skills";
+export type SettingsTab = "general" | "storage" | "model" | "advanced";
+export type StorageSubTab = "conflicts" | "snapshots" | "cleanup";
 
 interface ConsoleState {
   activeModule: ConsoleModuleId;
-  sidebarCollapsed: boolean;
   themePreference: "system" | "dark" | "light";
   resolvedDark: boolean;
   globalQuery: string;
@@ -21,9 +23,11 @@ interface ConsoleState {
   recentEvents: LoomEventFrame[];
   toasts: ToastNotice[];
   selectedConflictId: string | null;
-  networkInitialTab: NetworkHubTab;
+  devicesInitialTab: DevicesTab;
+  sourcesInitialTab: SourcesTab;
+  settingsInitialTab: SettingsTab;
+  storageInitialSubTab: StorageSubTab;
   setActiveModule: (moduleId: ConsoleModuleId) => void;
-  setSidebarCollapsed: (collapsed: boolean) => void;
   setThemePreference: (pref: "system" | "dark" | "light") => void;
   syncResolvedDark: (isDark: boolean) => void;
   setGlobalQuery: (query: string) => void;
@@ -31,24 +35,27 @@ interface ConsoleState {
   appendEvents: (frames: LoomEventFrame[]) => void;
   pushToast: (toast: Omit<ToastNotice, "id">) => void;
   dismissToast: (id: string) => void;
-  openConflictInCenter: (conflictId: string) => void;
-  openNetworkTab: (tab: NetworkHubTab) => void;
+  openConflictInSettings: (conflictId: string) => void;
+  openDevicesTab: (tab: DevicesTab) => void;
+  openSourcesTab: (tab: SourcesTab) => void;
+  openSettingsTab: (tab: SettingsTab, subTab?: StorageSubTab) => void;
 }
 
 export const useConsoleStore = create<ConsoleState>((set) => ({
-  activeModule: "overview",
-  sidebarCollapsed: false,
+  activeModule: "sessions",
   themePreference: "system",
   resolvedDark: false,
   globalQuery: "",
   connectionMode: "demo-offline",
-  connectionDetail: "正在探测本机 loom daemon",
+  connectionDetail: "正在连接本机服务",
   recentEvents: [],
   toasts: [],
   selectedConflictId: null,
-  networkInitialTab: "peers",
+  devicesInitialTab: "peers",
+  sourcesInitialTab: "agents",
+  settingsInitialTab: "general",
+  storageInitialSubTab: "conflicts",
   setActiveModule: (activeModule) => set({ activeModule }),
-  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setThemePreference: (themePreference) => set({ themePreference }),
   syncResolvedDark: (resolvedDark) => set({ resolvedDark }),
   setGlobalQuery: (globalQuery) => set({ globalQuery }),
@@ -61,26 +68,39 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   pushToast: (toast) => {
     const id = `toast_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 6)}`;
     set((state) => ({
-      toasts: [{ ...toast, id }, ...state.toasts].slice(0, 4)
+      toasts: [{ ...toast, id }, ...state.toasts].slice(0, 3)
     }));
     setTimeout(() => {
       set((state) => ({
         toasts: state.toasts.filter((item) => item.id !== id)
       }));
-    }, 4200);
+    }, 3600);
   },
   dismissToast: (id) =>
     set((state) => ({
       toasts: state.toasts.filter((item) => item.id !== id)
     })),
-  openConflictInCenter: (conflictId) =>
+  openConflictInSettings: (conflictId) =>
     set({
       selectedConflictId: conflictId,
-      activeModule: "conflicts"
+      settingsInitialTab: "storage",
+      storageInitialSubTab: "conflicts",
+      activeModule: "settings"
     }),
-  openNetworkTab: (networkInitialTab) =>
+  openDevicesTab: (devicesInitialTab) =>
     set({
-      networkInitialTab,
-      activeModule: "network"
-    })
+      devicesInitialTab,
+      activeModule: "devices"
+    }),
+  openSourcesTab: (sourcesInitialTab) =>
+    set({
+      sourcesInitialTab,
+      activeModule: "sources"
+    }),
+  openSettingsTab: (settingsInitialTab, storageInitialSubTab) =>
+    set((state) => ({
+      settingsInitialTab,
+      storageInitialSubTab: storageInitialSubTab ?? state.storageInitialSubTab,
+      activeModule: "settings"
+    }))
 }));

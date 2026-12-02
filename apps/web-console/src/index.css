@@ -3,50 +3,60 @@
 
 :root {
   color-scheme: light;
-  --loom-bg: #f5f6f8;
+  --loom-bg: #f6f7f9;
+  --loom-sidebar: #f6f7f9;
   --loom-surface: #ffffff;
-  --loom-surface-subtle: #f0f2f6;
-  --loom-surface-hover: #e9ecf2;
-  --loom-border: #e1e5ed;
-  --loom-border-strong: #cbd2df;
+  --loom-surface-subtle: #f3f4f6;
+  --loom-surface-hover: #eceef2;
+  --loom-border: #e5e7eb;
+  --loom-border-strong: #d1d5db;
   --loom-text: #111827;
   --loom-text-secondary: #4b5563;
-  --loom-text-muted: #6b7280;
-  --loom-accent: #4f46e5;
-  --loom-accent-soft: #eef2ff;
-  --loom-accent-text: #3730a3;
-  --loom-success: #059669;
-  --loom-success-soft: #ecfdf5;
+  --loom-text-muted: #71717a;
+  --loom-primary-bg: #111827;
+  --loom-primary-text: #ffffff;
+  --loom-primary-hover: #1f2937;
+  --loom-accent: #2563eb;
+  --loom-accent-soft: rgba(37, 99, 235, 0.08);
+  --loom-accent-text: #1d4ed8;
+  --loom-success: #16a34a;
+  --loom-success-soft: rgba(22, 163, 74, 0.09);
   --loom-warn: #d97706;
-  --loom-warn-soft: #fffbeb;
+  --loom-warn-soft: rgba(217, 119, 6, 0.1);
   --loom-danger: #dc2626;
-  --loom-danger-soft: #fef2f2;
-  --loom-info: #0284c7;
-  --loom-info-soft: #f0f9ff;
+  --loom-danger-soft: rgba(220, 38, 38, 0.09);
+  --loom-info: #2563eb;
+  --loom-info-soft: rgba(37, 99, 235, 0.08);
+  --loom-selection: #eff1f5;
 }
 
 .dark {
   color-scheme: dark;
-  --loom-bg: #0b0e14;
-  --loom-surface: #121722;
-  --loom-surface-subtle: #181f2e;
-  --loom-surface-hover: #20293d;
-  --loom-border: #232c3f;
-  --loom-border-strong: #323f59;
+  --loom-bg: #111214;
+  --loom-sidebar: #111214;
+  --loom-surface: #16171a;
+  --loom-surface-subtle: #1d1f23;
+  --loom-surface-hover: #25282e;
+  --loom-border: rgba(255, 255, 255, 0.08);
+  --loom-border-strong: rgba(255, 255, 255, 0.15);
   --loom-text: #f3f4f6;
-  --loom-text-secondary: #cbd5e1;
-  --loom-text-muted: #8b98ae;
-  --loom-accent: #6366f1;
-  --loom-accent-soft: rgba(99, 102, 241, 0.16);
-  --loom-accent-text: #c7d2fe;
-  --loom-success: #10b981;
-  --loom-success-soft: rgba(16, 185, 129, 0.14);
+  --loom-text-secondary: #a1a1aa;
+  --loom-text-muted: #71717a;
+  --loom-primary-bg: #f3f4f6;
+  --loom-primary-text: #111214;
+  --loom-primary-hover: #ffffff;
+  --loom-accent: #3b82f6;
+  --loom-accent-soft: rgba(59, 130, 246, 0.14);
+  --loom-accent-text: #93c5fd;
+  --loom-success: #22c55e;
+  --loom-success-soft: rgba(34, 197, 94, 0.12);
   --loom-warn: #f59e0b;
-  --loom-warn-soft: rgba(245, 158, 11, 0.14);
-  --loom-danger: #f43f5e;
-  --loom-danger-soft: rgba(244, 63, 94, 0.15);
-  --loom-info: #38bdf8;
-  --loom-info-soft: rgba(56, 189, 248, 0.14);
+  --loom-warn-soft: rgba(245, 158, 11, 0.13);
+  --loom-danger: #ef4444;
+  --loom-danger-soft: rgba(239, 68, 68, 0.13);
+  --loom-info: #60a5fa;
+  --loom-info-soft: rgba(96, 165, 250, 0.13);
+  --loom-selection: rgba(255, 255, 255, 0.06);
 }
 
 * {
@@ -58,10 +68,12 @@ body,
 #root {
   margin: 0;
   padding: 0;
-  min-height: 100%;
+  height: 100%;
   background-color: var(--loom-bg);
   color: var(--loom-text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -102,7 +114,7 @@ pre,
 .react-flow__controls {
   box-shadow: none;
   border: 1px solid var(--loom-border);
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
   overflow: hidden;
 }
 
@@ -119,13 +131,13 @@ pre,
 .cm-editor {
   height: 100%;
   font-size: 12.5px;
-  line-height: 1.55;
-  background-color: var(--loom-surface-subtle);
+  line-height: 1.6;
+  background-color: var(--loom-surface);
   color: var(--loom-text);
 }
 
 .cm-editor .cm-gutters {
-  background-color: var(--loom-surface);
+  background-color: var(--loom-surface-subtle);
   color: var(--loom-text-muted);
   border-right: 1px solid var(--loom-border);
 }

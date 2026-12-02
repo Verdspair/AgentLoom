@@ -264,32 +264,31 @@ export class DemoLoomEngine {
       this.state.overview.sessions[0];
     const highlights = [
       session.summary,
-      `最新检查点：${session.checkpointRef}（分支 ${session.branch}，共 ${session.turnCount} 轮）`,
-      `采集质量：${session.quality}；同步阶段：${session.syncStage}`
+      `当前分支：${session.branch}，已完成 ${session.turnCount} 轮对话`,
+      `来源：${session.deviceName} · ${session.agentLabel}`
     ];
     const openTasks = [
-      "复核已通过的合成单元测试与边界条件",
-      "确认目标设备工作区路径映射后继续后续开发"
+      "复核单元测试与边界条件",
+      "确认目标设备的项目路径后继续开发"
     ];
     const pathRefs = [
       { rootId: session.workspaceId, segments: ["src", "route_guard.ts"] },
       { rootId: session.workspaceId, segments: ["tests", "route_guard.test.ts"] }
     ];
     const markdown = [
-      `# UHL 通用接力包 · ${session.workspaceName}`,
+      `# 会话接力 · ${session.workspaceName}`,
       "",
-      `- 会话：${session.title} (\`${session.id}\`)`,
-      `- 来源设备 / Agent：${session.deviceName} / ${session.agentLabel}`,
-      `- 分支：\`${session.branch}\` · 检查点：\`${session.checkpointRef}\``,
-      `- 质量标记：\`${session.quality}\` · 完整度：\`${session.quality === "partial" ? "partial" : "complete"}\``,
+      `- 标题：${session.title}`,
+      `- 来源：${session.deviceName} / ${session.agentLabel}`,
+      `- 分支：\`${session.branch}\``,
       "",
-      "## 确定性进度摘要（零 LLM）",
+      "## 当前进展",
       ...highlights.map((line) => `- ${line}`),
       "",
       "## 待继续事项",
       ...openTasks.map((line) => `- [ ] ${line}`),
       "",
-      "## 引用 PathRef（不含物理绝对路径与任何凭据）",
+      "## 相关文件",
       ...pathRefs.map((ref) => `- \`${ref.rootId}/${ref.segments.join("/")}\``)
     ].join("\n");
 
@@ -311,20 +310,19 @@ export class DemoLoomEngine {
         highlights,
         openTasks,
         referencedPathRefs: pathRefs,
-        redactedSecretsNote: "已自动过滤平台登录态、Cookie、Token 与本地绝对路径。"
+        redactedSecretsNote: "已自动过滤登录凭据与本地绝对路径。"
       },
       outboundProjectionPreview: [
-        `[workspace=${session.workspaceId}] [branch=${session.branch}] [quality=${session.quality}]`,
-        `summary: ${session.summary}`,
-        "pathRefs: src/route_guard.ts, tests/route_guard.test.ts",
-        "redacted: auth_state=blocked, physical_paths=stripped"
+        `项目：${session.workspaceId} (${session.branch})`,
+        `摘要：${session.summary}`,
+        "相关文件：src/route_guard.ts, tests/route_guard.test.ts"
       ].join("\n")
     };
   }
 
   refineSession(sessionId: string, req: RefineSessionRequest): RefineSessionResponse {
     if (!req.approvedOutboundPreview) {
-      throw new Error("请先勾选确认脱敏投影预览后再调用模型润色");
+      throw new Error("请先勾选确认内容无敏感信息");
     }
     const session =
       this.state.overview.sessions.find((item) => item.id === sessionId) ??
@@ -333,12 +331,11 @@ export class DemoLoomEngine {
     return {
       sessionId: session.id,
       destinationAlias: req.destinationAlias || cfg.destinationAlias,
-      model: cfg.enabled ? cfg.model : "deterministic-local",
-      refinedSummary: `【润色附加注解】${session.workspaceName} 在 ${session.branch} 分支已完成阶段性核心改造：${session.summary} 建议接手后直接运行验证套件并核查待办项。`,
+      model: cfg.enabled ? cfg.model : "local-summary",
+      refinedSummary: `${session.workspaceName}（${session.branch}）：${session.summary} 建议接手后直接运行测试并继续未完成事项。`,
       bulletHighlights: [
-        `核心进展：${session.title}`,
-        `基线检查点：${session.checkpointRef}（只读注解，不改写原始 UHL）`,
-        `出站目的地：${req.destinationAlias || cfg.destinationAlias}`
+        `主题：${session.title}`,
+        `来源：${session.deviceName} · ${session.agentLabel}`
       ],
       isAdvisoryOverlay: true,
       fallbackUsed: !cfg.enabled,

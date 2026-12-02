@@ -70,61 +70,43 @@ function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
 
   return (
     <div
-      className={`min-w-[210px] rounded-2xl border px-3.5 py-3 shadow-xs transition-all ${
+      className={`min-w-[216px] rounded-xl border px-3.5 py-3 transition-colors ${
         selected
-          ? "border-[var(--loom-accent)] bg-[var(--loom-surface)] ring-2 ring-[var(--loom-accent)]/25"
+          ? "border-[var(--loom-accent)] bg-[var(--loom-surface)]"
           : "border-[var(--loom-border)] bg-[var(--loom-surface)]"
       }`}
     >
-      <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-[var(--loom-accent)]" />
-      <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-[var(--loom-accent)]" />
-      <Handle type="target" position={Position.Top} className="!h-2 !w-2 !bg-[var(--loom-accent)]" />
-      <Handle type="source" position={Position.Bottom} className="!h-2 !w-2 !bg-[var(--loom-accent)]" />
+      <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-[var(--loom-border-strong)]" />
+      <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-[var(--loom-border-strong)]" />
+      <Handle type="target" position={Position.Top} className="!h-2 !w-2 !bg-[var(--loom-border-strong)]" />
+      <Handle type="source" position={Position.Bottom} className="!h-2 !w-2 !bg-[var(--loom-border-strong)]" />
 
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[var(--loom-text)]">
-          <span className="flex h-7 w-7 items-center justify-center rounded-xl bg-[var(--loom-surface-subtle)] text-[var(--loom-accent)]">
+        <div className="flex items-center gap-2.5 text-[var(--loom-text)]">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)]">
             {platformIcon(device.platform)}
           </span>
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold">
-              <span>{device.deviceName}</span>
+            <div className="text-[13px] font-medium">
+              {device.deviceName}
               {device.isLocal && (
-                <span className="rounded bg-[var(--loom-accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--loom-accent-text)]">
-                  本机
-                </span>
+                <span className="ml-1.5 text-xs font-normal text-[var(--loom-text-muted)]">本机</span>
               )}
             </div>
-            <div className="text-[11px] text-[var(--loom-text-muted)]">
+            <div className="text-xs text-[var(--loom-text-muted)]">
               {platformLabel(device.platform)}
+              {device.latencyMs !== null && !device.isLocal ? ` · ${device.latencyMs} ms` : ""}
             </div>
           </div>
         </div>
         <span
-          className={`h-2.5 w-2.5 rounded-full ${
+          className={`h-2 w-2 rounded-full ${
             device.online ? "bg-[var(--loom-success)]" : "bg-[var(--loom-text-muted)]"
           }`}
         />
       </div>
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-        <span
-          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-            device.online
-              ? "bg-[var(--loom-success-soft)] text-[var(--loom-success)]"
-              : "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-muted)]"
-          }`}
-        >
-          {device.online ? "在线直连" : "离线"}
-        </span>
-        {device.latencyMs !== null && !device.isLocal && (
-          <span className="rounded-full bg-[var(--loom-info-soft)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--loom-info)]">
-            {device.latencyMs} ms
-          </span>
-        )}
-      </div>
-
-      <div className="mt-2 truncate font-mono text-[10px] text-[var(--loom-text-muted)]">
+      <div className="mt-2 truncate font-mono text-xs text-[var(--loom-text-muted)]">
         {device.endpointHint}
       </div>
     </div>
@@ -153,10 +135,10 @@ export function TopologyCanvas({
 
     return ordered.map((device, idx) => {
       const position = device.isLocal
-        ? { x: 40, y: Math.max(40, ((remotes.length - 1) * 135) / 2) }
+        ? { x: 40, y: Math.max(40, ((remotes.length - 1) * 130) / 2) }
         : {
-            x: 370 + Math.floor((idx - 1) / 3) * 280,
-            y: 20 + ((idx - 1) % 3) * 135
+            x: 360 + Math.floor((idx - 1) / 3) * 280,
+            y: 20 + ((idx - 1) % 3) * 130
           };
 
       return {
@@ -173,9 +155,8 @@ export function TopologyCanvas({
 
   const flowEdges = useMemo<Edge[]>(() => {
     return edges.map((edge) => {
-      const stroke = edge.state === "direct" ? "#10b981" : "#94a3b8";
-      const label =
-        edge.latencyMs !== null ? `${edge.protocolLabel} · ${edge.latencyMs}ms` : edge.protocolLabel;
+      const stroke = edge.state === "direct" ? "#16a34a" : "#9ca3af";
+      const label = edge.latencyMs !== null ? `${edge.latencyMs} ms` : "离线";
       return {
         id: edge.id,
         source: edge.source,
@@ -184,26 +165,26 @@ export function TopologyCanvas({
         animated: edge.state === "direct",
         style: {
           stroke,
-          strokeWidth: 2,
-          strokeDasharray: edge.state === "offline" ? "5 4" : undefined
+          strokeWidth: 1.5,
+          strokeDasharray: edge.state === "offline" ? "4 4" : undefined
         },
         labelStyle: {
           fontSize: 11,
-          fill: "#64748b",
+          fill: "#71717a",
           fontWeight: 500
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
           color: stroke,
-          width: 14,
-          height: 14
+          width: 12,
+          height: 12
         }
       };
     });
   }, [edges]);
 
   return (
-    <div className="h-[380px] w-full overflow-hidden rounded-2xl border border-[var(--loom-border)]">
+    <div className="h-[460px] w-full overflow-hidden rounded-xl border border-[var(--loom-border)]">
       <ReactFlow
         nodes={flowNodes}
         edges={flowEdges}
@@ -213,7 +194,7 @@ export function TopologyCanvas({
         fitViewOptions={{ padding: 0.2 }}
         proOptions={{ hideAttribution: true }}
       >
-        <Background gap={20} size={1} />
+        <Background gap={22} size={1} />
         <Controls showInteractive={false} />
       </ReactFlow>
     </div>
