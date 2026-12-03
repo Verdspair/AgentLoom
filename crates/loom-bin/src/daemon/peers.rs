@@ -6,6 +6,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::Utc;
+use loom_adapter::parse_adapter_yaml;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::format_utc_millis;
 use loom_net::diagnostics::diagnose_peer;
@@ -13,8 +14,8 @@ use loom_net::discovery::discover_lan_peers;
 use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
     CompatibilityLevel, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION,
-    PeerConfig, PeerInfo, PeerSyncStats, default_capabilities, evaluate_compatibility,
-    normalize_url,
+    PeerAdapterTemplate, PeerConfig, PeerInfo, PeerSyncStats, default_capabilities,
+    evaluate_compatibility, normalize_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,6 +62,57 @@ pub(super) async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInf
         max_compatible_protocol: MAX_COMPATIBLE_PROTOCOL,
         capabilities: default_capabilities(),
     })
+}
+
+pub(super) async fn get_peer_adapter_templates(
+    State(state): State<AppState>,
+) -> Json<Vec<PeerAdapterTemplate>> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let templates: Vec<PeerAdapterTemplate> = rt
+        .engine
+        .active_adapters()
+        .values()
+        .map(|entry| {
+            let source_count = parse_adapter_yaml(&entry.config_yaml)
+                .map(|p| p.document.sources.len())
+                .unwrap_or(1);
+            PeerAdapterTemplate {
+                id: entry.adapter_id.clone(),
+                revision: entry.revision.clone(),
+                source_count,
+                config_yaml: entry.config_yaml.clone(),
+            }
+        })
+        .collect();
+    Json(templates)
+}
+
+pub(super) async fn get_peers_adapter_templates(State(state): State<AppState>) -> Json<Value> {
+    let peers_snapshot = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        rt.peers.clone()
+    };
+    let mut items = Vec::new();
+    for peer in peers_snapshot {
+        if let Ok(templates) = state
+            .peer_client
+            .fetch_adapter_templates(&peer.base_url)
+            .await
+        {
+            for tpl in templates {
+                items.push(json!({
+                    "id": tpl.id,
+                    "revision": tpl.revision,
+                    "sourceCount": tpl.source_count,
+                    "configYaml": tpl.config_yaml,
+                    "fromPeerId": peer.id,
+                    "fromPeerName": peer.name,
+                    "fromPlatform": peer.platform
+                }));
+            }
+        }
+    }
+    Json(json!({"templates": items}))
 }
 
 pub(super) async fn get_peer_bundles(State(state): State<AppState>) -> Json<Vec<String>> {

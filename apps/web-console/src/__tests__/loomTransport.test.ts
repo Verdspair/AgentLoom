@@ -38,6 +38,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.addPeer("http://198.51.100.22:18790", "alice-win");
     await transport.removePeer("peer-1");
     await transport.discoverLanPeers();
+    await transport.getPeerAdapterTemplates();
     await transport.getSessions({ deviceId: "dev_alice_mac", query: "demo" });
     await transport.getSessionHandoff("sess_demo_01");
     await transport.refineSession("sess_demo_01", {
@@ -76,7 +77,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(31);
+    expect(calls).toHaveLength(32);
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();

@@ -103,6 +103,20 @@ export interface DiscoverPeersResponse {
   discovered: DiscoveredLanPeer[];
 }
 
+export interface SharedAdapterTemplate {
+  id: string;
+  revision: string;
+  sourceCount: number;
+  configYaml: string;
+  fromPeerId: string;
+  fromPeerName: string;
+  fromPlatform: string;
+}
+
+export interface PeerAdapterTemplatesResponse {
+  templates: SharedAdapterTemplate[];
+}
+
 export interface PendingApplyItem {
   queueId: string;
   workspaceId: string;

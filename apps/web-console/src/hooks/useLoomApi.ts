@@ -14,6 +14,7 @@ export const queryKeys = {
   health: ["loom", "health"] as const,
   overview: ["loom", "overview"] as const,
   peers: ["loom", "peers"] as const,
+  peerAdapterTemplates: ["loom", "peerAdapterTemplates"] as const,
   sessions: (filters: { deviceId?: string; adapterId?: string; query?: string }) =>
     ["loom", "sessions", filters] as const,
   handoff: (sessionId: string) => ["loom", "handoff", sessionId] as const,
@@ -149,6 +150,7 @@ export function useAddPeerMutation() {
       queryClient.setQueryData(queryKeys.peers, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.peerAdapterTemplates });
     }
   });
 }
@@ -168,6 +170,14 @@ export function useRemovePeerMutation() {
 export function useDiscoverLanPeersMutation() {
   return useMutation({
     mutationFn: () => loomTransport.discoverLanPeers()
+  });
+}
+
+export function usePeerAdapterTemplatesQuery() {
+  return useQuery({
+    queryKey: queryKeys.peerAdapterTemplates,
+    queryFn: () => loomTransport.getPeerAdapterTemplates(),
+    refetchInterval: 15000
   });
 }
 

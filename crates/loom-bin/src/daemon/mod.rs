@@ -300,6 +300,10 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         .route("/api/v1/sync/now", post(peers::post_sync_now))
         .route("/api/v1/peer/info", get(peers::get_peer_info))
         .route(
+            "/api/v1/peer/adapter-templates",
+            get(peers::get_peer_adapter_templates),
+        )
+        .route(
             "/api/v1/peer/bundles",
             get(peers::get_peer_bundles).post(peers::post_peer_bundle),
         )
@@ -313,6 +317,10 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         )
         .route("/api/v1/peers/{id}", delete(peers::delete_peer))
         .route("/api/v1/peers/discover", post(peers::post_discover_peers))
+        .route(
+            "/api/v1/peers/adapter-templates",
+            get(peers::get_peers_adapter_templates),
+        )
         .route("/api/v1/adapters", get(adapters::get_adapters))
         .route("/api/v1/adapters/save", post(adapters::post_adapters_save))
         .route(
@@ -1046,5 +1054,83 @@ mod tests {
         sa.abort();
         sb.abort();
         sc.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_adapter_templates_are_shared_without_leaking_local_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("node-a"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "source-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("node-b"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "fresh-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = la.local_addr().unwrap();
+        let sa = tokio::spawn(async move {
+            axum::serve(la, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+        let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = lb.local_addr().unwrap();
+        let sb = tokio::spawn(async move {
+            axum::serve(lb, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let secret_local_dir = tmp.path().join("private-local-agent-dir");
+        std::fs::create_dir_all(&secret_local_dir).unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: shared-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": secret_local_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let _ = client
+            .post(format!("http://{addr_b}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_a}")}))
+            .send()
+            .await
+            .unwrap();
+
+        let resp: Value = client
+            .get(format!("http://{addr_b}/api/v1/peers/adapter-templates"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let templates = resp["templates"].as_array().unwrap();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0]["id"], "shared-cli");
+        assert_eq!(templates[0]["fromPeerName"], "source-mac");
+        assert!(!resp.to_string().contains("private-local-agent-dir"));
+
+        sa.abort();
+        sb.abort();
     }
 }

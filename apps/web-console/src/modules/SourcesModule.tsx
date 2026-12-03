@@ -23,6 +23,7 @@ import {
   useDeleteAdapterMutation,
   useDryRunAdapterMutation,
   useInspectAdapterMutation,
+  usePeerAdapterTemplatesQuery,
   usePrepareWorkspaceEnvMutation,
   useSaveAdapterMutation,
   useUpdateWorkspaceMappingMutation,
@@ -134,6 +135,7 @@ export function SourcesModule() {
   }, [initialTab]);
 
   const { data: adaptersData } = useAdaptersQuery();
+  const { data: sharedTemplatesData } = usePeerAdapterTemplatesQuery();
   const { data: workspacesData } = useWorkspacesQuery();
 
   const inspectMutation = useInspectAdapterMutation();
@@ -148,6 +150,9 @@ export function SourcesModule() {
   const prepareEnvMutation = usePrepareWorkspaceEnvMutation();
 
   const adapters = adaptersData?.adapters ?? [];
+  const sharedTemplates = (sharedTemplatesData?.templates ?? []).filter(
+    (tpl) => !adapters.some((local) => local.id === tpl.id)
+  );
   const workspaces = workspacesData?.workspaces ?? [];
   const globalAssets = workspacesData?.globalAssets ?? [];
 
@@ -360,7 +365,7 @@ export function SourcesModule() {
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {activeTab === "agents" && !addingAgent && (
-          <div className="mx-auto w-full max-w-4xl px-5 py-6 lg:px-6">
+          <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
             {adapters.length === 0 ? (
               <EmptyState
                 message="还没有添加 Agent"
@@ -420,6 +425,48 @@ export function SourcesModule() {
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {sharedTemplates.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                  从已连设备一键复用规则（{sharedTemplates.length}）
+                </div>
+                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                  {sharedTemplates.map((tpl) => (
+                    <div
+                      key={`${tpl.fromPeerId}-${tpl.id}`}
+                      className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-medium text-[var(--loom-text)]">
+                          {tpl.id}
+                        </div>
+                        <div className="mt-0.5 text-xs text-[var(--loom-text-muted)]">
+                          来自 {tpl.fromPeerName} · {tpl.sourceCount} 个数据来源（不含私密路径）
+                        </div>
+                      </div>
+                      <ActionButton
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          handleYamlEdit(tpl.configYaml);
+                          setAddMode("yaml");
+                          setEditorView("yaml");
+                          setAddingAgent(true);
+                          pushToast({
+                            tone: "info",
+                            title: `已导入 ${tpl.id} 规则`,
+                            detail: "填一下本机对应目录即可保存启用"
+                          });
+                        }}
+                      >
+                        <span>一键复用</span>
+                      </ActionButton>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>

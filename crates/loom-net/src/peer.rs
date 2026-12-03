@@ -72,6 +72,17 @@ pub struct PeerInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PeerAdapterTemplate {
+    pub id: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub source_count: usize,
+    pub config_yaml: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerSyncStats {
     pub peer_url: String,
     pub online: bool,
@@ -195,6 +206,21 @@ impl PeerClient {
             )));
         }
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    pub async fn fetch_adapter_templates(
+        &self,
+        base_url: &str,
+    ) -> Result<Vec<PeerAdapterTemplate>> {
+        let url = format!("{}/api/v1/peer/adapter-templates", normalize_url(base_url)?);
+        let resp = self.with_compat_headers(self.http.get(&url)).send().await?;
+        if !resp.status().is_success() {
+            return Err(NetError::Unreachable(format!(
+                "{url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.json().await?)
     }
 
     pub async fn push_bundle(&self, base_url: &str, bundle_bytes: &[u8]) -> Result<bool> {

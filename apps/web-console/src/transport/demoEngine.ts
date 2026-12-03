@@ -15,6 +15,7 @@ import type {
   NetworkResponse,
   OverviewResponse,
   PeerSummary,
+  PeerAdapterTemplatesResponse,
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
@@ -199,6 +200,10 @@ export class DemoLoomEngine {
     this.rebuildNetworkFromPeers();
     this.emit("sync.progress", "PEER_REMOVED", { deviceId: peerId });
     return { peers: clone(this.state.peers) };
+  }
+
+  getPeerAdapterTemplates(): PeerAdapterTemplatesResponse {
+    return { templates: [] };
   }
 
   discoverLanPeers(): DiscoverPeersResponse {

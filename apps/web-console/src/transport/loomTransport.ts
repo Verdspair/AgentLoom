@@ -11,6 +11,7 @@ import type {
   LoomEventFrame,
   NetworkResponse,
   OverviewResponse,
+  PeerAdapterTemplatesResponse,
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
@@ -59,6 +60,7 @@ export const DAEMON_API_PATHS = {
   peers: "/api/v1/peers",
   peerDelete: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}`,
   peersDiscover: "/api/v1/peers/discover",
+  peersAdapterTemplates: "/api/v1/peers/adapter-templates",
   adapters: "/api/v1/adapters",
   adaptersSave: "/api/v1/adapters/save",
   adaptersInspect: "/api/v1/adapters/inspect",
@@ -385,6 +387,15 @@ export class LoomTransport {
   discoverLanPeers(): Promise<DiscoverPeersResponse> {
     return this.requestWithFallback("POST", DAEMON_API_PATHS.peersDiscover, {}, () =>
       this.demo.discoverLanPeers()
+    );
+  }
+
+  getPeerAdapterTemplates(): Promise<PeerAdapterTemplatesResponse> {
+    return this.requestWithFallback(
+      "GET",
+      DAEMON_API_PATHS.peersAdapterTemplates,
+      undefined,
+      () => this.demo.getPeerAdapterTemplates()
     );
   }
 

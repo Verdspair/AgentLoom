@@ -22,8 +22,11 @@ import {
   sessionStatusMeta
 } from "../components/StatusPrimitives";
 import {
+  useAddPeerMutation,
+  useDiscoverLanPeersMutation,
   useMaterializeSessionMutation,
   useOverviewQuery,
+  usePeersQuery,
   useRefineSessionMutation,
   useRestoreSnapshotMutation,
   useSessionHandoffQuery,
@@ -34,7 +37,8 @@ import {
 } from "../hooks/useLoomApi";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
 import { useConsoleStore } from "../store/consoleStore";
-import type { RefineSessionResponse, SessionRecord } from "../types/loom";
+import { loomTransport } from "../transport/loomTransport";
+import type { DiscoveredLanPeer, RefineSessionResponse, SessionRecord } from "../types/loom";
 
 type SessionsView = "list" | "timeline";
 
@@ -67,6 +71,8 @@ export function SessionsModule() {
   const [matRewriteFrom, setMatRewriteFrom] = useState("");
   const [matRewriteTo, setMatRewriteTo] = useState("");
   const [matWrittenPath, setMatWrittenPath] = useState<string | null>(null);
+  const [nearbyPeers, setNearbyPeers] = useState<DiscoveredLanPeer[]>([]);
+  const autoDiscoveredRef = useRef(false);
 
   const [rollbackOpen, setRollbackOpen] = useState(false);
 
@@ -76,6 +82,7 @@ export function SessionsModule() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const { data: overview } = useOverviewQuery();
+  const { data: peersData } = usePeersQuery();
   const { data: settings } = useSettingsQuery();
   const { data: workspacesData } = useWorkspacesQuery();
   const { data: filteredSessions } = useSessionsQuery({
@@ -87,6 +94,8 @@ export function SessionsModule() {
   const syncNowMutation = useSyncNowMutation();
   const refineMutation = useRefineSessionMutation();
   const materializeMutation = useMaterializeSessionMutation();
+  const discoverMutation = useDiscoverLanPeersMutation();
+  const addPeerMutation = useAddPeerMutation();
   const restoreMutation = useRestoreSnapshotMutation();
 
   const allSessions = overview?.sessions ?? [];
@@ -194,6 +203,42 @@ export function SessionsModule() {
       title: "已复制接力内容"
     });
     setTimeout(() => setCopiedQuick(false), 1800);
+  };
+
+  useEffect(() => {
+    if (
+      autoDiscoveredRef.current ||
+      loomTransport.isDemoMode() ||
+      (overview?.sessions.length ?? 0) > 0 ||
+      (peersData?.peers.length ?? 0) > 0
+    ) {
+      return;
+    }
+    autoDiscoveredRef.current = true;
+    discoverMutation
+      .mutateAsync()
+      .then((res) => {
+        if (res.discovered.length > 0) {
+          setNearbyPeers(res.discovered);
+        }
+      })
+      .catch(() => {});
+  }, [discoverMutation, overview?.sessions.length, peersData?.peers.length]);
+
+  const handleQuickConnectPeer = async (peer: DiscoveredLanPeer) => {
+    try {
+      const name = peer.instanceName.split(".")[0];
+      await addPeerMutation.mutateAsync({ baseUrl: peer.baseUrl, name });
+      await syncNowMutation.mutateAsync();
+      setNearbyPeers((prev) => prev.filter((item) => item.baseUrl !== peer.baseUrl));
+      pushToast({ tone: "success", title: `已连接 ${name} 并开始同步` });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "连接失败",
+        detail: err instanceof Error ? err.message : "请检查对方设备是否在线"
+      });
+    }
   };
 
   const handleRunMaterialize = async () => {
@@ -609,6 +654,38 @@ export function SessionsModule() {
                       </ActionButton>
                     </div>
                   </div>
+                  {nearbyPeers.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-center text-xs text-[var(--loom-text-muted)]">
+                        已在同一 Wi-Fi 自动发现附近设备
+                      </div>
+                      <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                        {nearbyPeers.map((item) => (
+                          <div
+                            key={`${item.baseUrl}-${item.instanceName}`}
+                            className="flex items-center justify-between gap-3 px-4 py-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
+                                {item.instanceName.split(".")[0]}
+                              </div>
+                              <div className="font-mono text-xs text-[var(--loom-text-muted)]">
+                                {item.baseUrl}
+                              </div>
+                            </div>
+                            <ActionButton
+                              size="sm"
+                              variant="primary"
+                              disabled={addPeerMutation.isPending || syncNowMutation.isPending}
+                              onClick={() => void handleQuickConnectPeer(item)}
+                            >
+                              <span>一键连接</span>
+                            </ActionButton>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
