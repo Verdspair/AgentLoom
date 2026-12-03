@@ -199,6 +199,9 @@ def check_privacy() -> list[str]:
         if rel.startswith("docs/research/"):
             errors.append(f"PRIVATE_RESEARCH_TRACKED: {rel}")
             continue
+        if rel.startswith("apps/desktop-mobile/src-tauri/gen/"):
+            errors.append(f"GENERATED_TAURI_ARTIFACT_TRACKED: {rel}")
+            continue
         if rel.endswith((".lock", "pnpm-lock.yaml", ".png", ".ico", ".icns")):
             continue
         file_path = ROOT / rel
@@ -207,9 +210,12 @@ def check_privacy() -> list[str]:
         txt = file_path.read_text(encoding="utf-8", errors="ignore")
         patterns = [
             (r"verdspair", re.I),
-            (r"/Users/(?!alice|bob|dev|user|example)", 0),
+            (r"/Users/(?!alice|bob|dev|user|example|runner)", 0),
+            (r"[A-Za-z]:\\Users\\(?!alice|bob|dev|user|example|runner)", re.I),
             (r"192\.168\.\d+\.\d+", 0),
-            (r"gho_[A-Za-z0-9]{20,}", 0),
+            (r"(?:gho|ghp|ghs)_[A-Za-z0-9]{20,}", 0),
+            (r"github_pat_[A-Za-z0-9_]{20,}", 0),
+            (r"sk-[A-Za-z0-9]{20,}", 0),
             (r"-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{24,}", 0),
         ]
         for pat, flags in patterns:

@@ -1,5 +1,7 @@
 # ADR-002 · 对等控制面采用长度前缀确定性 CBOR over mTLS 1.3
 
+> **[历史归档 · 已由 ADR-0003 取代]** 本 ADR 已由 [ADR-0003](0003-radical-simplicity-no-keys-no-admin.md) 取代，现行局域网通信采用无密钥 HTTP/JSON 直连与显式协议版本协商。
+
 **状态：已接受（修订 [ADR-001](0001-key-decisions.md#adr-001--托管-syncthing只复制密文不可变对象) 控制面传输协议）**  
 **相关文档：**[架构决策记录](0001-key-decisions.md) · [设备互联与四端适配](../architecture/04-networking-and-devices.md) · [系统总览](../architecture/01-system-overview.md)
 

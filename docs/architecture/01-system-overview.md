@@ -1,5 +1,7 @@
 # AgentLoom 系统总览
 
+> **现行修订说明**：本架构已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 演进为 4-Crate（移除 `loom-crypto` 与 Syncthing Sidecar）、无密钥局域网 HTTP/JSON 直连、内嵌 WebUI 与 Tauri 2 官方 Sidecar 启动器；下方早期草图中的 Syncthing / 管理员角色仅作历史背景保留。
+
 **状态：定版架构。** 本文规定产品边界和组件职责；兼容能力须按平台和 Agent 版本验证，资源数字是待测验收门槛，不是实测结果。本文中的命令表示预定接口，不代表已发布可执行文件。
 
 AgentLoom 在用户授权的设备之间保留开发进度：采集、检索和交接 Agent 会话、工作区及其关联资产。它不是任意目录双向镜像，不接管第三方 Agent 进程，也不迁移平台登录态。能验证原生恢复时，优先保留原生体验；不能验证时，保留分支或生成可读的接力包，不冒险写回。

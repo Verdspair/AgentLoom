@@ -1,5 +1,7 @@
 # 03 · 安全模型与管理员密钥
 
+> **[历史归档 · 已由 ADR-0003 取代]** 本文件保留作为早期零信任/管理员密钥设计参考。现行架构已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 移除管理员密钥、钥匙串解锁、RBAC、设备撤销与 `loom-crypto`，改为无密钥个人局域网直连（仅保留凭据硬拒绝过滤、写前快照与运行中排队保护）。
+
 本文规定 AgentLoom 的管理员身份、设备授权、密钥、数据准入和控制面边界。系统分层见 [系统总览](./01-system-overview.md)，对象复制与适配流程见 [同步与 Adapter](./02-sync-and-adapters.md)。字段及运行时约束见 [Adapter 规范](../specs/adapter-schema.md)和 [UHL 接力规范](../specs/uhl-handoff-schema.md)。
 
 ## 1. 信任边界

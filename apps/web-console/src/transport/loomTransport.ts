@@ -245,8 +245,15 @@ export class LoomTransport {
           path,
           body
         });
-      } catch {
-        this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const httpMatch = /^DAEMON_HTTP:(\d+):(.*)$/.exec(message);
+        if (httpMatch) {
+          const status = Number(httpMatch[1]);
+          const detail = httpMatch[2] || `请求失败 (${status})`;
+          throw new DaemonRequestError(detail, status);
+        }
+        this.updateMode("demo-offline", "未连接本机服务（当前为演示数据）");
         return demoHandler();
       }
     }

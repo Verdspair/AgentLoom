@@ -1130,7 +1130,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
  "uuid",
  "walkdir",
 ]
@@ -1147,8 +1146,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]

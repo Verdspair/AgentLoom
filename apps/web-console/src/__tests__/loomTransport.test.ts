@@ -67,10 +67,16 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.executeCleanup(["clean_1"], true);
     await transport.getNetwork();
     await transport.diagnoseNetwork("http://198.51.100.22:18790");
+    await transport.materializeSession("sess_demo_01", {
+      targetDir: "/Users/alice/projects/demo-app/.agentloom/handoffs",
+      filename: "handoff.jsonl",
+      rewriteFromPrefix: "/Users/alice/projects/demo-app",
+      rewriteToPrefix: "E:\\projects\\demo-app"
+    });
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(30);
+    expect(calls).toHaveLength(31);
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();
@@ -103,5 +109,22 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     expect(transport.getConnectionMode()).toBe("demo-offline");
     expect(transport.isDemoMode()).toBe(true);
     expect(health.daemonVersion).toContain("demo");
+  });
+
+  it("propagates daemon HTTP 4xx errors without falling back to demo-offline", async () => {
+    const errorFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: "cannot add this local device as its own peer" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" }
+      });
+    const transport = new LoomTransport({
+      baseUrl: "http://127.0.0.1:18790",
+      fetchFn: errorFetch
+    });
+
+    await expect(transport.addPeer("http://192.0.2.10:18790")).rejects.toThrow(
+      "cannot add this local device as its own peer"
+    );
+    expect(transport.isDemoMode()).toBe(false);
   });
 });

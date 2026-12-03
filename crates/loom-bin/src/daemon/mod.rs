@@ -1,0 +1,912 @@
+mod adapters;
+mod peers;
+mod sessions;
+mod settings;
+mod workspaces;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::{delete, get, post, put};
+use chrono::Utc;
+use loom_core::engine::LoomEngine;
+use loom_core::env_coord::WorkspaceSyncMode;
+use loom_core::pipeline::SyncPipeline;
+use loom_core::rollback::DEFAULT_RETAIN_SNAPSHOTS;
+use loom_core::uhl::{RefinementConfig, format_utc_millis};
+use loom_net::discovery::LanAdvertiser;
+use loom_net::peer::{
+    CompatibilityLevel, PeerClient, PeerConfig, PeerSyncStats, evaluate_compatibility,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::embedded_webui;
+use crate::state_io::{DeviceProfile, load_or_create_device_profile, write_json_atomic};
+
+pub struct DaemonConfig {
+    pub data_dir: PathBuf,
+    pub bind_addr: SocketAddr,
+    pub enable_webui: bool,
+    pub webui_dist: Option<PathBuf>,
+    pub device_name: String,
+    pub sync_interval_secs: u64,
+    pub enable_mdns: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PersistedSettings {
+    #[serde(default)]
+    pub refiner: RefinementConfig,
+    #[serde(default = "default_theme")]
+    pub appearance_theme: String,
+    #[serde(default = "default_close_behavior")]
+    pub close_window_behavior: String,
+    #[serde(default = "default_retain_snapshots")]
+    pub rollback_retain_snapshots: usize,
+}
+
+fn default_theme() -> String {
+    "system".into()
+}
+
+fn default_close_behavior() -> String {
+    "destroy_webview_keep_tray".into()
+}
+
+fn default_retain_snapshots() -> usize {
+    DEFAULT_RETAIN_SNAPSHOTS
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            refiner: RefinementConfig::default(),
+            appearance_theme: default_theme(),
+            close_window_behavior: default_close_behavior(),
+            rollback_retain_snapshots: default_retain_snapshots(),
+        }
+    }
+}
+
+pub(super) struct DaemonRuntime {
+    pub engine: LoomEngine,
+    pub profile: DeviceProfile,
+    pub bind_addr: SocketAddr,
+    pub peers: Vec<PeerConfig>,
+    pub peer_stats: BTreeMap<String, PeerSyncStats>,
+    pub workspace_modes: BTreeMap<String, WorkspaceSyncMode>,
+    pub workspaces: Vec<Value>,
+    pub snapshot_targets: BTreeMap<String, PathBuf>,
+    pub conflicts: Vec<Value>,
+    pub refiner: RefinementConfig,
+    pub appearance_theme: String,
+    pub close_window_behavior: String,
+    pub last_diagnostic_target: String,
+    pub last_diagnostic_steps: Vec<Value>,
+}
+
+impl DaemonRuntime {
+    pub(super) fn persist_settings(&self) {
+        let settings = PersistedSettings {
+            refiner: self.refiner.clone(),
+            appearance_theme: self.appearance_theme.clone(),
+            close_window_behavior: self.close_window_behavior.clone(),
+            rollback_retain_snapshots: self.engine.rollback.retain_count(),
+        };
+        let _ = write_json_atomic(&self.engine.data_dir().join("settings.json"), &settings);
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub(super) runtime: Arc<Mutex<DaemonRuntime>>,
+    pub(super) peer_client: Arc<PeerClient>,
+}
+
+impl AppState {
+    pub fn open(config: &DaemonConfig) -> anyhow::Result<Self> {
+        let mut engine = LoomEngine::open(&config.data_dir)?;
+        let profile = load_or_create_device_profile(&config.data_dir, &config.device_name)?;
+        let peers: Vec<PeerConfig> = load_json_or_default(&config.data_dir.join("peers.json"));
+        let workspaces: Vec<Value> = load_json_or_default(&config.data_dir.join("workspaces.json"));
+        let workspace_modes: BTreeMap<String, WorkspaceSyncMode> =
+            load_json_or_default(&config.data_dir.join("workspace-modes.json"));
+        let snapshot_targets: BTreeMap<String, PathBuf> =
+            load_json_or_default(&config.data_dir.join("snapshot-targets.json"));
+        let persisted_settings: PersistedSettings =
+            load_json_or_default(&config.data_dir.join("settings.json"));
+        engine
+            .rollback
+            .set_retain_count(persisted_settings.rollback_retain_snapshots.clamp(1, 100));
+
+        let last_diagnostic_target = peers
+            .first()
+            .map(|p| p.base_url.clone())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.bind_addr.port()));
+
+        let runtime = DaemonRuntime {
+            engine,
+            profile,
+            bind_addr: config.bind_addr,
+            peers,
+            peer_stats: BTreeMap::new(),
+            workspace_modes,
+            workspaces,
+            snapshot_targets,
+            conflicts: Vec::new(),
+            refiner: persisted_settings.refiner,
+            appearance_theme: persisted_settings.appearance_theme,
+            close_window_behavior: persisted_settings.close_window_behavior,
+            last_diagnostic_target,
+            last_diagnostic_steps: Vec::new(),
+        };
+        Ok(Self {
+            runtime: Arc::new(Mutex::new(runtime)),
+            peer_client: Arc::new(PeerClient::default()),
+        })
+    }
+
+    pub async fn run_sync_cycle(&self) -> Value {
+        let (captured_total, local_outbox_ids, peers_snapshot) = {
+            let mut rt = self.runtime.lock().expect("runtime mutex");
+            let adapter_ids: Vec<String> = rt.engine.active_adapters().keys().cloned().collect();
+            let dev_id = rt.profile.device_id.clone();
+            let (active_ws_id, active_ws_dir) = resolve_primary_workspace(&rt);
+            let mut captured = 0usize;
+            for adapter_id in adapter_ids {
+                let mode = rt
+                    .workspace_modes
+                    .get(&active_ws_id)
+                    .copied()
+                    .unwrap_or(WorkspaceSyncMode::HistoryOnly);
+                if let Ok(cap) = SyncPipeline::capture_adapter(
+                    &mut rt.engine,
+                    &active_ws_id,
+                    &adapter_id,
+                    &dev_id,
+                    mode,
+                    active_ws_dir.as_deref(),
+                ) {
+                    captured += cap.captured_records;
+                }
+            }
+            let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
+            let outbox_ids = rt.engine.store.list_outbox_ids().unwrap_or_default();
+            let peers = rt.peers.clone();
+            (captured, outbox_ids, peers)
+        };
+
+        let mut total_pushed = 0usize;
+        let mut total_pulled = 0usize;
+
+        for peer in peers_snapshot {
+            let mut stats = PeerSyncStats {
+                peer_url: peer.base_url.clone(),
+                online: false,
+                latency_ms: None,
+                pulled_bundles: 0,
+                pushed_bundles: 0,
+                last_error: None,
+                remote_version: None,
+                protocol_version: None,
+                compatibility: None,
+                compatibility_detail: None,
+            };
+
+            match self.peer_client.fetch_info(&peer.base_url).await {
+                Ok((info, rtt_ms)) => {
+                    let compat = evaluate_compatibility(env!("CARGO_PKG_VERSION"), &info);
+                    stats.online = true;
+                    stats.latency_ms = Some(rtt_ms);
+                    stats.remote_version = Some(info.version.clone());
+                    stats.protocol_version = Some(info.protocol_version);
+                    stats.compatibility = Some(compat.level);
+                    stats.compatibility_detail = Some(compat.detail.clone());
+                    if compat.level == CompatibilityLevel::Incompatible {
+                        stats.last_error = Some(compat.detail);
+                        let mut rt = self.runtime.lock().expect("runtime mutex");
+                        rt.peer_stats.insert(peer.id.clone(), stats);
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    stats.last_error = Some(err.to_string());
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    rt.peer_stats.insert(peer.id.clone(), stats);
+                    continue;
+                }
+            }
+
+            let remote_ids = self
+                .peer_client
+                .list_bundle_ids(&peer.base_url)
+                .await
+                .unwrap_or_default();
+
+            for local_id in &local_outbox_ids {
+                if !remote_ids.contains(local_id) {
+                    let bytes_opt = {
+                        let rt = self.runtime.lock().expect("runtime mutex");
+                        rt.engine.store.read_outbox_bundle(local_id).ok()
+                    };
+                    if let Some(bytes) = bytes_opt
+                        && self
+                            .peer_client
+                            .push_bundle(&peer.base_url, &bytes)
+                            .await
+                            .is_ok()
+                    {
+                        stats.pushed_bundles += 1;
+                        total_pushed += 1;
+                    }
+                }
+            }
+
+            for remote_id in &remote_ids {
+                if !local_outbox_ids.contains(remote_id)
+                    && let Ok(bytes) = self
+                        .peer_client
+                        .download_bundle(&peer.base_url, remote_id)
+                        .await
+                {
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    if let Ok(Some(_)) = SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &bytes) {
+                        stats.pulled_bundles += 1;
+                        total_pulled += 1;
+                    }
+                }
+            }
+
+            let mut rt = self.runtime.lock().expect("runtime mutex");
+            rt.peer_stats.insert(peer.id.clone(), stats);
+        }
+
+        json!({
+            "status": "ok",
+            "capturedRecords": captured_total,
+            "pushedBundles": total_pushed,
+            "pulledBundles": total_pulled,
+            "observedAt": format_utc_millis(Utc::now())
+        })
+    }
+}
+
+pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Path>) -> Router {
+    let api = Router::new()
+        .route("/api/v1/health", get(peers::get_health))
+        .route("/api/v1/overview", get(sessions::get_overview))
+        .route("/api/v1/sessions", get(sessions::get_sessions))
+        .route(
+            "/api/v1/sessions/{id}/handoff",
+            get(sessions::get_session_handoff),
+        )
+        .route(
+            "/api/v1/sessions/{id}/refine",
+            post(sessions::post_session_refine),
+        )
+        .route(
+            "/api/v1/sessions/{id}/materialize",
+            post(sessions::post_session_materialize),
+        )
+        .route("/api/v1/sync/now", post(peers::post_sync_now))
+        .route("/api/v1/peer/info", get(peers::get_peer_info))
+        .route(
+            "/api/v1/peer/bundles",
+            get(peers::get_peer_bundles).post(peers::post_peer_bundle),
+        )
+        .route(
+            "/api/v1/peer/bundles/{bundle_id}",
+            get(peers::get_peer_bundle_by_id),
+        )
+        .route(
+            "/api/v1/peers",
+            get(peers::get_peers).post(peers::post_add_peer),
+        )
+        .route("/api/v1/peers/{id}", delete(peers::delete_peer))
+        .route("/api/v1/peers/discover", post(peers::post_discover_peers))
+        .route("/api/v1/adapters", get(adapters::get_adapters))
+        .route("/api/v1/adapters/save", post(adapters::post_adapters_save))
+        .route(
+            "/api/v1/adapters/inspect",
+            post(adapters::post_adapters_inspect),
+        )
+        .route(
+            "/api/v1/adapters/validate",
+            post(adapters::post_adapters_validate),
+        )
+        .route(
+            "/api/v1/adapters/dry-run",
+            post(adapters::post_adapters_dry_run),
+        )
+        .route(
+            "/api/v1/adapters/apply",
+            post(adapters::post_adapters_apply),
+        )
+        .route("/api/v1/adapters/{id}", delete(adapters::delete_adapter))
+        .route("/api/v1/workspaces", get(workspaces::get_workspaces))
+        .route(
+            "/api/v1/workspaces/{id}/mapping",
+            put(workspaces::put_workspace_mapping),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/sync-mode",
+            put(workspaces::put_workspace_sync_mode),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/env-diff",
+            get(workspaces::get_workspace_env_diff),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/env-prepare",
+            post(workspaces::post_workspace_env_prepare),
+        )
+        .route("/api/v1/conflicts", get(settings::get_conflicts))
+        .route(
+            "/api/v1/conflicts/{id}/resolve",
+            post(settings::post_conflict_resolve),
+        )
+        .route(
+            "/api/v1/rollback/{snapshot_id}/restore",
+            post(settings::post_rollback_restore),
+        )
+        .route(
+            "/api/v1/rollback/retention",
+            put(settings::put_rollback_retention),
+        )
+        .route(
+            "/api/v1/cleanup/execute",
+            post(settings::post_cleanup_execute),
+        )
+        .route("/api/v1/network", get(peers::get_network))
+        .route(
+            "/api/v1/network/diagnose",
+            post(peers::post_network_diagnose),
+        )
+        .route(
+            "/api/v1/settings",
+            get(settings::get_settings).put(settings::put_settings),
+        )
+        .route("/api/v1/events/ws", get(settings::ws_events))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    if let Some(dist) = webui_dist
+        && dist.exists()
+    {
+        let index = dist.join("index.html");
+        api.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)))
+    } else if enable_webui && embedded_webui::is_available() {
+        api.fallback(embedded_webui::serve_embedded)
+    } else {
+        api
+    }
+}
+
+pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
+    let state = AppState::open(&config)?;
+    let device_id = state
+        .runtime
+        .lock()
+        .expect("runtime mutex")
+        .profile
+        .device_id
+        .clone();
+    let _advertiser = if config.enable_mdns {
+        LanAdvertiser::start(&config.device_name, &device_id, config.bind_addr.port()).ok()
+    } else {
+        None
+    };
+    if config.sync_interval_secs > 0 {
+        let loop_state = state.clone();
+        let interval = Duration::from_secs(config.sync_interval_secs.max(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = loop_state.run_sync_cycle().await;
+            }
+        });
+    }
+    let router = build_router(state, config.enable_webui, config.webui_dist.as_deref());
+    let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
+    let bound = listener.local_addr()?;
+    tracing::info!("loom daemon listening on http://{}", bound);
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+pub(super) fn resolve_primary_workspace(rt: &DaemonRuntime) -> (String, Option<PathBuf>) {
+    for ws in &rt.workspaces {
+        let Some(ws_id) = ws.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(binding) = rt.engine.root_binding(ws_id)
+            && binding.local_directory.is_dir()
+        {
+            return (ws_id.to_string(), Some(binding.local_directory.clone()));
+        }
+        if let Some(mappings) = ws.get("mappings").and_then(Value::as_array) {
+            for m in mappings {
+                if let Some(root) = m.get("physicalRoot").and_then(Value::as_str) {
+                    let p = PathBuf::from(root);
+                    if p.is_dir() {
+                        return (ws_id.to_string(), Some(p));
+                    }
+                }
+            }
+        }
+        return (ws_id.to_string(), None);
+    }
+    ("default-workspace".to_string(), None)
+}
+
+pub(super) fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    if !path.exists() {
+        return T::default();
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn measure_resources() -> Value {
+    let mut sys = System::new();
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let (mem_mib, cpu_pct) = sys
+        .process(pid)
+        .map(|p| {
+            (
+                (p.memory() as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                (p.cpu_usage() as f64 * 10.0).round() / 10.0,
+            )
+        })
+        .unwrap_or((12.0, 0.2));
+    json!({
+        "coreDaemonMiB": mem_mib,
+        "coreDaemonCpuPct": cpu_pct,
+        "sidecarMiB": 0.0,
+        "sidecarCpuPct": 0.0,
+        "sidecarRunning": false,
+        "webviewTransientMiB": 0.0,
+        "catalogState": "ready",
+        "observedAt": format_utc_millis(Utc::now())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Json;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dual_daemon_zero_key_live_http_sync_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+
+        let cfg_a = DaemonConfig {
+            data_dir: data_a.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        };
+        let first_a = AppState::open(&cfg_a).unwrap();
+        let dev_id_a = first_a.runtime.lock().unwrap().profile.device_id.clone();
+        drop(first_a);
+
+        let state_a = AppState::open(&cfg_a).unwrap();
+        assert_eq!(state_a.runtime.lock().unwrap().profile.device_id, dev_id_a);
+
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let added: Value = client
+            .post(format!("http://{addr_a}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_b}")}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(added["peers"][0]["online"], true);
+        assert_eq!(added["peers"][0]["name"], "alice-win");
+
+        let agent_dir = tmp.path().join("mac-agent");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"r1\",\"session_id\":\"s-1\",\"role\":\"user\",\"message\":{\"text\":\"Zero-key live LAN sync works!\"}}\n",
+        )
+        .unwrap();
+
+        let yaml = "version: 1\nkind: Adapter\nid: demo-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let save_res: Value = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_res["state"], "active");
+
+        let sync_res: Value = client
+            .post(format!("http://{addr_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_res["capturedRecords"], 1);
+        assert_eq!(sync_res["pushedBundles"], 1);
+
+        let win_sessions: Value = client
+            .get(format!("http://{addr_b}/api/v1/sessions?q=Zero-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = win_sessions.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        let synced_id = arr[0]["id"].as_str().unwrap();
+
+        let handoff: Value = client
+            .get(format!(
+                "http://{addr_b}/api/v1/sessions/{synced_id}/handoff"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            handoff["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Zero-key live LAN sync works!")
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_version_peer_syncs_and_rejects_self_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_local = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("local"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "local-v01".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener_local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_local = listener_local.local_addr().unwrap();
+        let srv_local = tokio::spawn(async move {
+            axum::serve(listener_local, build_router(state_local, false, None))
+                .await
+                .unwrap();
+        });
+
+        let received_from_local: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_clone = received_from_local.clone();
+        let future_peer_router = Router::new()
+            .route(
+                "/api/v1/peer/info",
+                get(|| async {
+                    Json(json!({
+                        "deviceId": "dev-future-02",
+                        "deviceName": "future-v02",
+                        "platform": "linux",
+                        "version": "0.2.0",
+                        "bundleCount": 0,
+                        "protocolVersion": 2,
+                        "minCompatibleProtocol": 1,
+                        "maxCompatibleProtocol": 2,
+                        "capabilities": ["bundles-v1", "bundles-v2"],
+                        "futureMetadata": {"experimental": true}
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/peer/bundles",
+                get(|| async { Json(Vec::<String>::new()) }).post(move |body: Bytes| {
+                    let store = recv_clone.clone();
+                    async move {
+                        store.lock().unwrap().push(body.to_vec());
+                        (StatusCode::OK, Json(json!({"ingested": true})))
+                    }
+                }),
+            );
+
+        let listener_future = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_future = listener_future.local_addr().unwrap();
+        let srv_future = tokio::spawn(async move {
+            axum::serve(listener_future, future_peer_router)
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let self_resp = client
+            .post(format!("http://{addr_local}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("{addr_local}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_resp.status(), StatusCode::BAD_REQUEST);
+
+        let added: Value = client
+            .post(format!("http://{addr_local}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("{addr_future}")}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(added["peers"][0]["online"], true);
+        assert_eq!(added["peers"][0]["remoteVersion"], "0.2.0");
+        assert_eq!(added["peers"][0]["compatibility"], "compatible");
+
+        let agent_dir = tmp.path().join("agent-src");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"cv1\",\"session_id\":\"s-cv\",\"role\":\"user\",\"message\":{\"text\":\"Cross version push works\"}}\n",
+        )
+        .unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: cv-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr_local}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let sync_res: Value = client
+            .post(format!("http://{addr_local}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_res["pushedBundles"], 1);
+        assert_eq!(received_from_local.lock().unwrap().len(), 1);
+
+        srv_local.abort();
+        srv_future.abort();
+    }
+
+    #[tokio::test]
+    async fn http_materialize_rewrites_paths_and_restores_via_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("node"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "mat-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state, false, None))
+                .await
+                .unwrap();
+        });
+
+        let agent_dir = tmp.path().join("agent-src");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"rm1\",\"session_id\":\"s-mat\",\"role\":\"user\",\"message\":{\"text\":\"Inspect /Users/alice/repo/src/main.rs\"}}\n",
+        )
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: mat-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("http://{addr}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+
+        let sessions: Value = client
+            .get(format!("http://{addr}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = sessions[0]["id"].as_str().unwrap();
+
+        let out_dir = tmp.path().join("target-agent");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let existing = out_dir.join("handoff.jsonl");
+        std::fs::write(&existing, "{\"before\":true}\n").unwrap();
+
+        let mat_res: Value = client
+            .post(format!("http://{addr}/api/v1/sessions/{sid}/materialize"))
+            .json(&json!({
+                "targetDir": out_dir.to_string_lossy(),
+                "filename": "handoff.jsonl",
+                "rewriteFromPrefix": "/Users/alice/repo",
+                "rewriteToPrefix": "E:\\repo"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let snap_id = mat_res["snapshotId"].as_str().unwrap().to_string();
+        assert!(mat_res["rewrittenPaths"].as_u64().unwrap() >= 1);
+        let written = std::fs::read_to_string(&existing).unwrap();
+        assert!(written.contains("E:\\\\repo\\\\src\\\\main.rs"));
+
+        let restore_res: Value = client
+            .post(format!("http://{addr}/api/v1/rollback/{snap_id}/restore"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(restore_res["restored"], true);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "{\"before\":true}\n"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn settings_and_rollback_retention_persist_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("persist-node");
+        let cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "persist-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        };
+        let state = AppState::open(&cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let updated: Value = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({
+                "appearance": {
+                    "theme": "dark",
+                    "closeWindowBehavior": "minimize_to_tray"
+                },
+                "refiner": {
+                    "enabled": true,
+                    "baseUrl": "http://127.0.0.1:11434",
+                    "model": "qwen2.5",
+                    "destinationAlias": "local-ollama"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated["appearance"]["theme"], "dark");
+
+        let ret: Value = client
+            .put(format!("http://{addr}/api/v1/rollback/retention"))
+            .json(&json!({"keepLatestSnapshots": 25}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ret["rollbackRetention"]["keepLatestSnapshots"], 25);
+
+        srv.abort();
+
+        let reloaded = AppState::open(&cfg).unwrap();
+        let rt = reloaded.runtime.lock().unwrap();
+        assert_eq!(rt.appearance_theme, "dark");
+        assert_eq!(rt.close_window_behavior, "minimize_to_tray");
+        assert!(rt.refiner.enabled);
+        assert_eq!(rt.refiner.model_id, "qwen2.5");
+        assert_eq!(rt.engine.rollback.retain_count(), 25);
+    }
+}

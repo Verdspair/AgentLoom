@@ -1,5 +1,7 @@
 # 02 · 同步引擎与声明式适配
 
+> **现行修订说明**：权限与传输层已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 简化为无密钥局域网直连（不再使用 Syncthing 密文中继）；零绑定预设、声明式 Adapter YAML v1、写前快照与安全写回（`materialize`）均为现行实现基准。
+
 **状态：定版架构规范。** 本文定义数据采集、同步、写入、回滚与跨 Agent 交接的边界，不代表这些功能已实现。适配格式以 [Adapter YAML v1](../specs/adapter-schema.md) 为准；权限、加密与撤权以[安全与管理员密钥](03-security-and-admin-key.md)为准。
 
 ## 1. 零绑定预设与五大正交积木

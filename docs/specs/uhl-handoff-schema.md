@@ -1,5 +1,7 @@
 # AgentLoom 通用接力层（UHL）v1.0
 
+> **现行修订说明**：访问控制已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 移除工作区 RBAC 角色与密文解封仪式；UHL v1.0 记录格式、RFC 8785 JCS 确定性 ID、本地 MCP 暴露与文末可选安全写回（Materialize JSONL）均为现行规范。
+
 本文定义 `UhlHandoffBlock`（统一进度接力积木）的 Universal Handoff Layer（UHL）公开数据契约。其许可输入可来自 `TextLogBlock`、`SqliteSliceBlock`、`WorkspaceAssetBlock`、`AgentGraphBlock` 或结构化手工记录。UHL 让不同 Agent 阅读同一份已批准的工作进度，**不**迁移厂商内部状态，不表示可以原生续聊，也不授予执行或恢复权。本文中的工作区、实体、时间、路径、服务及接力数据均为虚构。文中的参考链接和标准接口标记不是采集目标。
 
 参阅：[系统总览](../architecture/01-system-overview.md)、[同步与适配器](../architecture/02-sync-and-adapters.md)、[安全与管理密钥](../architecture/03-security-and-admin-key.md)、[适配器声明式规格](adapter-schema.md)。文中的“必须”“不得”是互操作与安全要求。

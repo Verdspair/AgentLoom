@@ -1,1 +1,0 @@
-{"default":{"identifier":"default","description":"Default capability for AgentLoom main window and bundled loom sidecar","local":true,"windows":["main"],"permissions":["core:default","shell:default"]}}

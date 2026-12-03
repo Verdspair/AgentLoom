@@ -245,7 +245,7 @@ pub fn prepare_candidate_plan(
         checks: vec![],
         changes: vec![],
         provenance: vec![],
-        approval_required: true,
+        approval_required: false,
     };
     let fail = |result, error: AdapterError| {
         (

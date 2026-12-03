@@ -126,11 +126,28 @@ async fn loom_rpc(
     if let Some(payload) = body {
         req = req.json(&payload);
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("daemon returned status {}", resp.status()));
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("DAEMON_UNREACHABLE:{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let detail = resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| format!("daemon returned status {status}"));
+        return Err(format!("DAEMON_HTTP:{code}:{detail}"));
     }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("DAEMON_PARSE:{e}"))
 }
 
 #[cfg(desktop)]

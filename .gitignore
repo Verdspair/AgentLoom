@@ -34,8 +34,8 @@ sessions/
 conversations/
 .agent-sync/
 rollback-vault/
-.syncthing*/
 *.log
 apps/desktop-mobile/src-tauri/binaries/
 *.dmg
 *.msi
+apps/desktop-mobile/src-tauri/gen/

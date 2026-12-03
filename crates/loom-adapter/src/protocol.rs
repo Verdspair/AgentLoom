@@ -365,6 +365,7 @@ pub struct ApplyRequest {
     pub plan_id: String,
     pub config_digest: String,
     pub base_revision: Option<String>,
+    #[serde(default)]
     pub approval_token: String,
     pub operation_id: String,
 }
@@ -397,12 +398,6 @@ impl ApplyRequest {
             && !is_digest(revision)
         {
             return Err(AdapterError::bad_input("Invalid baseRevision digest"));
-        }
-        if self.approval_token.is_empty() {
-            return Err(AdapterError::new(
-                IssueCode::ApprovalRequired,
-                "A valid approval token is required",
-            ));
         }
         if self.approval_token.len() > MAX_APPROVAL_TOKEN_LEN {
             return Err(AdapterError::limit(
@@ -894,9 +889,9 @@ impl DryRunResult {
             return Err(AdapterError::bad_input("Invalid planId format"));
         }
         if status.is_ok() {
-            if self.plan_id.is_none() || self.expires_at.is_none() || !self.approval_required {
+            if self.plan_id.is_none() || self.expires_at.is_none() {
                 return Err(AdapterError::schema(
-                    "Successful dry-run requires planId, expiresAt, and approvalRequired=true",
+                    "Successful dry-run requires planId and expiresAt",
                 ));
             }
         } else if self.plan_id.is_some() || self.expires_at.is_some() {
@@ -1435,14 +1430,25 @@ mod tests {
             "planId": "plan-demo-01",
             "configDigest": digest,
             "baseRevision": null,
-            "approvalToken": "",
+            "operationId": "op-demo-01"
+        });
+        let direct = parse_apply_request(empty_token.to_string().as_bytes()).unwrap();
+        assert!(direct.approval_token.is_empty());
+
+        let invalid_token = serde_json::json!({
+            "apiVersion": 1,
+            "scope": {"workspaceId": "ws-demo", "deviceId": "dev-demo"},
+            "planId": "plan-demo-01",
+            "configDigest": digest,
+            "baseRevision": null,
+            "approvalToken": "bad token with space",
             "operationId": "op-demo-01"
         });
         assert_eq!(
-            parse_apply_request(empty_token.to_string().as_bytes())
+            parse_apply_request(invalid_token.to_string().as_bytes())
                 .unwrap_err()
                 .code,
-            IssueCode::ApprovalRequired
+            IssueCode::BadInput
         );
     }
 

@@ -1,5 +1,7 @@
 # 04 · 设备互联、跨网边界与四端适配
 
+> **现行修订说明**：网络传输已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 简化为无密钥局域网 HTTP/JSON 直连与可选 mDNS 发现（详见文末「同版本即装即通与跨版本兼容」章节）；早期 Syncthing/mTLS 拓扑图仅作历史背景参考。
+
 **状态：已接受（架构定版，尚未实现或实测）**  
 **相关规范：**[同步与适配](02-sync-and-adapters.md) · [安全与管理员密钥](03-security-and-admin-key.md) · [相关 ADR](../adr/0001-key-decisions.md)
 
