@@ -1,6 +1,7 @@
-import { Check, Copy, X } from "lucide-react";
+import { Check, Copy, HelpCircle, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { copyTextToClipboard } from "../lib/format";
+import { translate, useI18n, type ResolvedLocale } from "../lib/i18n";
 import type { SessionStatus } from "../types/loom";
 
 export type StatusTone = "neutral" | "success" | "warn" | "danger" | "info";
@@ -38,17 +39,53 @@ export function StatusDot({
   );
 }
 
-export function sessionStatusMeta(status: SessionStatus): { label: string; tone: StatusTone } {
+export function sessionStatusMeta(
+  status: SessionStatus,
+  locale: ResolvedLocale = "zh-CN"
+): { label: string; tone: StatusTone } {
   switch (status) {
     case "ready":
-      return { label: "已同步", tone: "success" };
+      return { label: translate(locale, "status.ready"), tone: "success" };
     case "queued_apply":
-      return { label: "待生效", tone: "info" };
+      return { label: translate(locale, "status.queued_apply"), tone: "info" };
     case "forked":
-      return { label: "有分叉", tone: "warn" };
+      return { label: translate(locale, "status.forked"), tone: "warn" };
     case "blocked":
-      return { label: "未连接", tone: "neutral" };
+      return { label: translate(locale, "status.blocked"), tone: "neutral" };
   }
+}
+
+export function InfoTooltip({ text, label }: { text: string; label?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span
+      className="relative inline-flex items-center"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        aria-label={label ?? text}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+        className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--loom-text-muted)] transition-colors hover:text-[var(--loom-text)] focus:text-[var(--loom-text)] focus:outline-none"
+      >
+        <HelpCircle className="h-3.5 w-3.5" />
+      </button>
+      {open && (
+        <span
+          role="tooltip"
+          className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-60 -translate-x-1/2 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-elevated)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
+        >
+          {text}
+        </span>
+      )}
+    </span>
+  );
 }
 
 export function SegmentedControl<T extends string>({
@@ -172,8 +209,8 @@ export function ActionButton({
 
 export function CopyActionButton({
   text,
-  label = "复制",
-  copiedLabel = "已复制",
+  label,
+  copiedLabel,
   variant = "secondary",
   size = "sm",
   onCopied
@@ -185,6 +222,9 @@ export function CopyActionButton({
   size?: "sm" | "md";
   onCopied?: () => void;
 }) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t("common.copy");
+  const resolvedCopiedLabel = copiedLabel ?? t("common.copied");
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -197,7 +237,7 @@ export function CopyActionButton({
   return (
     <ActionButton variant={variant} size={size} onClick={() => void handleCopy()}>
       {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-      <span>{copied ? copiedLabel : label}</span>
+      <span>{copied ? resolvedCopiedLabel : resolvedLabel}</span>
     </ActionButton>
   );
 }
@@ -230,6 +270,7 @@ export function ModalDialog({
   children: ReactNode;
   maxWidthClass?: string;
 }) {
+  const { t } = useI18n();
   if (!open) {
     return null;
   }
@@ -248,7 +289,7 @@ export function ModalDialog({
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭"
+            aria-label={t("common.close")}
             className="cursor-pointer rounded-md p-1 text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)]"
           >
             <X className="h-4 w-4" />

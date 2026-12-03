@@ -37,6 +37,36 @@ impl DaemonEndpointState {
     }
 }
 
+#[cfg(desktop)]
+struct WindowBehaviorState {
+    close_behavior: Mutex<String>,
+}
+
+#[cfg(desktop)]
+impl Default for WindowBehaviorState {
+    fn default() -> Self {
+        Self {
+            close_behavior: Mutex::new("destroy_webview_keep_tray".to_string()),
+        }
+    }
+}
+
+#[cfg(desktop)]
+impl WindowBehaviorState {
+    fn current(&self) -> String {
+        self.close_behavior
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "destroy_webview_keep_tray".to_string())
+    }
+
+    fn set(&self, behavior: String) {
+        if let Ok(mut guard) = self.close_behavior.lock() {
+            *guard = behavior;
+        }
+    }
+}
+
 fn normalize_daemon_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -104,6 +134,28 @@ async fn is_daemon_ready(client: &reqwest::Client, base_url: &str) -> bool {
 }
 
 #[cfg(desktop)]
+async fn sync_initial_window_behavior(app: &tauri::AppHandle, base_url: &str) {
+    use tauri::Manager;
+    let Ok(client) = build_local_client() else {
+        return;
+    };
+    let url = format!("{base_url}/api/v1/settings");
+    if let Ok(resp) = client
+        .get(&url)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        && let Ok(val) = resp.json::<Value>().await
+        && let Some(behavior) = val
+            .get("appearance")
+            .and_then(|a| a.get("closeWindowBehavior"))
+            .and_then(Value::as_str)
+    {
+        app.state::<WindowBehaviorState>().set(behavior.to_string());
+    }
+}
+
+#[cfg(desktop)]
 fn resolve_device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -148,6 +200,7 @@ fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
         }
     });
     if already_up {
+        tauri::async_runtime::block_on(sync_initial_window_behavior(app, &base_url));
         return;
     }
     let host_name = resolve_device_name();
@@ -182,7 +235,27 @@ fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
+            sync_initial_window_behavior(app, &base_url).await;
         });
+    }
+}
+
+#[cfg(desktop)]
+fn show_or_reopen_main_window(app_handle: &tauri::AppHandle) {
+    use tauri::Manager;
+    use tauri::WebviewUrl;
+    use tauri::WebviewWindowBuilder;
+
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    } else {
+        let _ = WebviewWindowBuilder::new(app_handle, "main", WebviewUrl::App("index.html".into()))
+            .title("AgentLoom")
+            .inner_size(1220.0, 800.0)
+            .min_inner_size(380.0, 640.0)
+            .build();
     }
 }
 
@@ -199,6 +272,7 @@ fn set_daemon_base_url(
 
 #[tauri::command]
 async fn loom_rpc(
+    app: tauri::AppHandle,
     endpoint: State<'_, DaemonEndpointState>,
     method: String,
     path: String,
@@ -208,6 +282,21 @@ async fn loom_rpc(
     if !path.starts_with("/api/v1/") {
         return Err("invalid RPC path".into());
     }
+    #[cfg(desktop)]
+    if method == "PUT"
+        && path == "/api/v1/settings"
+        && let Some(behavior) = body
+            .as_ref()
+            .and_then(|v| v.get("appearance"))
+            .and_then(|a| a.get("closeWindowBehavior"))
+            .and_then(Value::as_str)
+    {
+        use tauri::Manager;
+        app.state::<WindowBehaviorState>().set(behavior.to_string());
+    }
+    #[cfg(not(desktop))]
+    let _ = &app;
+
     let url = format!("{}{}", endpoint.current(), path);
     let client = build_local_client()?;
     let mut req = match method.as_str() {
@@ -242,22 +331,35 @@ async fn loom_rpc(
             .unwrap_or_else(|| format!("daemon returned status {status}"));
         return Err(format!("DAEMON_HTTP:{code}:{detail}"));
     }
-    resp.json::<Value>()
+    let parsed = resp
+        .json::<Value>()
         .await
-        .map_err(|e| format!("DAEMON_PARSE:{e}"))
+        .map_err(|e| format!("DAEMON_PARSE:{e}"))?;
+
+    #[cfg(desktop)]
+    if method == "GET"
+        && path == "/api/v1/settings"
+        && let Some(behavior) = parsed
+            .get("appearance")
+            .and_then(|a| a.get("closeWindowBehavior"))
+            .and_then(Value::as_str)
+    {
+        use tauri::Manager;
+        app.state::<WindowBehaviorState>().set(behavior.to_string());
+    }
+
+    Ok(parsed)
 }
 
 #[cfg(desktop)]
 fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::Manager;
-    use tauri::WebviewUrl;
-    use tauri::WebviewWindowBuilder;
     use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::TrayIconBuilder;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open_item = MenuItem::with_id(app, "open_console", "打开 AgentLoom", true, None::<&str>)?;
-    let sync_item = MenuItem::with_id(app, "sync_now", "立即同步", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit_app", "退出", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(app, "open_console", "AgentLoom", true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, "sync_now", "Sync / 立即同步", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit_app", "Quit / 退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_item, &sync_item, &quit_item])?;
 
     let mut tray = TrayIconBuilder::new().menu(&menu);
@@ -265,21 +367,21 @@ fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         tray = tray.icon(icon);
     }
     let _tray = tray
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_tray_icon_event(|tray_handle, event| {
+            if !cfg!(target_os = "macos")
+                && let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+            {
+                show_or_reopen_main_window(tray_handle.app_handle());
+            }
+        })
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "open_console" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                } else {
-                    let _ = WebviewWindowBuilder::new(
-                        app_handle,
-                        "main",
-                        WebviewUrl::App("index.html".into()),
-                    )
-                    .title("AgentLoom")
-                    .inner_size(1220.0, 800.0)
-                    .build();
-                }
+                show_or_reopen_main_window(app_handle);
             }
             "sync_now" => {
                 let base_url = app_handle.state::<DaemonEndpointState>().current();
@@ -310,7 +412,18 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(ManagedSidecar::default());
+        .manage(ManagedSidecar::default())
+        .manage(WindowBehaviorState::default())
+        .on_window_event(|window, event| {
+            use tauri::Manager;
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let behavior = window.app_handle().state::<WindowBehaviorState>().current();
+                if behavior == "minimize_to_tray" {
+                    api.prevent_close();
+                    let _ = window.minimize();
+                }
+            }
+        });
 
     let app = builder
         .setup(|app| {
@@ -332,6 +445,13 @@ pub fn run() {
             match event {
                 tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
                     api.prevent_exit();
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows: false,
+                    ..
+                } => {
+                    show_or_reopen_main_window(app_handle);
                 }
                 tauri::RunEvent::Exit => {
                     app_handle.state::<ManagedSidecar>().stop();

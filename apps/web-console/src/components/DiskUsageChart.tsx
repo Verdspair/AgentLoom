@@ -7,6 +7,7 @@ import {
 import * as echarts from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
 import { useEffect, useRef } from "react";
+import { useI18n } from "../lib/i18n";
 import { useConsoleStore } from "../store/consoleStore";
 import type { DeviceDiskUsage } from "../types/loom";
 
@@ -15,6 +16,12 @@ echarts.use([BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasR
 export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const resolvedDark = useConsoleStore((s) => s.resolvedDark);
+  const { t } = useI18n();
+
+  const sessionsLabel = t("chart.sessions");
+  const attachmentsLabel = t("chart.attachments");
+  const snapshotsLabel = t("chart.snapshots");
+  const cacheLabel = t("chart.cache");
 
   useEffect(() => {
     const el = containerRef.current;
@@ -57,7 +64,7 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
       },
       series: [
         {
-          name: "会话记录",
+          name: sessionsLabel,
           type: "bar",
           stack: "total",
           barWidth: 16,
@@ -65,21 +72,21 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
           data: data.map((item) => item.sessionsMB)
         },
         {
-          name: "附件",
+          name: attachmentsLabel,
           type: "bar",
           stack: "total",
           itemStyle: { color: resolvedDark ? "#60a5fa" : "#64748b" },
           data: data.map((item) => item.attachmentsMB)
         },
         {
-          name: "快照",
+          name: snapshotsLabel,
           type: "bar",
           stack: "total",
           itemStyle: { color: resolvedDark ? "#22c55e" : "#16a34a" },
           data: data.map((item) => item.snapshotsMB)
         },
         {
-          name: "缓存",
+          name: cacheLabel,
           type: "bar",
           stack: "total",
           itemStyle: { color: resolvedDark ? "#71717a" : "#cbd5e1", borderRadius: [0, 3, 3, 0] },
@@ -94,7 +101,7 @@ export function DiskUsageChart({ data }: { data: DeviceDiskUsage[] }) {
       window.removeEventListener("resize", handleResize);
       chart.dispose();
     };
-  }, [data, resolvedDark]);
+  }, [attachmentsLabel, cacheLabel, data, resolvedDark, sessionsLabel, snapshotsLabel]);
 
   return <div ref={containerRef} className="h-52 w-full" />;
 }

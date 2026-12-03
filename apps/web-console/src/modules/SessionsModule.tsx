@@ -17,6 +17,7 @@ import {
   ActionButton,
   CopyActionButton,
   EmptyState,
+  InfoTooltip,
   ModalDialog,
   SegmentedControl,
   StatusDot,
@@ -37,6 +38,7 @@ import {
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
+import { useI18n } from "../lib/i18n";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
@@ -45,6 +47,7 @@ import type { DiscoveredLanPeer, RefineSessionResponse, SessionRecord } from "..
 type SessionsView = "list" | "timeline";
 
 export function SessionsModule() {
+  const { locale, t } = useI18n();
   const globalQuery = useConsoleStore((s) => s.globalQuery);
   const setGlobalQuery = useConsoleStore((s) => s.setGlobalQuery);
   const openConflictInSettings = useConsoleStore((s) => s.openConflictInSettings);
@@ -169,27 +172,43 @@ export function SessionsModule() {
     const yesterday = entries.filter((e) => e.dateKey !== "today");
     const groups: Array<{ key: string; label: string; items: typeof entries }> = [];
     if (today.length > 0) {
-      groups.push({ key: "today", label: "今天", items: today });
+      groups.push({
+        key: "today",
+        label: locale === "zh-CN" ? "今天" : "Today",
+        items: today
+      });
     }
     if (yesterday.length > 0) {
-      groups.push({ key: "yesterday", label: "昨天", items: yesterday });
+      groups.push({
+        key: "yesterday",
+        label: locale === "zh-CN" ? "昨天" : "Yesterday",
+        items: yesterday
+      });
     }
     return groups;
-  }, [dayFilter, workspaceFilter, workspacesData?.dailyTimeline]);
+  }, [dayFilter, locale, workspaceFilter, workspacesData?.dailyTimeline]);
 
   const handleSyncNow = async () => {
     try {
       const res = await syncNowMutation.mutateAsync();
       pushToast({
         tone: "success",
-        title: "同步完成",
-        detail: `采集 ${res.capturedRecords} 条 · 推送 ${res.pushedBundles} · 拉取 ${res.pulledBundles}`
+        title: t("sessions.syncDone"),
+        detail: t("sessions.syncDetail", {
+          pushed: res.pushedBundles,
+          pulled: res.pulledBundles
+        })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "同步失败",
-        detail: err instanceof Error ? err.message : "请检查设备连接"
+        title: t("sessions.syncFailed"),
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请检查设备连接"
+              : "Check device connections"
       });
     }
   };
@@ -203,7 +222,7 @@ export function SessionsModule() {
     setCopiedQuick(true);
     pushToast({
       tone: "success",
-      title: "已复制接力内容"
+      title: t("sessions.copiedHandoff")
     });
     setTimeout(() => setCopiedQuick(false), 1800);
   };
@@ -234,12 +253,15 @@ export function SessionsModule() {
       await addPeerMutation.mutateAsync({ baseUrl: peer.baseUrl, name });
       await syncNowMutation.mutateAsync();
       setNearbyPeers((prev) => prev.filter((item) => item.baseUrl !== peer.baseUrl));
-      pushToast({ tone: "success", title: `已连接 ${name} 并开始同步` });
+      pushToast({
+        tone: "success",
+        title: t("sessions.quickConnectedToast", { name })
+      });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "连接失败",
-        detail: err instanceof Error ? err.message : "请检查对方设备是否在线"
+        title: t("sessions.connectFailed"),
+        detail: err instanceof Error ? err.message : t("sessions.connectFailedDetail")
       });
     }
   };
@@ -261,14 +283,14 @@ export function SessionsModule() {
       setMatWrittenPath(res.writtenPath);
       pushToast({
         tone: "success",
-        title: "已安全写回本地（写前已自动备份快照）",
+        title: t("sessions.materializeSuccess"),
         detail: res.writtenPath ?? undefined
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "写回失败",
-        detail: err instanceof Error ? err.message : "请检查目标目录是否可写"
+        title: t("sessions.materializeFailed"),
+        detail: err instanceof Error ? err.message : t("sessions.materializeFailedDetail")
       });
     }
   };
@@ -290,8 +312,13 @@ export function SessionsModule() {
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "提炼失败",
-        detail: err instanceof Error ? err.message : "请先确认预览内容"
+        title: locale === "zh-CN" ? "提炼失败" : "Refinement failed",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请先确认预览内容"
+              : "Confirm the preview first"
       });
     }
   };
@@ -305,19 +332,19 @@ export function SessionsModule() {
       setRollbackOpen(false);
       pushToast({
         tone: "success",
-        title: "已恢复到最近快照"
+        title: locale === "zh-CN" ? "已恢复到最近快照" : "Restored to latest snapshot"
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "恢复失败",
-        detail: err instanceof Error ? err.message : "请稍后重试"
+        title: locale === "zh-CN" ? "恢复失败" : "Restore failed",
+        detail: err instanceof Error ? err.message : t("common.retry")
       });
     }
   };
 
   const renderSessionDetail = (session: SessionRecord) => {
-    const status = sessionStatusMeta(session.status);
+    const status = sessionStatusMeta(session.status, locale);
     return (
       <div className="space-y-6">
         <div>
@@ -335,7 +362,7 @@ export function SessionsModule() {
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span>{session.agentLabel}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
-            <span>{session.turnCount} 轮</span>
+            <span>{t("sessions.turns", { count: session.turnCount })}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span className="text-[var(--loom-text-muted)]">
               {formatRelativeIso(session.updatedAt)}
@@ -350,7 +377,7 @@ export function SessionsModule() {
             onClick={() => void handleQuickCopyHandoff()}
           >
             {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copiedQuick ? "已复制" : "复制接力内容"}</span>
+            <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
           </ActionButton>
 
           <ActionButton
@@ -361,7 +388,7 @@ export function SessionsModule() {
             }}
           >
             <FileText className="h-3.5 w-3.5" />
-            <span>查看完整记录</span>
+            <span>{t("sessions.viewFull")}</span>
           </ActionButton>
 
           <ActionButton
@@ -372,7 +399,7 @@ export function SessionsModule() {
             }}
           >
             <Download className="h-3.5 w-3.5" />
-            <span>写回本地</span>
+            <span>{t("sessions.materialize")}</span>
           </ActionButton>
 
           <ActionButton
@@ -384,7 +411,7 @@ export function SessionsModule() {
             }}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>模型提炼</span>
+            <span>{t("sessions.refine")}</span>
           </ActionButton>
 
           {session.forkConflictId && (
@@ -394,7 +421,7 @@ export function SessionsModule() {
               className="text-[var(--loom-warn)]"
             >
               <GitFork className="h-3.5 w-3.5" />
-              <span>处理分叉</span>
+              <span>{t("sessions.viewFork")}</span>
             </ActionButton>
           )}
 
@@ -402,7 +429,7 @@ export function SessionsModule() {
             <div className="relative">
               <ActionButton
                 variant="ghost"
-                aria-label="更多操作"
+                aria-label={locale === "zh-CN" ? "更多操作" : "More actions"}
                 onClick={() => setMoreMenuOpen((prev) => !prev)}
               >
                 <MoreHorizontal className="h-4 w-4" />
@@ -416,13 +443,16 @@ export function SessionsModule() {
                         setMoreMenuOpen(false);
                         pushToast({
                           tone: "info",
-                          title: `已提交 ${session.workspaceName} 本机续接`
+                          title:
+                            locale === "zh-CN"
+                              ? `已提交 ${session.workspaceName} 本机续接`
+                              : `Queued local resume for ${session.workspaceName}`
                         });
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
                       <Play className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
-                      <span>本机继续</span>
+                      <span>{locale === "zh-CN" ? "本机继续" : "Resume Locally"}</span>
                     </button>
                   )}
                   {session.latestSnapshotId && (
@@ -435,7 +465,7 @@ export function SessionsModule() {
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
-                      <span>恢复快照</span>
+                      <span>{locale === "zh-CN" ? "恢复快照" : "Restore Snapshot"}</span>
                     </button>
                   )}
                 </div>
@@ -446,7 +476,9 @@ export function SessionsModule() {
 
         <div className="space-y-5 border-t border-[var(--loom-border)] pt-6">
           <div>
-            <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">当前进展</h3>
+            <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+              {t("sessions.summary")}
+            </h3>
             <p className="mt-2 text-[14px] leading-relaxed text-[var(--loom-text)]">
               {session.summary}
             </p>
@@ -459,7 +491,9 @@ export function SessionsModule() {
 
           {handoffData && handoffData.jsonPayload.highlights.length > 0 && (
             <div>
-              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">关键要点</h3>
+              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("sessions.highlights")}
+              </h3>
               <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
                 {handoffData.jsonPayload.highlights.map((item) => (
                   <li key={item} className="flex items-start gap-2.5">
@@ -473,7 +507,9 @@ export function SessionsModule() {
 
           {handoffData && handoffData.jsonPayload.openTasks.length > 0 && (
             <div>
-              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">待继续事项</h3>
+              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("sessions.openTasks")}
+              </h3>
               <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
                 {handoffData.jsonPayload.openTasks.map((task) => (
                   <li key={task} className="flex items-start gap-2.5">
@@ -498,14 +534,14 @@ export function SessionsModule() {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
         <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">会话</h1>
+          <h1 className="text-[18px] font-semibold tracking-tight">{t("sessions.title")}</h1>
           <SegmentedControl
             size="sm"
             value={viewMode}
             onChange={setViewMode}
             options={[
-              { value: "list", label: "会话列表" },
-              { value: "timeline", label: "每日进度" }
+              { value: "list", label: t("sessions.tabList") },
+              { value: "timeline", label: t("sessions.tabTimeline") }
             ]}
           />
         </div>
@@ -517,7 +553,7 @@ export function SessionsModule() {
             className="hidden cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)] sm:inline-flex"
           >
             <span className="h-2 w-2 rounded-full bg-[var(--loom-success)]" />
-            <span>{overview?.onlineDevices ?? 0} 台在线</span>
+            <span>{t("sessions.onlineCount", { count: overview?.onlineDevices ?? 0 })}</span>
           </button>
 
           <ActionButton
@@ -527,7 +563,7 @@ export function SessionsModule() {
             onClick={() => void handleSyncNow()}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
-            <span>{syncNowMutation.isPending ? "同步中" : "同步"}</span>
+            <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
           </ActionButton>
         </div>
       </div>
@@ -543,18 +579,18 @@ export function SessionsModule() {
                   type="search"
                   value={globalQuery}
                   onChange={(e) => setGlobalQuery(e.target.value)}
-                  placeholder="搜索会话..."
+                  placeholder={t("sessions.searchPlaceholder")}
                   className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-3 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
                 />
               </div>
 
               <select
-                aria-label="筛选设备"
+                aria-label={t("sessions.filterDeviceAria")}
                 value={deviceFilter}
                 onChange={(e) => setDeviceFilter(e.target.value)}
                 className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
               >
-                <option value="all">全部设备</option>
+                <option value="all">{t("sessions.filterAllDevices")}</option>
                 {deviceOptions.map(([id, name]) => (
                   <option key={id} value={id}>
                     {name}
@@ -563,12 +599,12 @@ export function SessionsModule() {
               </select>
 
               <select
-                aria-label="筛选 Agent"
+                aria-label={t("sessions.filterAgentAria")}
                 value={adapterFilter}
                 onChange={(e) => setAdapterFilter(e.target.value)}
                 className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
               >
-                <option value="all">全部 Agent</option>
+                <option value="all">{t("sessions.filterAllAgents")}</option>
                 {adapterOptions.map(([id, label]) => (
                   <option key={id} value={id}>
                     {label}
@@ -581,7 +617,9 @@ export function SessionsModule() {
               <div className="flex items-center gap-3 text-xs">
                 {pendingQueue.length > 0 && (
                   <span className="text-[var(--loom-text-muted)]">
-                    {pendingQueue.length} 个会话待生效
+                    {locale === "zh-CN"
+                      ? `${pendingQueue.length} 个会话待生效`
+                      : `${pendingQueue.length} queued`}
                   </span>
                 )}
                 {openForks > 0 && (
@@ -591,7 +629,11 @@ export function SessionsModule() {
                     className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--loom-warn)] hover:underline"
                   >
                     <span className="h-1.5 w-1.5 rounded-full bg-[var(--loom-warn)]" />
-                    <span>{openForks} 处分叉待处理</span>
+                    <span>
+                      {locale === "zh-CN"
+                        ? `${openForks} 处分叉待处理`
+                        : `${openForks} fork(s) to resolve`}
+                    </span>
                   </button>
                 )}
               </div>
@@ -602,7 +644,7 @@ export function SessionsModule() {
             <div className="flex flex-1 items-center justify-center px-6">
               {hasActiveFilter ? (
                 <EmptyState
-                  message="没有符合筛选条件的会话"
+                  message={t("sessions.noMatches")}
                   action={
                     <ActionButton
                       variant="secondary"
@@ -612,14 +654,14 @@ export function SessionsModule() {
                         setAdapterFilter("all");
                       }}
                     >
-                      <span>清除筛选</span>
+                      <span>{t("sessions.clearFilters")}</span>
                     </ActionButton>
                   }
                 />
               ) : (
                 <div className="w-full max-w-md space-y-5 py-12">
                   <div className="text-center text-[15px] font-medium text-[var(--loom-text)]">
-                    还没有同步的会话
+                    {t("sessions.emptyTitle")}
                   </div>
                   <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -628,7 +670,7 @@ export function SessionsModule() {
                           1
                         </span>
                         <span className="text-[13.5px] text-[var(--loom-text)]">
-                          添加要同步的 Agent
+                          {t("sessions.stepAddAgent")}
                         </span>
                       </div>
                       <ActionButton
@@ -636,7 +678,7 @@ export function SessionsModule() {
                         variant="primary"
                         onClick={() => openSourcesTab("agents")}
                       >
-                        <span>去添加</span>
+                        <span>{t("sessions.stepAddAgentBtn")}</span>
                       </ActionButton>
                     </div>
                     <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -645,7 +687,7 @@ export function SessionsModule() {
                           2
                         </span>
                         <span className="text-[13.5px] text-[var(--loom-text)]">
-                          连接局域网里的另一台设备
+                          {t("sessions.stepConnectPeer")}
                         </span>
                       </div>
                       <ActionButton
@@ -653,14 +695,14 @@ export function SessionsModule() {
                         variant="secondary"
                         onClick={() => openDevicesTab("peers")}
                       >
-                        <span>去连接</span>
+                        <span>{t("sessions.stepConnectPeerBtn")}</span>
                       </ActionButton>
                     </div>
                   </div>
                   {nearbyPeers.length > 0 && (
                     <div className="space-y-2">
                       <div className="text-center text-xs text-[var(--loom-text-muted)]">
-                        已在同一 Wi-Fi 自动发现附近设备
+                        {t("sessions.nearbyFound")}
                       </div>
                       <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                         {nearbyPeers.map((item) => (
@@ -682,7 +724,7 @@ export function SessionsModule() {
                               disabled={addPeerMutation.isPending || syncNowMutation.isPending}
                               onClick={() => void handleQuickConnectPeer(item)}
                             >
-                              <span>一键连接</span>
+                              <span>{t("sessions.quickConnect")}</span>
                             </ActionButton>
                           </div>
                         ))}
@@ -697,7 +739,7 @@ export function SessionsModule() {
               <div className="loom-scrollbar w-full shrink-0 overflow-y-auto lg:w-[340px] lg:border-r lg:border-[var(--loom-border)] xl:w-[380px]">
                 {visibleSessions.map((session) => {
                   const active = selectedSession?.id === session.id;
-                  const status = sessionStatusMeta(session.status);
+                  const status = sessionStatusMeta(session.status, locale);
                   return (
                     <button
                       key={session.id}
@@ -737,7 +779,13 @@ export function SessionsModule() {
                 {selectedSession ? (
                   <div className="max-w-3xl px-8 py-7">{renderSessionDetail(selectedSession)}</div>
                 ) : (
-                  <EmptyState message="选择一个会话查看详情" />
+                  <EmptyState
+                    message={
+                      locale === "zh-CN"
+                        ? "选择一个会话查看详情"
+                        : "Select a session to view details"
+                    }
+                  />
                 )}
               </div>
             </div>
@@ -752,19 +800,19 @@ export function SessionsModule() {
                 value={dayFilter}
                 onChange={setDayFilter}
                 options={[
-                  { value: "all", label: "全部" },
-                  { value: "today", label: "今天" },
-                  { value: "yesterday", label: "昨天" }
+                  { value: "all", label: locale === "zh-CN" ? "全部" : "All" },
+                  { value: "today", label: locale === "zh-CN" ? "今天" : "Today" },
+                  { value: "yesterday", label: locale === "zh-CN" ? "昨天" : "Yesterday" }
                 ]}
               />
 
               <select
-                aria-label="筛选项目"
+                aria-label={locale === "zh-CN" ? "筛选项目" : "Filter by workspace"}
                 value={workspaceFilter}
                 onChange={(e) => setWorkspaceFilter(e.target.value)}
                 className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
               >
-                <option value="all">全部项目</option>
+                <option value="all">{locale === "zh-CN" ? "全部项目" : "All workspaces"}</option>
                 {(workspacesData?.workspaces ?? []).map((ws) => (
                   <option key={ws.id} value={ws.id}>
                     {ws.name}
@@ -774,7 +822,7 @@ export function SessionsModule() {
             </div>
 
             {timelineGroups.length === 0 ? (
-              <EmptyState message="暂无进度记录" />
+              <EmptyState message={t("sessions.noTimeline")} />
             ) : (
               <div className="space-y-8">
                 {timelineGroups.map((group) => (
@@ -798,7 +846,7 @@ export function SessionsModule() {
                               <span>·</span>
                               <span>{entry.agentLabel}</span>
                               <span>·</span>
-                              <span>{entry.turnCount} 轮</span>
+                              <span>{t("sessions.turns", { count: entry.turnCount })}</span>
                             </div>
                             <p className="text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
                               {entry.summary}
@@ -818,7 +866,10 @@ export function SessionsModule() {
       <div className="lg:hidden">
         <ModalDialog
           open={mobileDetailOpen && Boolean(selectedSession)}
-          title={selectedSession?.workspaceName ?? "会话详情"}
+          title={
+            selectedSession?.workspaceName ??
+            (locale === "zh-CN" ? "会话详情" : "Session Details")
+          }
           onClose={() => setMobileDetailOpen(false)}
         >
           {selectedSession && renderSessionDetail(selectedSession)}
@@ -827,7 +878,7 @@ export function SessionsModule() {
 
       <ModalDialog
         open={fullRecordOpen && Boolean(selectedSession)}
-        title={selectedSession?.title ?? "完整记录"}
+        title={selectedSession?.title ?? t("sessions.fullRecordTitle")}
         onClose={() => setFullRecordOpen(false)}
         maxWidthClass="max-w-3xl"
       >
@@ -839,21 +890,23 @@ export function SessionsModule() {
                 value={handoffFormat}
                 onChange={setHandoffFormat}
                 options={[
-                  { value: "markdown", label: "文本" },
+                  { value: "markdown", label: locale === "zh-CN" ? "文本" : "Text" },
                   { value: "json", label: "JSON" }
                 ]}
               />
               <div className="flex items-center gap-2">
                 <CopyActionButton
                   text={handoffData.mcpResourceUri}
-                  label="复制资源地址"
+                  label={t("sessions.copyResourceUri")}
+                  copiedLabel={t("common.copied")}
                   variant="ghost"
                   size="sm"
                 />
                 <CopyActionButton
                   variant="primary"
                   size="sm"
-                  label="复制全部"
+                  label={t("sessions.copyAll")}
+                  copiedLabel={t("common.copied")}
                   text={
                     handoffFormat === "markdown"
                       ? handoffData.markdown
@@ -862,7 +915,7 @@ export function SessionsModule() {
                   onCopied={() =>
                     pushToast({
                       tone: "success",
-                      title: "已复制到剪贴板"
+                      title: t("sessions.copiedClipboard")
                     })
                   }
                 />
@@ -880,20 +933,23 @@ export function SessionsModule() {
 
       <ModalDialog
         open={materializeOpen && Boolean(selectedSession)}
-        title="写回本地 JSONL"
+        title={t("sessions.materializeTitle")}
         onClose={() => setMaterializeOpen(false)}
       >
         <div className="space-y-4">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-              目标目录（留空则写入默认工作区 .agentloom/handoffs）
-            </label>
+            <div className="flex items-center gap-1.5">
+              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("sessions.materializeTargetDir")}
+              </label>
+              <InfoTooltip text={t("sessions.materializeTargetDirTip")} />
+            </div>
             <div className="flex items-center gap-2">
               <input
                 type="text"
                 value={matTargetDir}
                 onChange={(e) => setMatTargetDir(e.target.value)}
-                placeholder="选择或输入本地 Agent 会话目录或项目目录"
+                placeholder={t("sessions.materializeTargetPlaceholder")}
                 className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
               />
               {canPickDir && (
@@ -901,14 +957,14 @@ export function SessionsModule() {
                   size="sm"
                   variant="secondary"
                   onClick={async () => {
-                    const dir = await pickNativeDirectory("选择写回目标目录");
+                    const dir = await pickNativeDirectory(t("sessions.materializeTargetDir"));
                     if (dir) {
                       setMatTargetDir(dir);
                     }
                   }}
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  <span>选择</span>
+                  <span>{t("common.choose")}</span>
                 </ActionButton>
               )}
             </div>
@@ -916,22 +972,25 @@ export function SessionsModule() {
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-              文件名（可选，默认自动生成）
+              {t("sessions.materializeFilename")}
             </label>
             <input
               type="text"
               value={matFilename}
               onChange={(e) => setMatFilename(e.target.value)}
-              placeholder="agentloom-handoff.jsonl"
+              placeholder={t("sessions.materializeFilenamePlaceholder")}
               className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
             />
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-                来源路径前缀（可选跨系统改写）
-              </label>
+              <div className="flex min-h-4 items-center gap-1.5">
+                <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+                  {t("sessions.materializeFromPrefix")}
+                </label>
+                <InfoTooltip text={t("sessions.materializePathTip")} />
+              </div>
               <input
                 type="text"
                 value={matRewriteFrom}
@@ -941,9 +1000,11 @@ export function SessionsModule() {
               />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-                替换为本机路径前缀
-              </label>
+              <div className="flex min-h-4 items-center">
+                <label className="text-xs font-medium text-[var(--loom-text-muted)]">
+                  {t("sessions.materializeToPrefix")}
+                </label>
+              </div>
               <input
                 type="text"
                 value={matRewriteTo}
@@ -956,7 +1017,7 @@ export function SessionsModule() {
 
           <div className="flex items-center justify-end gap-2">
             <ActionButton variant="ghost" onClick={() => setMaterializeOpen(false)}>
-              <span>取消</span>
+              <span>{t("common.cancel")}</span>
             </ActionButton>
             <ActionButton
               variant="primary"
@@ -964,14 +1025,19 @@ export function SessionsModule() {
               onClick={() => void handleRunMaterialize()}
             >
               <Download className="h-3.5 w-3.5" />
-              <span>{materializeMutation.isPending ? "写回中..." : "写回并自动备份快照"}</span>
+              <span>
+                {materializeMutation.isPending
+                  ? t("sessions.materializeSubmitting")
+                  : t("sessions.materializeSubmit")}
+              </span>
             </ActionButton>
           </div>
 
           {matWrittenPath && (
             <div className="rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 text-xs text-[var(--loom-text-secondary)]">
-              已写入：<code className="font-mono text-[var(--loom-text)]">{matWrittenPath}</code>
-              ，可在「设置 → 快照与恢复」一键还原。
+              {t("sessions.materializeWrittenPrefix")}
+              <code className="font-mono text-[var(--loom-text)]">{matWrittenPath}</code>
+              {t("sessions.materializeWrittenSuffix")}
             </div>
           )}
         </div>
@@ -979,14 +1045,14 @@ export function SessionsModule() {
 
       <ModalDialog
         open={refineOpen && Boolean(selectedSession)}
-        title="模型提炼"
+        title={t("sessions.refineTitle")}
         onClose={() => setRefineOpen(false)}
       >
         {handoffData && (
           <div className="space-y-4 text-[13px]">
             {!settings?.refiner.enabled && (
               <div className="flex items-center justify-between rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5 text-xs text-[var(--loom-text-secondary)]">
-                <span>摘要模型当前未开启，将使用本地摘要展示</span>
+                <span>{t("sessions.refineDisabledNotice")}</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -995,14 +1061,19 @@ export function SessionsModule() {
                   }}
                   className="cursor-pointer font-medium text-[var(--loom-accent-text)] hover:underline"
                 >
-                  前往开启
+                  {t("sessions.refineGoSettings")}
                 </button>
               </div>
             )}
 
-            <pre className="max-h-40 overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-xs whitespace-pre-wrap text-[var(--loom-text-secondary)]">
-              {handoffData.outboundProjectionPreview}
-            </pre>
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("sessions.refinePreviewLabel")}
+              </div>
+              <pre className="max-h-40 overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-xs whitespace-pre-wrap text-[var(--loom-text-secondary)]">
+                {handoffData.outboundProjectionPreview}
+              </pre>
+            </div>
 
             <label className="flex cursor-pointer items-center gap-2.5 text-[13px] text-[var(--loom-text-secondary)]">
               <input
@@ -1011,19 +1082,21 @@ export function SessionsModule() {
                 onChange={(e) => setApproveOutbound(e.target.checked)}
                 className="accent-[var(--loom-accent)]"
               />
-              <span>确认以上内容无敏感信息</span>
+              <span>{t("sessions.refineConfirm")}</span>
             </label>
 
             <div className="flex justify-end gap-2">
               <ActionButton variant="ghost" onClick={() => setRefineOpen(false)}>
-                <span>取消</span>
+                <span>{t("common.cancel")}</span>
               </ActionButton>
               <ActionButton
                 variant="primary"
                 disabled={!approveOutbound || refineMutation.isPending}
                 onClick={() => void handleRunRefine()}
               >
-                <span>{refineMutation.isPending ? "生成中..." : "开始提炼"}</span>
+                <span>
+                  {refineMutation.isPending ? t("sessions.refineRunning") : t("sessions.refineRun")}
+                </span>
               </ActionButton>
             </div>
 
@@ -1047,27 +1120,37 @@ export function SessionsModule() {
 
       <ModalDialog
         open={rollbackOpen && Boolean(selectedSession)}
-        title="恢复快照"
+        title={locale === "zh-CN" ? "恢复快照" : "Restore Snapshot"}
         onClose={() => setRollbackOpen(false)}
         maxWidthClass="max-w-md"
       >
         {selectedSession && (
           <div className="space-y-5 text-[13.5px]">
             <p className="text-[var(--loom-text-secondary)]">
-              将 <strong>{selectedSession.workspaceName}</strong> 恢复到快照{" "}
-              <span className="font-mono text-xs">{selectedSession.latestSnapshotId}</span>
-              ，恢复前会自动备份当前状态。
+              {locale === "zh-CN" ? (
+                <>
+                  将 <strong>{selectedSession.workspaceName}</strong> 恢复到快照{" "}
+                  <span className="font-mono text-xs">{selectedSession.latestSnapshotId}</span>
+                  ，恢复前会自动备份当前状态。
+                </>
+              ) : (
+                <>
+                  Restore <strong>{selectedSession.workspaceName}</strong> to snapshot{" "}
+                  <span className="font-mono text-xs">{selectedSession.latestSnapshotId}</span>.
+                  A backup snapshot of the current state is saved first.
+                </>
+              )}
             </p>
             <div className="flex justify-end gap-2">
               <ActionButton variant="ghost" onClick={() => setRollbackOpen(false)}>
-                <span>取消</span>
+                <span>{t("common.cancel")}</span>
               </ActionButton>
               <ActionButton
                 variant="danger"
                 disabled={restoreMutation.isPending}
                 onClick={() => void handleConfirmRollback()}
               >
-                <span>确认恢复</span>
+                <span>{locale === "zh-CN" ? "确认恢复" : "Confirm Restore"}</span>
               </ActionButton>
             </div>
           </div>

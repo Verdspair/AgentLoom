@@ -14,6 +14,7 @@ import {
   ActionButton,
   CopyActionButton,
   EmptyState,
+  InfoTooltip,
   ModalDialog,
   SegmentedControl,
   StatusDot
@@ -34,6 +35,7 @@ import {
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
 import { formatBytes, formatRelativeIso } from "../lib/format";
+import { useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import {
   AI_COLLAB_ADAPTER_PROMPT,
@@ -59,52 +61,85 @@ import type {
 type AgentAddMode = "auto" | "ai" | "yaml";
 type EditorView = "yaml" | "form";
 
-function findingKindLabel(kind: InspectFinding["kind"]): string {
+function findingKindLabel(kind: InspectFinding["kind"], locale: ResolvedLocale): string {
   switch (kind) {
     case "textLog":
-      return "会话日志";
+      return locale === "en" ? "Session Logs" : "会话日志";
     case "sqliteSlice":
-      return "数据库记录";
+      return locale === "en" ? "SQLite Database" : "数据库记录";
     case "workspaceAssets":
-      return "项目文件";
+      return locale === "en" ? "Workspace Files" : "项目文件";
     default:
-      return "其他数据";
+      return locale === "en" ? "Other Data" : "其他数据";
   }
 }
 
-function platformText(platform: string): string {
+function platformText(platform: string, t: (key: MessageKey) => string): string {
   switch (platform) {
     case "macos":
-      return "macOS";
+      return t("platform.macos");
     case "windows":
-      return "Windows";
+      return t("platform.windows");
     case "linux":
-      return "Linux";
+      return t("platform.linux");
     case "wsl2":
       return "WSL2";
     case "android-apk":
-      return "Android";
+    case "android":
+      return t("platform.android");
     case "android-termux":
       return "Termux";
+    case "ios":
+      return t("platform.ios");
+    case "unknown":
+      return t("platform.unknown");
     default:
       return platform;
   }
 }
 
-function envStatusMeta(status: string): { label: string; tone: "success" | "warn" | "neutral" } {
+function envStatusMeta(
+  status: string,
+  locale: ResolvedLocale
+): { label: string; tone: "success" | "warn" | "neutral" } {
   if (status === "matched") {
-    return { label: "一致", tone: "success" };
+    return { label: locale === "en" ? "Matched" : "一致", tone: "success" };
   }
   if (status === "drifted") {
-    return { label: "有差异", tone: "warn" };
+    return { label: locale === "en" ? "Drifted" : "有差异", tone: "warn" };
   }
   if (status === "missing") {
-    return { label: "未安装", tone: "warn" };
+    return { label: locale === "en" ? "Missing" : "未安装", tone: "warn" };
   }
-  return { label: "可选", tone: "neutral" };
+  return { label: locale === "en" ? "Optional" : "可选", tone: "neutral" };
+}
+
+function formatRelativeTime(iso: string, locale: ResolvedLocale): string {
+  if (locale === "zh-CN") {
+    return formatRelativeIso(iso);
+  }
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) {
+    return iso;
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 60) {
+    return `${diffSec}s ago`;
+  }
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) {
+    return `${diffMin}m ago`;
+  }
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) {
+    return `${diffHours}h ago`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
 }
 
 export function SourcesModule() {
+  const { locale, t } = useI18n();
   const pushToast = useConsoleStore((s) => s.pushToast);
   const initialTab = useConsoleStore((s) => s.sourcesInitialTab);
 
@@ -159,6 +194,15 @@ export function SourcesModule() {
   const workspaces = workspacesData?.workspaces ?? [];
   const globalAssets = workspacesData?.globalAssets ?? [];
 
+  const aiCollabPrompt =
+    locale === "en"
+      ? [
+          "Please generate an AgentLoom adapter configuration (YAML) for my local agent data directory.",
+          "Use loom mcp to inspect the directory structure and fields first, keep only session logs or chat tables, and skip credentials, cookies, tokens, and active -wal/-shm files.",
+          "Output only the ready-to-use YAML so I can paste and save it in AgentLoom."
+        ].join("\n")
+      : AI_COLLAB_ADAPTER_PROMPT;
+
   const handleYamlEdit = (nextYaml: string) => {
     setEditorYaml(nextYaml);
     setEditorDryRun(null);
@@ -185,8 +229,13 @@ export function SourcesModule() {
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "扫描失败",
-        detail: err instanceof Error ? err.message : "请确认目录路径有效"
+        title: locale === "en" ? "Scan failed" : "扫描失败",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "en"
+              ? "Verify the directory path is valid"
+              : "请确认目录路径有效"
       });
     }
   };
@@ -204,13 +253,18 @@ export function SourcesModule() {
       setInspectResult(null);
       pushToast({
         tone: "success",
-        title: `已添加 ${saved.adapterId}`
+        title: t("sources.savedToast", { id: saved.adapterId })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "保存失败",
-        detail: err instanceof Error ? err.message : "配置校验未通过"
+        title: t("settings.saveFailed"),
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "en"
+              ? "Validation failed"
+              : "配置校验未通过"
       });
     }
   };
@@ -242,13 +296,18 @@ export function SourcesModule() {
       setAddingAgent(false);
       pushToast({
         tone: "success",
-        title: `已保存 ${saved.adapterId}`
+        title: t("sources.savedToast", { id: saved.adapterId })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "保存失败",
-        detail: err instanceof Error ? err.message : "请修复配置错误"
+        title: t("settings.saveFailed"),
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "en"
+              ? "Fix configuration errors first"
+              : "请修复配置错误"
       });
     }
   };
@@ -257,7 +316,7 @@ export function SourcesModule() {
     await deleteAdapterMutation.mutateAsync(id);
     pushToast({
       tone: "info",
-      title: `已删除 ${id}`
+      title: t("sources.deletedToast", { id })
     });
   };
 
@@ -270,7 +329,7 @@ export function SourcesModule() {
     setEditingMappingKey(null);
     pushToast({
       tone: "success",
-      title: "已更新项目路径"
+      title: locale === "en" ? "Workspace path updated" : "已更新项目路径"
     });
   };
 
@@ -278,19 +337,22 @@ export function SourcesModule() {
     try {
       await updateSyncModeMutation.mutateAsync({ workspaceId, syncMode });
       const labels: Record<WorkspaceSyncMode, string> = {
-        history_only: "仅会话",
-        diff_aware: "含差异提示",
-        local_prepare: "含本机准备"
+        history_only: t("sources.modeHistoryOnly"),
+        diff_aware: t("sources.modeDiffAware"),
+        local_prepare: t("sources.modeLocalPrepare")
       };
       pushToast({
         tone: "success",
-        title: `${workspaceId} 已设为「${labels[syncMode]}」`
+        title:
+          locale === "en"
+            ? `${workspaceId}: ${labels[syncMode]}`
+            : `${workspaceId} 已设为「${labels[syncMode]}」`
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "切换失败",
-        detail: err instanceof Error ? err.message : "请重试"
+        title: locale === "en" ? "Update failed" : "切换失败",
+        detail: err instanceof Error ? err.message : t("common.retry")
       });
     }
   };
@@ -304,8 +366,13 @@ export function SourcesModule() {
     } catch (err) {
       pushToast({
         tone: "warn",
-        title: "无法读取环境差异",
-        detail: err instanceof Error ? err.message : "请先配置本机路径"
+        title: locale === "en" ? "Failed to load environment diff" : "无法读取环境差异",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "en"
+              ? "Configure a local workspace path first"
+              : "请先配置本机路径"
       });
     }
   };
@@ -315,7 +382,7 @@ export function SourcesModule() {
     setEnvLogs((prev) => ({ ...prev, [`${workspaceId}:${envId}`]: res.logs }));
     pushToast({
       tone: "success",
-      title: `${toolchain} 准备完成`
+      title: locale === "en" ? `${toolchain} ready` : `${toolchain} 准备完成`
     });
   };
 
@@ -326,7 +393,7 @@ export function SourcesModule() {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
         <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">接入</h1>
+          <h1 className="text-[18px] font-semibold tracking-tight">{t("sources.title")}</h1>
           <SegmentedControl
             size="sm"
             value={activeTab}
@@ -337,9 +404,9 @@ export function SourcesModule() {
               }
             }}
             options={[
-              { value: "agents", label: "Agent" },
-              { value: "projects", label: "项目" },
-              { value: "skills", label: "通用技能" }
+              { value: "agents", label: t("sources.tabAgents") },
+              { value: "projects", label: t("sources.tabProjects") },
+              { value: "skills", label: t("sources.tabSkills") }
             ]}
           />
         </div>
@@ -354,14 +421,14 @@ export function SourcesModule() {
             }}
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>添加</span>
+            <span>{t("sources.addAgent")}</span>
           </ActionButton>
         )}
 
         {activeTab === "agents" && addingAgent && (
           <ActionButton variant="ghost" size="sm" onClick={() => setAddingAgent(false)}>
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>返回列表</span>
+            <span>{t("sources.backToList")}</span>
           </ActionButton>
         )}
       </div>
@@ -371,7 +438,7 @@ export function SourcesModule() {
           <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
             {adapters.length === 0 ? (
               <EmptyState
-                message="还没有添加 Agent"
+                message={t("sources.emptyAgents")}
                 action={
                   <ActionButton
                     variant="primary"
@@ -381,7 +448,7 @@ export function SourcesModule() {
                     }}
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>添加 Agent</span>
+                    <span>{t("sources.addAgent")}</span>
                   </ActionButton>
                 }
               />
@@ -400,7 +467,10 @@ export function SourcesModule() {
                         </span>
                       </div>
                       <div className="mt-1 pl-4 text-xs text-[var(--loom-text-muted)]">
-                        {item.sourceCount} 个数据来源 · 更新于 {formatRelativeIso(item.updatedAt)}
+                        {t("sources.sourceCountMeta", {
+                          count: item.sourceCount,
+                          time: formatRelativeTime(item.updatedAt, locale)
+                        })}
                       </div>
                     </div>
 
@@ -415,12 +485,12 @@ export function SourcesModule() {
                           setAddingAgent(true);
                         }}
                       >
-                        <span>编辑</span>
+                        <span>{t("common.edit")}</span>
                       </ActionButton>
                       <ActionButton
                         size="sm"
                         variant="ghost"
-                        aria-label={`删除 ${item.id}`}
+                        aria-label={`${t("common.delete")} ${item.id}`}
                         onClick={() => void handleDeleteAdapter(item.id)}
                       >
                         <Trash2 className="h-3.5 w-3.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-danger)]" />
@@ -433,8 +503,9 @@ export function SourcesModule() {
 
             {sharedTemplates.length > 0 && (
               <div className="space-y-2.5">
-                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  从已连设备一键复用规则（{sharedTemplates.length}）
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+                  <span>{t("sources.sharedTitle", { count: sharedTemplates.length })}</span>
+                  <InfoTooltip text={t("sources.sharedTip")} />
                 </div>
                 <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                   {sharedTemplates.map((tpl) => (
@@ -447,7 +518,10 @@ export function SourcesModule() {
                           {tpl.id}
                         </div>
                         <div className="mt-0.5 text-xs text-[var(--loom-text-muted)]">
-                          来自 {tpl.fromPeerName} · {tpl.sourceCount} 个数据来源（不含私密路径）
+                          {t("sources.sharedMeta", {
+                            peer: tpl.fromPeerName,
+                            count: tpl.sourceCount
+                          })}
                         </div>
                       </div>
                       <ActionButton
@@ -460,12 +534,12 @@ export function SourcesModule() {
                           setAddingAgent(true);
                           pushToast({
                             tone: "info",
-                            title: `已导入 ${tpl.id} 规则`,
-                            detail: "填一下本机对应目录即可保存启用"
+                            title: t("sources.reusedToastTitle", { id: tpl.id }),
+                            detail: t("sources.reusedToastDetail")
                           });
                         }}
                       >
-                        <span>一键复用</span>
+                        <span>{t("sources.reuseBtn")}</span>
                       </ActionButton>
                     </div>
                   ))}
@@ -481,9 +555,9 @@ export function SourcesModule() {
               value={addMode}
               onChange={setAddMode}
               options={[
-                { value: "auto", label: "自动识别" },
-                { value: "ai", label: "让 Agent 帮配" },
-                { value: "yaml", label: "YAML" }
+                { value: "auto", label: t("sources.modeAuto") },
+                { value: "ai", label: t("sources.modeAi") },
+                { value: "yaml", label: t("sources.modeYaml") }
               ]}
             />
 
@@ -494,21 +568,21 @@ export function SourcesModule() {
                     type="text"
                     value={inspectPath}
                     onChange={(e) => setInspectPath(e.target.value)}
-                    placeholder="选择或输入 Agent 数据目录路径"
+                    placeholder={t("sources.inspectPlaceholder")}
                     className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
                   {canPickDir && (
                     <ActionButton
                       variant="secondary"
                       onClick={async () => {
-                        const dir = await pickNativeDirectory("选择 Agent 数据目录");
+                        const dir = await pickNativeDirectory(t("common.chooseFolder"));
                         if (dir) {
                           setInspectPath(dir);
                         }
                       }}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
-                      <span>选择文件夹</span>
+                      <span>{t("common.chooseFolder")}</span>
                     </ActionButton>
                   )}
                   <ActionButton
@@ -517,7 +591,9 @@ export function SourcesModule() {
                     onClick={() => void handleRunInspect()}
                   >
                     <FolderSearch className="h-3.5 w-3.5" />
-                    <span>{inspectMutation.isPending ? "扫描中..." : "扫描"}</span>
+                    <span>
+                      {inspectMutation.isPending ? t("sources.scanning") : t("sources.scan")}
+                    </span>
                   </ActionButton>
                 </div>
 
@@ -547,7 +623,7 @@ export function SourcesModule() {
                             />
                             <div className="min-w-0 flex-1">
                               <div className="text-[13.5px] font-medium text-[var(--loom-text)]">
-                                {findingKindLabel(finding.kind)}
+                                {findingKindLabel(finding.kind, locale)}
                               </div>
                               <div className="mt-1 space-y-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
                                 {finding.safeSelectors.map((sel) => (
@@ -561,9 +637,20 @@ export function SourcesModule() {
                     </div>
 
                     {inspectResult.deniedCategories.length > 0 && (
-                      <p className="text-xs text-[var(--loom-text-muted)]">
-                        已自动跳过 {inspectResult.deniedCategories.length} 类敏感或锁定文件（如登录凭据与活跃数据库锁）
-                      </p>
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--loom-text-muted)]">
+                        <span>
+                          {locale === "en"
+                            ? `Skipped ${inspectResult.deniedCategories.length} sensitive or locked categories`
+                            : `已自动跳过 ${inspectResult.deniedCategories.length} 类敏感或锁定文件`}
+                        </span>
+                        <InfoTooltip
+                          text={
+                            locale === "en"
+                              ? "Login credentials, tokens, cookies, and active SQLite -wal/-shm locks are excluded automatically."
+                              : "自动排除登录凭据、Token、Cookie 与活跃的 SQLite -wal/-shm 锁文件。"
+                          }
+                        />
+                      </div>
                     )}
 
                     <div className="flex items-center justify-end gap-2">
@@ -575,7 +662,7 @@ export function SourcesModule() {
                           setAddMode("yaml");
                         }}
                       >
-                        <span>源码微调</span>
+                        <span>{locale === "en" ? "Edit YAML" : "源码微调"}</span>
                       </ActionButton>
                       <ActionButton
                         variant="primary"
@@ -583,7 +670,11 @@ export function SourcesModule() {
                         onClick={() => void handleWizardSave()}
                       >
                         <Save className="h-3.5 w-3.5" />
-                        <span>{saveAdapterMutation.isPending ? "保存中..." : "保存"}</span>
+                        <span>
+                          {saveAdapterMutation.isPending
+                            ? t("common.saving")
+                            : t("sources.saveSelected")}
+                        </span>
                       </ActionButton>
                     </div>
                   </div>
@@ -593,37 +684,50 @@ export function SourcesModule() {
 
             {addMode === "ai" && (
               <div className="space-y-5">
-                <p className="text-[13.5px] text-[var(--loom-text-secondary)]">
-                  把下面的指令发给你的 Agent，让它帮你生成配置，再粘贴到 YAML 页保存即可。
-                </p>
+                <div className="flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--loom-text)]">
+                  <span>{t("sources.aiPromptTitle")}</span>
+                  <InfoTooltip
+                    text={
+                      locale === "en"
+                        ? "Send this prompt to any AI assistant, then paste the generated YAML in the YAML tab."
+                        : "把下方提示词发给任意 AI 助手生成配置，再切换到 YAML 页粘贴保存。"
+                    }
+                  />
+                </div>
 
                 <pre className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--loom-text)]">
-                  {AI_COLLAB_ADAPTER_PROMPT}
+                  {aiCollabPrompt}
                 </pre>
 
                 <div className="flex flex-wrap items-center gap-2">
                   <CopyActionButton
                     variant="primary"
                     size="md"
-                    label="复制给 Agent"
-                    text={AI_COLLAB_ADAPTER_PROMPT}
-                    onCopied={() => pushToast({ tone: "success", title: "已复制指令" })}
+                    label={t("sources.copyPrompt")}
+                    copiedLabel={t("sources.copiedPrompt")}
+                    text={aiCollabPrompt}
+                    onCopied={() =>
+                      pushToast({ tone: "success", title: t("sources.copiedPrompt") })
+                    }
                   />
                   <ActionButton variant="secondary" onClick={() => setAddMode("yaml")}>
-                    <span>去粘贴 YAML</span>
+                    <span>{locale === "en" ? "Paste YAML" : "去粘贴 YAML"}</span>
                   </ActionButton>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--loom-border)] px-4 py-3 text-[13px]">
                   <div className="flex flex-wrap items-center gap-3">
-                    <span className="text-[var(--loom-text-muted)]">MCP 启动命令</span>
+                    <span className="text-[var(--loom-text-muted)]">
+                      {locale === "en" ? "MCP Command" : "MCP 启动命令"}
+                    </span>
                     <code className="font-mono text-xs text-[var(--loom-text)]">
                       {adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
                     </code>
                   </div>
                   <CopyActionButton
                     text={adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
-                    label="复制"
+                    label={t("common.copy")}
+                    copiedLabel={t("common.copied")}
                     size="sm"
                     variant="ghost"
                   />
@@ -639,8 +743,8 @@ export function SourcesModule() {
                     value={editorView}
                     onChange={setEditorView}
                     options={[
-                      { value: "yaml", label: "YAML 源码" },
-                      { value: "form", label: "表单" }
+                      { value: "yaml", label: t("sources.viewYaml") },
+                      { value: "form", label: t("sources.viewForm") }
                     ]}
                   />
 
@@ -651,7 +755,7 @@ export function SourcesModule() {
                       onClick={() => handleYamlEdit(SAMPLE_EXTERNAL_RECIPE_YAML)}
                     >
                       <FileUp className="h-3.5 w-3.5" />
-                      <span>示例</span>
+                      <span>{locale === "en" ? "Example" : "示例"}</span>
                     </ActionButton>
                     <ActionButton
                       size="sm"
@@ -659,7 +763,7 @@ export function SourcesModule() {
                       disabled={validateMutation.isPending}
                       onClick={() => void handleValidateEditor()}
                     >
-                      <span>校验</span>
+                      <span>{t("sources.validate")}</span>
                     </ActionButton>
                     <ActionButton
                       size="sm"
@@ -667,7 +771,7 @@ export function SourcesModule() {
                       disabled={dryRunMutation.isPending}
                       onClick={() => void handleDryRunEditor()}
                     >
-                      <span>试运行</span>
+                      <span>{t("sources.dryRun")}</span>
                     </ActionButton>
                     <ActionButton
                       size="sm"
@@ -676,7 +780,11 @@ export function SourcesModule() {
                       onClick={() => void handleSaveEditor()}
                     >
                       <Save className="h-3.5 w-3.5" />
-                      <span>{saveAdapterMutation.isPending ? "保存中..." : "保存"}</span>
+                      <span>
+                        {saveAdapterMutation.isPending
+                          ? t("common.saving")
+                          : t("sources.saveApply")}
+                      </span>
                     </ActionButton>
                   </div>
                 </div>
@@ -686,7 +794,7 @@ export function SourcesModule() {
                     type="text"
                     value={editorAgentDataDir}
                     onChange={(e) => setEditorAgentDataDir(e.target.value)}
-                    placeholder="数据目录（可选，留空沿用已有配置）"
+                    placeholder={t("sources.editorDirPlaceholder")}
                     className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
                   {canPickDir && (
@@ -694,14 +802,14 @@ export function SourcesModule() {
                       size="sm"
                       variant="secondary"
                       onClick={async () => {
-                        const dir = await pickNativeDirectory("选择 Agent 数据目录");
+                        const dir = await pickNativeDirectory(t("common.chooseFolder"));
                         if (dir) {
                           setEditorAgentDataDir(dir);
                         }
                       }}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
-                      <span>选择文件夹</span>
+                      <span>{t("common.chooseFolder")}</span>
                     </ActionButton>
                   )}
                 </div>
@@ -717,7 +825,9 @@ export function SourcesModule() {
                   <div className="space-y-4 rounded-xl border border-[var(--loom-border)] p-5 text-[13px]">
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <label className="space-y-1.5">
-                        <span className="text-xs text-[var(--loom-text-muted)]">名称标识</span>
+                        <span className="text-xs text-[var(--loom-text-muted)]">
+                          {locale === "en" ? "Adapter ID" : "名称标识"}
+                        </span>
                         <input
                           value={formState.id}
                           onChange={(e) => handleFormPatch({ id: e.target.value })}
@@ -725,7 +835,9 @@ export function SourcesModule() {
                         />
                       </label>
                       <label className="space-y-1.5">
-                        <span className="text-xs text-[var(--loom-text-muted)]">数据来源类型</span>
+                        <span className="text-xs text-[var(--loom-text-muted)]">
+                          {locale === "en" ? "Source Kind" : "数据来源类型"}
+                        </span>
                         <select
                           value={formState.sourceKind}
                           onChange={(e) =>
@@ -735,9 +847,15 @@ export function SourcesModule() {
                           }
                           className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px]"
                         >
-                          <option value="textLog">会话日志 (JSONL / 文本)</option>
-                          <option value="sqliteSlice">SQLite 数据库</option>
-                          <option value="workspaceAssets">项目文件与规则</option>
+                          <option value="textLog">
+                            {locale === "en" ? "Session Log (JSONL / Text)" : "会话日志 (JSONL / 文本)"}
+                          </option>
+                          <option value="sqliteSlice">
+                            {locale === "en" ? "SQLite Database" : "SQLite 数据库"}
+                          </option>
+                          <option value="workspaceAssets">
+                            {locale === "en" ? "Workspace Files & Rules" : "项目文件与规则"}
+                          </option>
                         </select>
                       </label>
                     </div>
@@ -745,7 +863,9 @@ export function SourcesModule() {
                     {formState.sourceKind === "textLog" && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <label className="space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">文件匹配路径</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "File Glob Pattern" : "文件匹配路径"}
+                          </span>
                           <input
                             value={formState.globPattern}
                             onChange={(e) => handleFormPatch({ globPattern: e.target.value })}
@@ -753,7 +873,9 @@ export function SourcesModule() {
                           />
                         </label>
                         <label className="space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">格式</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Encoding" : "格式"}
+                          </span>
                           <select
                             value={formState.textEncoding}
                             onChange={(e) =>
@@ -764,13 +886,17 @@ export function SourcesModule() {
                             className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px]"
                           >
                             <option value="jsonl">JSONL</option>
-                            <option value="utf8-lines">纯文本逐行</option>
+                            <option value="utf8-lines">
+                              {locale === "en" ? "Plain Text Lines" : "纯文本逐行"}
+                            </option>
                           </select>
                         </label>
                         {formState.textEncoding === "jsonl" && (
                           <>
                             <label className="space-y-1.5">
-                              <span className="text-xs text-[var(--loom-text-muted)]">会话 ID 字段</span>
+                              <span className="text-xs text-[var(--loom-text-muted)]">
+                                {locale === "en" ? "Session ID Pointer" : "会话 ID 字段"}
+                              </span>
                               <input
                                 value={formState.sessionIdPointer}
                                 onChange={(e) =>
@@ -780,7 +906,9 @@ export function SourcesModule() {
                               />
                             </label>
                             <label className="space-y-1.5">
-                              <span className="text-xs text-[var(--loom-text-muted)]">正文内容字段</span>
+                              <span className="text-xs text-[var(--loom-text-muted)]">
+                                {locale === "en" ? "Text Pointer" : "正文内容字段"}
+                              </span>
                               <input
                                 value={formState.textPointer}
                                 onChange={(e) => handleFormPatch({ textPointer: e.target.value })}
@@ -795,7 +923,9 @@ export function SourcesModule() {
                     {formState.sourceKind === "sqliteSlice" && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                         <label className="space-y-1.5 sm:col-span-3">
-                          <span className="text-xs text-[var(--loom-text-muted)]">数据库文件路径</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Database Path" : "数据库文件路径"}
+                          </span>
                           <input
                             value={formState.sqlitePathSegments}
                             onChange={(e) =>
@@ -805,7 +935,9 @@ export function SourcesModule() {
                           />
                         </label>
                         <label className="space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">数据表名</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Table Name" : "数据表名"}
+                          </span>
                           <input
                             value={formState.sqliteTableName}
                             onChange={(e) => handleFormPatch({ sqliteTableName: e.target.value })}
@@ -813,7 +945,9 @@ export function SourcesModule() {
                           />
                         </label>
                         <label className="space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">主键列</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Key Column" : "主键列"}
+                          </span>
                           <input
                             value={formState.sqliteKeyColumn}
                             onChange={(e) => handleFormPatch({ sqliteKeyColumn: e.target.value })}
@@ -821,7 +955,9 @@ export function SourcesModule() {
                           />
                         </label>
                         <label className="space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">正文列</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Text Column" : "正文列"}
+                          </span>
                           <input
                             value={formState.sqliteTextColumn}
                             onChange={(e) => handleFormPatch({ sqliteTextColumn: e.target.value })}
@@ -834,7 +970,9 @@ export function SourcesModule() {
                     {formState.sourceKind === "workspaceAssets" && (
                       <div className="space-y-3">
                         <label className="block space-y-1.5">
-                          <span className="text-xs text-[var(--loom-text-muted)]">包含路径</span>
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en" ? "Include Glob" : "包含路径"}
+                          </span>
                           <input
                             value={formState.workspaceIncludeGlob}
                             onChange={(e) =>
@@ -850,14 +988,20 @@ export function SourcesModule() {
                             onChange={(e) => handleFormPatch({ gitWip: e.target.checked })}
                             className="accent-[var(--loom-accent)]"
                           />
-                          <span>包含未提交的 Git 改动</span>
+                          <span>
+                            {locale === "en"
+                              ? "Include uncommitted Git changes"
+                              : "包含未提交的 Git 改动"}
+                          </span>
                         </label>
                       </div>
                     )}
 
                     <div className="grid grid-cols-1 gap-4 border-t border-[var(--loom-border)] pt-4 sm:grid-cols-3">
                       <label className="space-y-1.5">
-                        <span className="text-xs text-[var(--loom-text-muted)]">单条大小上限 (字节)</span>
+                        <span className="text-xs text-[var(--loom-text-muted)]">
+                          {locale === "en" ? "Max Record Size (bytes)" : "单条大小上限 (字节)"}
+                        </span>
                         <input
                           type="number"
                           min={1024}
@@ -870,7 +1014,9 @@ export function SourcesModule() {
                         />
                       </label>
                       <label className="space-y-1.5">
-                        <span className="text-xs text-[var(--loom-text-muted)]">最多扫描文件数</span>
+                        <span className="text-xs text-[var(--loom-text-muted)]">
+                          {locale === "en" ? "Max Scan Files" : "最多扫描文件数"}
+                        </span>
                         <input
                           type="number"
                           min={1}
@@ -883,7 +1029,9 @@ export function SourcesModule() {
                         />
                       </label>
                       <label className="space-y-1.5">
-                        <span className="text-xs text-[var(--loom-text-muted)]">保留快照份数</span>
+                        <span className="text-xs text-[var(--loom-text-muted)]">
+                          {locale === "en" ? "Rollback Snapshots" : "保留快照份数"}
+                        </span>
                         <input
                           type="number"
                           min={1}
@@ -909,14 +1057,18 @@ export function SourcesModule() {
                       }
                     >
                       {validateRes.valid
-                        ? "校验通过"
-                        : `发现 ${validateRes.issues.length} 处配置问题`}
+                        ? locale === "en"
+                          ? "Validation passed"
+                          : "校验通过"
+                        : locale === "en"
+                          ? `Found ${validateRes.issues.length} issue(s)`
+                          : `发现 ${validateRes.issues.length} 处配置问题`}
                     </div>
                     {validateRes.issues.length > 0 && (
                       <ul className="mt-2 space-y-1 text-[var(--loom-text-secondary)]">
                         {validateRes.issues.map((issue, idx) => (
                           <li key={`${issue.code}-${idx}`}>
-                            {issue.pointer ? `${issue.pointer}：` : ""}
+                            {issue.pointer ? `${issue.pointer}: ` : ""}
                             {issue.message}
                           </li>
                         ))}
@@ -934,7 +1086,13 @@ export function SourcesModule() {
                           : "font-medium text-[var(--loom-danger)]"
                       }
                     >
-                      {editorDryRun.planId ? "试运行通过，可以保存" : "试运行未通过"}
+                      {editorDryRun.planId
+                        ? locale === "en"
+                          ? "Dry run passed, ready to save"
+                          : "预演通过，可以保存"
+                        : locale === "en"
+                          ? "Dry run failed"
+                          : "预演未通过"}
                     </div>
                     {editorDryRun.issues.length > 0 && (
                       <ul className="mt-2 space-y-1 text-[var(--loom-danger)]">
@@ -953,7 +1111,7 @@ export function SourcesModule() {
         {activeTab === "projects" && (
           <div className="mx-auto w-full max-w-4xl space-y-5 px-5 py-6 lg:px-6">
             {workspaces.length === 0 ? (
-              <EmptyState message="还没有同步的项目" />
+              <EmptyState message={t("sources.noProjects")} />
             ) : (
               workspaces.map((ws) => {
                 const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
@@ -973,14 +1131,18 @@ export function SourcesModule() {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2.5">
+                        <div className="flex items-center gap-1 text-xs text-[var(--loom-text-muted)]">
+                          <span>{t("sources.syncModeLabel")}</span>
+                          <InfoTooltip text={t("sources.syncModeTip")} />
+                        </div>
                         <SegmentedControl
                           size="sm"
                           value={currentMode}
                           onChange={(mode) => void handleChangeSyncMode(ws.id, mode)}
                           options={[
-                            { value: "history_only", label: "仅会话" },
-                            { value: "diff_aware", label: "含差异提示" },
-                            { value: "local_prepare", label: "含本机准备" }
+                            { value: "history_only", label: t("sources.modeHistoryOnly") },
+                            { value: "diff_aware", label: t("sources.modeDiffAware") },
+                            { value: "local_prepare", label: t("sources.modeLocalPrepare") }
                           ]}
                         />
                         <ActionButton
@@ -989,7 +1151,7 @@ export function SourcesModule() {
                           disabled={envDiffMutation.isPending}
                           onClick={() => void handleOpenEnvModal(ws)}
                         >
-                          <span>检查环境</span>
+                          <span>{t("sources.envDiff")}</span>
                         </ActionButton>
                       </div>
                     </div>
@@ -1010,7 +1172,7 @@ export function SourcesModule() {
                                   {mapping.deviceName}
                                 </span>
                                 <span className="text-xs text-[var(--loom-text-muted)]">
-                                  {platformText(mapping.platform)}
+                                  {platformText(mapping.platform, t)}
                                 </span>
                               </div>
 
@@ -1034,14 +1196,16 @@ export function SourcesModule() {
                                     size="sm"
                                     variant="secondary"
                                     onClick={async () => {
-                                      const dir = await pickNativeDirectory("选择本地项目目录");
+                                      const dir = await pickNativeDirectory(
+                                        t("common.chooseFolder")
+                                      );
                                       if (dir) {
                                         setEditingMappingValue(dir);
                                       }
                                     }}
                                   >
                                     <FolderOpen className="h-3.5 w-3.5" />
-                                    <span>选目录</span>
+                                    <span>{t("common.pickDir")}</span>
                                   </ActionButton>
                                 )}
                                 <ActionButton
@@ -1050,14 +1214,14 @@ export function SourcesModule() {
                                   disabled={updateMappingMutation.isPending}
                                   onClick={() => void handleSaveMapping(ws.id, mapping.deviceId)}
                                 >
-                                  <span>保存</span>
+                                  <span>{t("common.save")}</span>
                                 </ActionButton>
                                 <ActionButton
                                   size="sm"
                                   variant="ghost"
                                   onClick={() => setEditingMappingKey(null)}
                                 >
-                                  <span>取消</span>
+                                  <span>{t("common.cancel")}</span>
                                 </ActionButton>
                               </div>
                             ) : (
@@ -1069,7 +1233,7 @@ export function SourcesModule() {
                                   setEditingMappingValue(mapping.physicalRoot);
                                 }}
                               >
-                                <span>编辑</span>
+                                <span>{t("common.edit")}</span>
                               </ActionButton>
                             )}
                           </div>
@@ -1086,7 +1250,7 @@ export function SourcesModule() {
         {activeTab === "skills" && (
           <div className="mx-auto w-full max-w-4xl px-5 py-6 lg:px-6">
             {globalAssets.length === 0 ? (
-              <EmptyState message="还没有同步的通用技能或规则" />
+              <EmptyState message={t("sources.noSkills")} />
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 {globalAssets.map((pack) => (
@@ -1099,7 +1263,13 @@ export function SourcesModule() {
                         <span>{pack.category}</span>
                         <StatusDot
                           tone={pack.status === "synced" ? "success" : "warn"}
-                          label={pack.status === "synced" ? pack.version : "待同步"}
+                          label={
+                            pack.status === "synced"
+                              ? pack.version
+                              : locale === "en"
+                                ? "Pending"
+                                : "待同步"
+                          }
                         />
                       </div>
                       <div className="mt-2 font-mono text-[14px] font-medium text-[var(--loom-text)]">
@@ -1107,7 +1277,9 @@ export function SourcesModule() {
                       </div>
                     </div>
                     <div className="text-xs text-[var(--loom-text-muted)]">
-                      {pack.itemCount} 项 · {pack.syncScope}
+                      {locale === "en"
+                        ? `${pack.itemCount} item(s) · ${pack.syncScope}`
+                        : `${pack.itemCount} 项 · ${pack.syncScope}`}
                     </div>
                   </div>
                 ))}
@@ -1119,7 +1291,11 @@ export function SourcesModule() {
 
       <ModalDialog
         open={Boolean(activeEnvWorkspace)}
-        title={activeEnvWorkspace ? `环境检查 · ${activeEnvWorkspace.name}` : "环境检查"}
+        title={
+          activeEnvWorkspace
+            ? `${t("sources.envDiff")} · ${activeEnvWorkspace.name}`
+            : t("sources.envDiff")
+        }
         onClose={() => {
           setEnvModalWorkspace(null);
           setEnvDiffData(null);
@@ -1131,7 +1307,9 @@ export function SourcesModule() {
             {envDiffData && envDiffData.localFingerprint.lockfiles.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  本机依赖清单 ({envDiffData.localFingerprint.os}/{envDiffData.localFingerprint.arch})
+                  {locale === "en"
+                    ? `Local Lockfiles (${envDiffData.localFingerprint.os}/${envDiffData.localFingerprint.arch})`
+                    : `本机依赖清单 (${envDiffData.localFingerprint.os}/${envDiffData.localFingerprint.arch})`}
                 </div>
                 <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                   {envDiffData.localFingerprint.lockfiles.map((lf) => (
@@ -1150,10 +1328,12 @@ export function SourcesModule() {
             )}
 
             <div className="space-y-2">
-              <div className="text-xs font-medium text-[var(--loom-text-muted)]">工具链状态</div>
+              <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {locale === "en" ? "Toolchains" : "工具链状态"}
+              </div>
               <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                 {activeEnvWorkspace.environments.map((env) => {
-                  const meta = envStatusMeta(env.localStatus);
+                  const meta = envStatusMeta(env.localStatus, locale);
                   const logs = envLogs[`${activeEnvWorkspace.id}:${env.id}`];
                   return (
                     <div key={env.id} className="space-y-2.5 px-4 py-3.5">
@@ -1184,12 +1364,12 @@ export function SourcesModule() {
                           {env.localStatus === "matched" ? (
                             <>
                               <Check className="h-3.5 w-3.5" />
-                              <span>重新检查</span>
+                              <span>{locale === "en" ? "Re-check" : "重新检查"}</span>
                             </>
                           ) : (
                             <>
                               <Play className="h-3.5 w-3.5" />
-                              <span>本机准备</span>
+                              <span>{t("sources.envPrepare")}</span>
                             </>
                           )}
                         </ActionButton>

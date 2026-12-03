@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useHealthQuery, useOverviewQuery } from "../hooks/useLoomApi";
+import { useI18n, type MessageKey } from "../lib/i18n";
 import { useConsoleStore } from "../store/consoleStore";
 import { BrandMark } from "./BrandMark";
 import { loomTransport } from "../transport/loomTransport";
@@ -16,37 +17,37 @@ import type { ConsoleModuleId } from "../types/loom";
 
 interface NavItem {
   id: ConsoleModuleId;
-  label: string;
+  labelKey: MessageKey;
   icon: ReactNode;
 }
 
 const NAV_ITEMS: NavItem[] = [
   {
     id: "sessions",
-    label: "会话",
+    labelKey: "nav.sessions",
     icon: <MessageSquareText className="h-4 w-4" />
   },
   {
     id: "devices",
-    label: "设备",
+    labelKey: "nav.devices",
     icon: <Laptop className="h-4 w-4" />
   },
   {
     id: "sources",
-    label: "接入",
+    labelKey: "nav.sources",
     icon: <Plug className="h-4 w-4" />
   },
   {
     id: "settings",
-    label: "设置",
+    labelKey: "nav.settings",
     icon: <Settings className="h-4 w-4" />
   }
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const activeModule = useConsoleStore((s) => s.activeModule);
   const setActiveModule = useConsoleStore((s) => s.setActiveModule);
-  const themePreference = useConsoleStore((s) => s.themePreference);
   const setThemePreference = useConsoleStore((s) => s.setThemePreference);
   const resolvedDark = useConsoleStore((s) => s.resolvedDark);
   const connectionMode = useConsoleStore((s) => s.connectionMode);
@@ -63,18 +64,26 @@ export function AppShell({ children }: { children: ReactNode }) {
   };
 
   const handleRetryDaemon = async () => {
-    await loomTransport.retryDaemonConnection();
-    setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
-    await refetchHealth();
-    if (loomTransport.isDemoMode()) {
+    try {
+      await loomTransport.retryDaemonConnection();
+      setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
+      await refetchHealth();
+      if (loomTransport.isDemoMode()) {
+        pushToast({
+          tone: "info",
+          title: t("shell.demoToastTitle")
+        });
+      } else {
+        pushToast({
+          tone: "success",
+          title: t("shell.reconnectedTitle")
+        });
+      }
+    } catch {
       pushToast({
-        tone: "info",
-        title: "未检测到本机服务，当前展示演示数据"
-      });
-    } else {
-      pushToast({
-        tone: "success",
-        title: "已连接到本机服务"
+        tone: "danger",
+        title: t("shell.reconnectFailedTitle"),
+        detail: t("shell.reconnectFailedDetail")
       });
     }
   };
@@ -83,6 +92,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const resources = overview?.resources ?? health?.resources;
   const memMB = resources ? Math.round(resources.coreDaemonMiB) : null;
   const openForks = overview?.activeForkCount ?? 0;
+  const themeToggleTitle = resolvedDark ? t("shell.switchToLight") : t("shell.switchToDark");
+  const connectionTitle = isDemo ? t("shell.clickReconnect") : t("shell.serviceRunning");
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--loom-bg)] text-[var(--loom-text)] lg:flex-row">
@@ -112,7 +123,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <span className={active ? "text-[var(--loom-text)]" : "text-[var(--loom-text-muted)]"}>
                     {item.icon}
                   </span>
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate">{t(item.labelKey)}</span>
                 </span>
                 {badgeCount > 0 && (
                   <span className="text-xs font-medium text-[var(--loom-warn)]">{badgeCount}</span>
@@ -126,7 +137,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => void handleRetryDaemon()}
-            title={isDemo ? "点击重新连接本机服务" : "本机服务运行中"}
+            title={connectionTitle}
             className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md py-0.5 text-xs text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
           >
             <span
@@ -135,14 +146,17 @@ export function AppShell({ children }: { children: ReactNode }) {
               }`}
             />
             <span className="truncate">
-              {isDemo ? "演示数据" : `已连接${memMB !== null ? ` · ${memMB} MB` : ""}`}
+              {isDemo
+                ? t("shell.demoData")
+                : `${t("shell.connected")}${memMB !== null ? ` · ${memMB} MB` : ""}`}
             </span>
           </button>
 
           <button
             type="button"
             onClick={toggleTheme}
-            title={`切换外观（当前：${themePreference === "system" ? "跟随系统" : resolvedDark ? "深色" : "浅色"}）`}
+            title={themeToggleTitle}
+            aria-label={t("shell.toggleTheme")}
             className="cursor-pointer rounded-md p-1.5 text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface-hover)] hover:text-[var(--loom-text)]"
           >
             {resolvedDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
@@ -159,6 +173,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => void handleRetryDaemon()}
+            title={connectionTitle}
             className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--loom-text-secondary)]"
           >
             <span
@@ -166,12 +181,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                 isDemo ? "bg-[var(--loom-text-muted)]" : "bg-[var(--loom-success)]"
               }`}
             />
-            <span>{isDemo ? "演示数据" : "已连接"}</span>
+            <span>{isDemo ? t("shell.demoData") : t("shell.connected")}</span>
           </button>
           <button
             type="button"
             onClick={toggleTheme}
-            aria-label="切换主题"
+            title={themeToggleTitle}
+            aria-label={t("shell.toggleTheme")}
             className="cursor-pointer rounded-md p-1.5 text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface-subtle)]"
           >
             {resolvedDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -183,7 +199,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         {children}
       </main>
 
-      <nav className="fixed right-0 bottom-0 left-0 z-40 grid h-14 grid-cols-4 border-t border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-2 backdrop-blur-md lg:hidden">
+      <nav className="fixed right-0 bottom-0 left-0 z-40 grid min-h-14 grid-cols-4 border-t border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] backdrop-blur-md lg:hidden">
         {NAV_ITEMS.map((item) => {
           const active = activeModule === item.id;
           return (
@@ -196,7 +212,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               }`}
             >
               {item.icon}
-              <span>{item.label}</span>
+              <span>{t(item.labelKey)}</span>
             </button>
           );
         })}
@@ -231,6 +247,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 onClick={() => dismissToast(toast.id)}
+                aria-label={t("common.close")}
                 className="cursor-pointer rounded p-0.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-text)]"
               >
                 <X className="h-3.5 w-3.5" />

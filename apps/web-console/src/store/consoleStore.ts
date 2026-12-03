@@ -12,10 +12,29 @@ export type DevicesTab = "peers" | "topology" | "diagnose" | "android";
 export type SourcesTab = "agents" | "projects" | "skills";
 export type SettingsTab = "general" | "storage" | "model" | "advanced";
 export type StorageSubTab = "conflicts" | "snapshots" | "cleanup";
+export type LocalePreference = "system" | "zh-CN" | "en";
+
+const LOCALE_STORAGE_KEY = "agentloom-locale";
+
+function readStoredLocale(): LocalePreference {
+  try {
+    if (typeof window === "undefined") {
+      return "system";
+    }
+    const raw = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (raw === "zh-CN" || raw === "en" || raw === "system") {
+      return raw;
+    }
+  } catch {
+    return "system";
+  }
+  return "system";
+}
 
 interface ConsoleState {
   activeModule: ConsoleModuleId;
   themePreference: "system" | "dark" | "light";
+  localePreference: LocalePreference;
   resolvedDark: boolean;
   globalQuery: string;
   connectionMode: ConnectionMode;
@@ -29,6 +48,7 @@ interface ConsoleState {
   storageInitialSubTab: StorageSubTab;
   setActiveModule: (moduleId: ConsoleModuleId) => void;
   setThemePreference: (pref: "system" | "dark" | "light") => void;
+  setLocalePreference: (pref: LocalePreference) => void;
   syncResolvedDark: (isDark: boolean) => void;
   setGlobalQuery: (query: string) => void;
   setConnectionState: (mode: ConnectionMode, detail: string) => void;
@@ -44,6 +64,7 @@ interface ConsoleState {
 export const useConsoleStore = create<ConsoleState>((set) => ({
   activeModule: "sessions",
   themePreference: "system",
+  localePreference: readStoredLocale(),
   resolvedDark: false,
   globalQuery: "",
   connectionMode: "demo-offline",
@@ -57,6 +78,15 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   storageInitialSubTab: "conflicts",
   setActiveModule: (activeModule) => set({ activeModule }),
   setThemePreference: (themePreference) => set({ themePreference }),
+  setLocalePreference: (localePreference) => {
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, localePreference);
+      }
+    } catch {
+    }
+    set({ localePreference });
+  },
   syncResolvedDark: (resolvedDark) => set({ resolvedDark }),
   setGlobalQuery: (globalQuery) => set({ globalQuery }),
   setConnectionState: (connectionMode, connectionDetail) =>

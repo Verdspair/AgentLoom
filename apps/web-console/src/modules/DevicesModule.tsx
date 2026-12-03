@@ -11,6 +11,7 @@ import {
   ActionButton,
   CopyActionButton,
   EmptyState,
+  InfoTooltip,
   SegmentedControl,
   StatusDot
 } from "../components/StatusPrimitives";
@@ -25,31 +26,42 @@ import {
   useRemovePeerMutation,
   useSyncNowMutation
 } from "../hooks/useLoomApi";
+import { detectClientRuntime } from "../lib/clientEnv";
+import { useI18n } from "../lib/i18n";
 import { TERMUX_START_DAEMON_COMMAND } from "../lib/prompts";
 import { useConsoleStore, type DevicesTab } from "../store/consoleStore";
 import type { DiscoveredLanPeer } from "../types/loom";
 
-function platformText(platform: string): string {
+function platformText(
+  platform: string,
+  t: ReturnType<typeof useI18n>["t"]
+): string {
   switch (platform) {
     case "macos":
-      return "macOS";
+      return t("platform.macos");
     case "windows":
-      return "Windows";
+      return t("platform.windows");
     case "linux":
-      return "Linux";
+      return t("platform.linux");
     case "wsl2":
       return "WSL2";
     case "android-apk":
     case "android":
-      return "Android";
+      return t("platform.android");
     case "android-termux":
-      return "Termux";
+      return t("platform.android-termux");
+    case "ios":
+      return t("platform.ios");
+    case "unknown":
+      return t("platform.unknown");
     default:
-      return platform;
+      return platform || t("platform.unknown");
   }
 }
 
 export function DevicesModule() {
+  const { locale, t } = useI18n();
+  const runtime = detectClientRuntime();
   const pushToast = useConsoleStore((s) => s.pushToast);
   const initialTab = useConsoleStore((s) => s.devicesInitialTab);
 
@@ -80,9 +92,13 @@ export function DevicesModule() {
 
   const compatibilityLabel = (peer: (typeof peers)[number]) => {
     if (!peer.remoteVersion) return null;
-    if (peer.compatibility === "incompatible") return `v${peer.remoteVersion} · 版本不兼容`;
-    if (peer.compatibility === "compatible") return `v${peer.remoteVersion} · 兼容`;
-    return `v${peer.remoteVersion}`;
+    if (peer.compatibility === "incompatible") {
+      return t("devices.compatIncompat", { version: peer.remoteVersion });
+    }
+    if (peer.compatibility === "compatible") {
+      return t("devices.compatCross", { version: peer.remoteVersion });
+    }
+    return t("devices.compatMatch", { version: peer.remoteVersion });
   };
 
   useEffect(() => {
@@ -96,25 +112,31 @@ export function DevicesModule() {
     if (!trimmed) {
       pushToast({
         tone: "warn",
-        title: "请输入设备地址",
-        detail: "例如 http://10.0.0.12:18790"
+        title: locale === "zh-CN" ? "请输入设备地址" : "Enter a peer address",
+        detail: locale === "zh-CN" ? "例如 http://192.0.2.10:18790" : "e.g. http://192.0.2.10:18790"
       });
       return;
     }
     try {
+      const resolvedName = name?.trim() || trimmed;
       await addPeerMutation.mutateAsync({ baseUrl: trimmed, name: name?.trim() || undefined });
       await syncNowMutation.mutateAsync();
       setPeerUrlInput("");
       setPeerNameInput("");
       pushToast({
         tone: "success",
-        title: "已连接并开始同步"
+        title: t("devices.addedPeer", { name: resolvedName })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "连接失败",
-        detail: err instanceof Error ? err.message : "请检查地址格式"
+        title: t("sessions.connectFailed"),
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请检查地址格式"
+              : "Check the address format"
       });
     }
   };
@@ -129,13 +151,13 @@ export function DevicesModule() {
       await removePeerMutation.mutateAsync(peerId);
       pushToast({
         tone: "info",
-        title: `已移除 ${peerName}`
+        title: t("devices.removedPeer", { name: peerName })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "移除失败",
-        detail: err instanceof Error ? err.message : "请重试"
+        title: locale === "zh-CN" ? "移除失败" : "Remove failed",
+        detail: err instanceof Error ? err.message : t("common.retry")
       });
     }
   };
@@ -148,14 +170,19 @@ export function DevicesModule() {
         tone: res.discovered.length > 0 ? "success" : "info",
         title:
           res.discovered.length > 0
-            ? `发现 ${res.discovered.length} 台局域网设备`
-            : "未发现局域网设备"
+            ? t("devices.discoveredCount", { count: res.discovered.length })
+            : t("devices.discoveredNone")
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "发现失败",
-        detail: err instanceof Error ? err.message : "请检查局域网连接"
+        title: locale === "zh-CN" ? "发现失败" : "Discovery failed",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请检查局域网连接"
+              : "Check your LAN connection"
       });
     }
   };
@@ -165,7 +192,7 @@ export function DevicesModule() {
     if (!target) {
       pushToast({
         tone: "warn",
-        title: "请输入目标地址"
+        title: locale === "zh-CN" ? "请输入目标地址" : "Enter a target address"
       });
       return;
     }
@@ -175,8 +202,13 @@ export function DevicesModule() {
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "检测失败",
-        detail: err instanceof Error ? err.message : "请检查地址格式"
+        title: locale === "zh-CN" ? "检测失败" : "Check failed",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请检查地址格式"
+              : "Check the address format"
       });
     }
   };
@@ -186,14 +218,17 @@ export function DevicesModule() {
       const res = await syncNowMutation.mutateAsync();
       pushToast({
         tone: "success",
-        title: "同步完成",
-        detail: `推送 ${res.pushedBundles} · 拉取 ${res.pulledBundles}`
+        title: t("sessions.syncDone"),
+        detail: t("sessions.syncDetail", {
+          pushed: res.pushedBundles,
+          pulled: res.pulledBundles
+        })
       });
     } catch (err) {
       pushToast({
         tone: "danger",
-        title: "同步失败",
-        detail: err instanceof Error ? err.message : "请重试"
+        title: t("sessions.syncFailed"),
+        detail: err instanceof Error ? err.message : t("common.retry")
       });
     }
   };
@@ -202,16 +237,16 @@ export function DevicesModule() {
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
         <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">设备</h1>
+          <h1 className="text-[18px] font-semibold tracking-tight">{t("devices.title")}</h1>
           <SegmentedControl
             size="sm"
             value={activeTab}
             onChange={setActiveTab}
             options={[
-              { value: "peers", label: "设备列表" },
-              { value: "topology", label: "拓扑图" },
-              { value: "diagnose", label: "网络检测" },
-              { value: "android", label: "手机接入" }
+              { value: "peers", label: t("devices.tabPeers") },
+              { value: "topology", label: t("devices.tabTopology") },
+              { value: "diagnose", label: t("devices.tabDiagnose") },
+              { value: "android", label: t("devices.tabMobile") }
             ]}
           />
         </div>
@@ -223,7 +258,7 @@ export function DevicesModule() {
           onClick={() => void handleSyncNow()}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
-          <span>同步</span>
+          <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
         </ActionButton>
       </div>
 
@@ -233,33 +268,39 @@ export function DevicesModule() {
             <div className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-3 text-[13px]">
-                  <span className="text-[var(--loom-text-muted)]">本机地址</span>
+                  <span className="text-[var(--loom-text-muted)]">{t("devices.localAddr")}</span>
                   <code className="font-mono text-[13px] font-medium text-[var(--loom-text)]">
                     {localListenAddr}
                   </code>
                   <span className="text-xs text-[var(--loom-text-muted)]">
-                    {network?.localDeviceName ?? "本机"}
+                    {network?.localDeviceName ?? t("devices.localDeviceFallback")}
                   </span>
                 </div>
                 <CopyActionButton
                   text={localListenAddr}
-                  label="复制"
+                  label={t("common.copy")}
+                  copiedLabel={t("common.copied")}
                   size="sm"
                   variant="secondary"
-                  onCopied={() => pushToast({ tone: "success", title: "已复制本机地址" })}
+                  onCopied={() =>
+                    pushToast({ tone: "success", title: t("devices.copiedLocalAddr") })
+                  }
                 />
               </div>
               {alternateLanUrls.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
-                  <span>其他网卡</span>
+                  <span>{t("devices.otherNics")}</span>
                   {alternateLanUrls.map((url) => (
                     <CopyActionButton
                       key={url}
                       text={url}
                       label={url.replace(/^http:\/\//, "")}
+                      copiedLabel={t("common.copied")}
                       size="sm"
                       variant="ghost"
-                      onCopied={() => pushToast({ tone: "success", title: `已复制 ${url}` })}
+                      onCopied={() =>
+                        pushToast({ tone: "success", title: t("devices.copiedUrl", { url }) })
+                      }
                     />
                   ))}
                 </div>
@@ -274,14 +315,14 @@ export function DevicesModule() {
                 type="text"
                 value={peerUrlInput}
                 onChange={(e) => setPeerUrlInput(e.target.value)}
-                placeholder="输入对方地址，如 192.0.2.10:18790"
+                placeholder={t("devices.peerAddrPlaceholder")}
                 className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
               />
               <input
                 type="text"
                 value={peerNameInput}
                 onChange={(e) => setPeerNameInput(e.target.value)}
-                placeholder="备注名（可选）"
+                placeholder={t("devices.peerNamePlaceholder")}
                 className="h-9 w-40 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
               />
               <ActionButton
@@ -290,7 +331,9 @@ export function DevicesModule() {
                 disabled={addPeerMutation.isPending || syncNowMutation.isPending}
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>{addPeerMutation.isPending ? "连接中" : "连接"}</span>
+                <span>
+                  {addPeerMutation.isPending ? t("devices.connecting") : t("devices.connect")}
+                </span>
               </ActionButton>
               <ActionButton
                 variant="secondary"
@@ -298,14 +341,14 @@ export function DevicesModule() {
                 onClick={() => void handleDiscoverLan()}
               >
                 <Radar className={`h-3.5 w-3.5 ${discoverMutation.isPending ? "animate-spin" : ""}`} />
-                <span>发现设备</span>
+                <span>{t("devices.discover")}</span>
               </ActionButton>
             </form>
 
             {discoveredPeers.length > 0 && (
               <div className="space-y-2">
                 <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  局域网发现 ({discoveredPeers.length})
+                  {t("devices.discoveredTitle", { count: discoveredPeers.length })}
                 </div>
                 <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                   {discoveredPeers.map((item) => {
@@ -331,7 +374,9 @@ export function DevicesModule() {
                             void handleAddPeer(item.baseUrl, item.instanceName.split(".")[0])
                           }
                         >
-                          <span>{alreadyAdded ? "重新连接" : "连接"}</span>
+                          <span>
+                            {alreadyAdded ? t("devices.reconnect") : t("devices.connect")}
+                          </span>
                         </ActionButton>
                       </div>
                     );
@@ -342,7 +387,7 @@ export function DevicesModule() {
 
             {peers.length === 0 ? (
               <EmptyState
-                message="还没有添加其他设备"
+                message={t("devices.noPeers")}
                 action={
                   <ActionButton
                     variant="secondary"
@@ -350,7 +395,7 @@ export function DevicesModule() {
                     onClick={() => void handleDiscoverLan()}
                   >
                     <Radar className="h-3.5 w-3.5" />
-                    <span>发现局域网设备</span>
+                    <span>{t("devices.discoverLan")}</span>
                   </ActionButton>
                 }
               />
@@ -368,7 +413,7 @@ export function DevicesModule() {
                           {peer.name}
                         </span>
                         <span className="text-xs text-[var(--loom-text-muted)]">
-                          {platformText(peer.platform)}
+                          {platformText(peer.platform, t)}
                         </span>
                         {compatibilityLabel(peer) && (
                           <span
@@ -388,8 +433,8 @@ export function DevicesModule() {
                           {peer.online
                             ? peer.latencyMs !== null
                               ? `${peer.latencyMs} ms`
-                              : "在线"
-                            : peer.lastError || "离线"}
+                              : t("devices.online")
+                            : peer.lastError || t("devices.offline")}
                         </span>
                         <span className="font-mono">
                           ↑{peer.pushedBundles} ↓{peer.pulledBundles}
@@ -406,14 +451,14 @@ export function DevicesModule() {
                           void handleRunDiagnose(peer.baseUrl);
                         }}
                       >
-                        <span>检测</span>
+                        <span>{t("devices.diagnose")}</span>
                       </ActionButton>
                       <ActionButton
                         size="sm"
                         variant="ghost"
                         disabled={removePeerMutation.isPending}
                         onClick={() => void handleRemovePeer(peer.id, peer.name)}
-                        aria-label={`移除 ${peer.name}`}
+                        aria-label={t("devices.removeAria", { name: peer.name })}
                       >
                         <Trash2 className="h-3.5 w-3.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-danger)]" />
                       </ActionButton>
@@ -443,7 +488,7 @@ export function DevicesModule() {
                 type="text"
                 value={diagTarget}
                 onChange={(e) => setDiagTarget(e.target.value)}
-                placeholder="http://IP:18790"
+                placeholder={t("devices.diagnosePlaceholder")}
                 className="h-9 min-w-[240px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
               />
               <ActionButton
@@ -451,7 +496,11 @@ export function DevicesModule() {
                 disabled={diagnoseMutation.isPending}
                 onClick={() => void handleRunDiagnose()}
               >
-                <span>{diagnoseMutation.isPending ? "检测中..." : "开始检测"}</span>
+                <span>
+                  {diagnoseMutation.isPending
+                    ? t("devices.diagnoseRunning")
+                    : t("devices.diagnoseStart")}
+                </span>
               </ActionButton>
             </div>
 
@@ -471,7 +520,7 @@ export function DevicesModule() {
             )}
 
             {(network?.diagnosticSteps ?? []).length === 0 ? (
-              <EmptyState message="输入设备地址开始检测" />
+              <EmptyState message={t("devices.diagnoseEmpty")} />
             ) : (
               <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
                 {(network?.diagnosticSteps ?? []).map((step) => {
@@ -504,47 +553,57 @@ export function DevicesModule() {
           <div className="mx-auto w-full max-w-3xl space-y-4 px-5 py-6 lg:px-6">
             <div className="flex flex-col gap-5 rounded-xl border border-[var(--loom-border)] p-5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 space-y-3">
-                <h2 className="text-[15px] font-semibold">手机扫码或浏览器直连</h2>
-                <p className="text-[13.5px] text-[var(--loom-text-secondary)]">
-                  手机与电脑连接同一 Wi-Fi 后，直接用手机相机扫描右侧二维码即可免安装打开，随时查看会话并复制接力内容。
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <h2 className="text-[15px] font-semibold">{t("devices.mobileQrTitle")}</h2>
+                  <InfoTooltip text={t("devices.mobileQrTip")} />
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
                   <code className="truncate font-mono text-[13px] text-[var(--loom-text)]">
                     {localListenAddr}
                   </code>
                   <CopyActionButton
                     text={localListenAddr}
-                    label="复制地址"
+                    label={t("devices.copyAddr")}
+                    copiedLabel={t("common.copied")}
                     size="sm"
                     variant="secondary"
+                    onCopied={() =>
+                      pushToast({
+                        tone: "success",
+                        title: t("devices.copiedUrl", { url: localListenAddr })
+                      })
+                    }
                   />
                 </div>
               </div>
-              <div className="flex justify-center">
-                <QrCodeCard value={localListenAddr} size={144} />
-              </div>
+              {!runtime.isMobileClient && (
+                <div className="flex justify-center">
+                  <QrCodeCard value={localListenAddr} size={144} />
+                </div>
+              )}
             </div>
 
             <div className="space-y-3 rounded-xl border border-[var(--loom-border)] p-5">
-              <h2 className="text-[15px] font-semibold">Termux 双向同步</h2>
-              <p className="text-[13.5px] text-[var(--loom-text-secondary)]">
-                在 Termux 运行下方命令启动服务，再回到设备列表连接即可。
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="text-[15px] font-semibold">{t("devices.termuxTitle")}</h2>
+                <InfoTooltip text={t("devices.termuxTip")} />
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
                 <code className="overflow-x-auto font-mono text-xs text-[var(--loom-text)]">
                   {TERMUX_START_DAEMON_COMMAND}
                 </code>
                 <CopyActionButton
                   text={TERMUX_START_DAEMON_COMMAND}
-                  label="复制命令"
+                  label={t("devices.copyCmd")}
+                  copiedLabel={t("common.copied")}
                   size="sm"
                   variant="secondary"
-                  onCopied={() => pushToast({ tone: "success", title: "已复制命令" })}
+                  onCopied={() => pushToast({ tone: "success", title: t("devices.copiedCmd") })}
                 />
               </div>
               <div className="pt-1">
                 <ActionButton size="sm" variant="ghost" onClick={() => setActiveTab("peers")}>
-                  <span>前往设备列表添加</span>
+                  <span>{t("devices.backToPeers")}</span>
                 </ActionButton>
               </div>
             </div>

@@ -17,7 +17,9 @@ import {
   Terminal
 } from "lucide-react";
 import { useMemo } from "react";
+import { translate, useI18n } from "../lib/i18n";
 import type { MeshDevice, MeshEdge } from "../types/loom";
+import { EmptyState } from "./StatusPrimitives";
 
 interface DeviceNodeData extends Record<string, unknown> {
   device: MeshDevice;
@@ -45,28 +47,36 @@ function platformIcon(platform: string) {
   }
 }
 
-function platformLabel(platform: string): string {
+function platformLabel(
+  platform: string,
+  t: ReturnType<typeof useI18n>["t"]
+): string {
   switch (platform) {
     case "macos":
-      return "macOS";
+      return t("platform.macos");
     case "windows":
-      return "Windows";
+      return t("platform.windows");
     case "linux":
-      return "Linux";
+      return t("platform.linux");
     case "wsl2":
       return "WSL2";
     case "android-apk":
     case "android":
-      return "Android";
+      return t("platform.android");
     case "android-termux":
-      return "Termux";
+      return t("platform.android-termux");
+    case "ios":
+      return t("platform.ios");
+    case "unknown":
+      return t("platform.unknown");
     default:
-      return platform || "局域网设备";
+      return platform || t("platform.unknown");
   }
 }
 
 function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
   const { device, selected } = data;
+  const { t } = useI18n();
 
   return (
     <div
@@ -90,11 +100,13 @@ function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
             <div className="text-[13px] font-medium">
               {device.deviceName}
               {device.isLocal && (
-                <span className="ml-1.5 text-xs font-normal text-[var(--loom-text-muted)]">本机</span>
+                <span className="ml-1.5 text-xs font-normal text-[var(--loom-text-muted)]">
+                  {t("devices.localDeviceFallback")}
+                </span>
               )}
             </div>
             <div className="text-xs text-[var(--loom-text-muted)]">
-              {platformLabel(device.platform)}
+              {platformLabel(device.platform, t)}
               {device.latencyMs !== null && !device.isLocal ? ` · ${device.latencyMs} ms` : ""}
             </div>
           </div>
@@ -128,6 +140,8 @@ export function TopologyCanvas({
   selectedDeviceId: string | null;
   onSelectDevice: (deviceId: string) => void;
 }) {
+  const { locale, t } = useI18n();
+
   const flowNodes = useMemo<DeviceFlowNode[]>(() => {
     const locals = devices.filter((d) => d.isLocal);
     const remotes = devices.filter((d) => !d.isLocal);
@@ -156,7 +170,8 @@ export function TopologyCanvas({
   const flowEdges = useMemo<Edge[]>(() => {
     return edges.map((edge) => {
       const stroke = edge.state === "direct" ? "#16a34a" : "#9ca3af";
-      const label = edge.latencyMs !== null ? `${edge.latencyMs} ms` : "离线";
+      const label =
+        edge.latencyMs !== null ? `${edge.latencyMs} ms` : translate(locale, "devices.offline");
       return {
         id: edge.id,
         source: edge.source,
@@ -181,7 +196,15 @@ export function TopologyCanvas({
         }
       };
     });
-  }, [edges]);
+  }, [edges, locale]);
+
+  if (devices.length === 0) {
+    return (
+      <div className="flex h-[460px] w-full items-center justify-center rounded-xl border border-[var(--loom-border)]">
+        <EmptyState message={t("devices.topologyEmpty")} />
+      </div>
+    );
+  }
 
   return (
     <div className="h-[460px] w-full overflow-hidden rounded-xl border border-[var(--loom-border)]">

@@ -41,7 +41,7 @@ export function QrCodeCard({ value, size = 148 }: QrCodeCardProps) {
         viewBox={`0 0 ${viewSize} ${viewSize}`}
         shapeRendering="crispEdges"
         role="img"
-        aria-label={`扫码打开 ${value}`}
+        aria-label={`QR: ${value}`}
       >
         <rect width={viewSize} height={viewSize} fill="#FFFFFF" />
         {matrix.cells.map((cell) => (
