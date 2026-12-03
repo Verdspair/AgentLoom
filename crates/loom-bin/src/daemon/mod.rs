@@ -180,9 +180,9 @@ impl AppState {
                 }
             }
             let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
-            let outbox_ids = rt.engine.store.list_outbox_ids().unwrap_or_default();
+            let known_bundle_ids = rt.engine.store.list_all_bundle_ids().unwrap_or_default();
             let peers = rt.peers.clone();
-            (captured, outbox_ids, peers)
+            (captured, known_bundle_ids, peers)
         };
 
         let mut total_pushed = 0usize;
@@ -236,7 +236,7 @@ impl AppState {
                 if !remote_ids.contains(local_id) {
                     let bytes_opt = {
                         let rt = self.runtime.lock().expect("runtime mutex");
-                        rt.engine.store.read_outbox_bundle(local_id).ok()
+                        rt.engine.store.read_bundle(local_id).ok()
                     };
                     if let Some(bytes) = bytes_opt
                         && self
@@ -908,5 +908,143 @@ mod tests {
         assert!(rt.refiner.enabled);
         assert_eq!(rt.refiner.model_id, "qwen2.5");
         assert_eq!(rt.engine.rollback.retain_count(), 25);
+    }
+
+    #[tokio::test]
+    async fn three_node_decentralized_multihop_gossip_converges_without_loops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_node = |dir_name: &str, name: &str| {
+            AppState::open(&DaemonConfig {
+                data_dir: tmp.path().join(dir_name),
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                enable_webui: false,
+                webui_dist: None,
+                device_name: name.into(),
+                sync_interval_secs: 0,
+                enable_mdns: false,
+            })
+            .unwrap()
+        };
+
+        let state_a = make_node("node-a", "peer-a");
+        let state_b = make_node("node-b", "peer-b");
+        let state_c = make_node("node-c", "peer-c");
+
+        let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = la.local_addr().unwrap();
+        let sa = tokio::spawn(async move {
+            axum::serve(la, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = lb.local_addr().unwrap();
+        let sb = tokio::spawn(async move {
+            axum::serve(lb, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let lc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_c = lc.local_addr().unwrap();
+        let sc = tokio::spawn(async move {
+            axum::serve(lc, build_router(state_c, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let _ = client
+            .post(format!("http://{addr_a}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_b}")}))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("http://{addr_b}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_c}")}))
+            .send()
+            .await
+            .unwrap();
+
+        let agent_dir = tmp.path().join("agent-a");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"mh1\",\"session_id\":\"s-gossip\",\"role\":\"user\",\"message\":{\"text\":\"Decentralized multihop gossip from A via B to C\"}}\n",
+        )
+        .unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: gossip-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let _ = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let sync_ab: Value = client
+            .post(format!("http://{addr_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_ab["pushedBundles"], 1);
+
+        let sync_bc: Value = client
+            .post(format!("http://{addr_b}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_bc["pushedBundles"], 1);
+
+        let c_sessions: Value = client
+            .get(format!("http://{addr_c}/api/v1/sessions?q=multihop"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c_sessions.as_array().unwrap().len(), 1);
+
+        let repeat_ab: Value = client
+            .post(format!("http://{addr_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(repeat_ab["pushedBundles"], 0);
+        assert_eq!(repeat_ab["pulledBundles"], 0);
+
+        let repeat_bc: Value = client
+            .post(format!("http://{addr_b}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(repeat_bc["pushedBundles"], 0);
+        assert_eq!(repeat_bc["pulledBundles"], 0);
+
+        sa.abort();
+        sb.abort();
+        sc.abort();
     }
 }

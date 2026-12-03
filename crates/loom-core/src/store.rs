@@ -277,6 +277,37 @@ impl AuthorityStore {
         Ok(fs::read(path)?)
     }
 
+    pub fn list_all_bundle_ids(&self) -> Result<Vec<String>> {
+        let mut ids = BTreeSet::new();
+        for dir in [self.outbox_dir(), self.inbox_dir()] {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && let Some(stem) = name.strip_suffix(".loom.json")
+                {
+                    ids.insert(stem.to_string());
+                }
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    pub fn read_bundle(&self, bundle_id: &str) -> Result<Vec<u8>> {
+        let file_name = format!("{}.loom.json", safe_filename(bundle_id));
+        let outbox_path = self.outbox_dir().join(&file_name);
+        if outbox_path.exists() {
+            return Ok(fs::read(outbox_path)?);
+        }
+        let inbox_path = self.inbox_dir().join(&file_name);
+        if inbox_path.exists() {
+            return Ok(fs::read(inbox_path)?);
+        }
+        Err(CoreError::NotFound(format!("bundle {bundle_id} not found")))
+    }
+
     pub fn watermark(&self, workspace_id: &str) -> Result<SyncWatermark> {
         let events = self.list_events(workspace_id)?;
         let mut origin_high_water: BTreeMap<String, u64> = BTreeMap::new();

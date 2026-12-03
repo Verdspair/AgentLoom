@@ -47,7 +47,7 @@ pub(super) async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInf
     let count = rt
         .engine
         .store
-        .list_outbox_ids()
+        .list_all_bundle_ids()
         .map(|v| v.len())
         .unwrap_or(0);
     Json(PeerInfo {
@@ -65,7 +65,7 @@ pub(super) async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInf
 
 pub(super) async fn get_peer_bundles(State(state): State<AppState>) -> Json<Vec<String>> {
     let rt = state.runtime.lock().expect("runtime mutex");
-    Json(rt.engine.store.list_outbox_ids().unwrap_or_default())
+    Json(rt.engine.store.list_all_bundle_ids().unwrap_or_default())
 }
 
 pub(super) async fn get_peer_bundle_by_id(
@@ -73,7 +73,7 @@ pub(super) async fn get_peer_bundle_by_id(
     AxumPath(bundle_id): AxumPath<String>,
 ) -> impl IntoResponse {
     let rt = state.runtime.lock().expect("runtime mutex");
-    match rt.engine.store.read_outbox_bundle(&bundle_id) {
+    match rt.engine.store.read_bundle(&bundle_id) {
         Ok(bytes) => (StatusCode::OK, bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
