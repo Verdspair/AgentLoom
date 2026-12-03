@@ -1,16 +1,17 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use loom_adapter::parse_adapter_yaml;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::format_utc_millis;
 use loom_net::diagnostics::diagnose_peer;
-use loom_net::discovery::discover_lan_peers;
+use loom_net::discovery::discover_lan_peers_comprehensive;
 use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
     CompatibilityLevel, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION,
@@ -21,8 +22,70 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{AppState, measure_resources};
+use super::{AppState, InboundPeerSeen, measure_resources};
 use crate::state_io::write_json_atomic;
+
+const INBOUND_PEER_TTL_SECS: i64 = 180;
+
+fn header_str(headers: &HeaderMap, key: &str) -> Option<String> {
+    headers
+        .get(key)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn record_inbound_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    received_delta: usize,
+    served_delta: usize,
+) {
+    let Some(device_id) = header_str(headers, "x-agentloom-device-id") else {
+        return;
+    };
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    if device_id == rt.profile.device_id {
+        return;
+    }
+    let now = Utc::now();
+    let device_name =
+        header_str(headers, "x-agentloom-device-name").unwrap_or_else(|| device_id.clone());
+    let platform = header_str(headers, "x-agentloom-platform").unwrap_or_else(|| "unknown".into());
+    let version = header_str(headers, "x-agentloom-version");
+    let protocol_version = header_str(headers, "x-agentloom-protocol").and_then(|v| v.parse().ok());
+    let listen_url =
+        header_str(headers, "x-agentloom-listen-url").unwrap_or_else(|| "inbound-lan".to_string());
+
+    let entry = rt
+        .inbound_peers
+        .entry(device_id.clone())
+        .or_insert_with(|| InboundPeerSeen {
+            device_id,
+            device_name: device_name.clone(),
+            platform: platform.clone(),
+            version: version.clone(),
+            protocol_version,
+            listen_url: listen_url.clone(),
+            first_seen_at: now,
+            last_seen_at: now,
+            received_bundles: 0,
+            served_bundles: 0,
+        });
+    entry.device_name = device_name;
+    entry.platform = platform;
+    if version.is_some() {
+        entry.version = version;
+    }
+    if protocol_version.is_some() {
+        entry.protocol_version = protocol_version;
+    }
+    entry.listen_url = listen_url;
+    entry.last_seen_at = now;
+    entry.received_bundles += received_delta;
+    entry.served_bundles += served_delta;
+}
 
 pub(super) async fn get_health(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
@@ -43,7 +106,11 @@ pub(super) async fn get_health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub(super) async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInfo> {
+pub(super) async fn get_peer_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<PeerInfo> {
+    record_inbound_peer(&state, &headers, 0, 0);
     let rt = state.runtime.lock().expect("runtime mutex");
     let count = rt
         .engine
@@ -66,7 +133,9 @@ pub(super) async fn get_peer_info(State(state): State<AppState>) -> Json<PeerInf
 
 pub(super) async fn get_peer_adapter_templates(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Json<Vec<PeerAdapterTemplate>> {
+    record_inbound_peer(&state, &headers, 0, 0);
     let rt = state.runtime.lock().expect("runtime mutex");
     let templates: Vec<PeerAdapterTemplate> = rt
         .engine
@@ -115,36 +184,57 @@ pub(super) async fn get_peers_adapter_templates(State(state): State<AppState>) -
     Json(json!({"templates": items}))
 }
 
-pub(super) async fn get_peer_bundles(State(state): State<AppState>) -> Json<Vec<String>> {
+pub(super) async fn get_peer_bundles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<Vec<String>> {
+    record_inbound_peer(&state, &headers, 0, 0);
     let rt = state.runtime.lock().expect("runtime mutex");
     Json(rt.engine.store.list_all_bundle_ids().unwrap_or_default())
 }
 
 pub(super) async fn get_peer_bundle_by_id(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(bundle_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let rt = state.runtime.lock().expect("runtime mutex");
-    match rt.engine.store.read_bundle(&bundle_id) {
-        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+    let bytes_res = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        rt.engine.store.read_bundle(&bundle_id)
+    };
+    match bytes_res {
+        Ok(bytes) => {
+            record_inbound_peer(&state, &headers, 0, 1);
+            (StatusCode::OK, bytes).into_response()
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
 pub(super) async fn post_peer_bundle(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    match SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &body) {
-        Ok(Some(bundle)) => (
-            StatusCode::OK,
-            Json(json!({"ingested": true, "bundleId": bundle.bundle_id})),
-        ),
-        Ok(None) => (
-            StatusCode::OK,
-            Json(json!({"ingested": false, "duplicate": true})),
-        ),
+    let ingest_res = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &body)
+    };
+    match ingest_res {
+        Ok(Some(bundle)) => {
+            record_inbound_peer(&state, &headers, 1, 0);
+            (
+                StatusCode::OK,
+                Json(json!({"ingested": true, "bundleId": bundle.bundle_id})),
+            )
+        }
+        Ok(None) => {
+            record_inbound_peer(&state, &headers, 0, 0);
+            (
+                StatusCode::OK,
+                Json(json!({"ingested": false, "duplicate": true})),
+            )
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": err.to_string()})),
@@ -154,10 +244,13 @@ pub(super) async fn post_peer_bundle(
 
 pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
-    let peers: Vec<Value> = rt
+    let now = Utc::now();
+    let mut seen_ids = BTreeSet::new();
+    let mut peers: Vec<Value> = rt
         .peers
         .iter()
         .map(|p| {
+            seen_ids.insert(p.id.clone());
             let st = rt.peer_stats.get(&p.id);
             json!({
                 "id": p.id,
@@ -177,6 +270,37 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
+
+    for inbound in rt.inbound_peers.values() {
+        if seen_ids.contains(&inbound.device_id) {
+            continue;
+        }
+        if (now - inbound.last_seen_at).num_seconds() > INBOUND_PEER_TTL_SECS {
+            continue;
+        }
+        let compat = if inbound.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+            Some(CompatibilityLevel::ExactMatch)
+        } else {
+            Some(CompatibilityLevel::Compatible)
+        };
+        peers.push(json!({
+            "id": inbound.device_id,
+            "name": inbound.device_name,
+            "baseUrl": inbound.listen_url,
+            "platform": inbound.platform,
+            "online": true,
+            "latencyMs": null,
+            "pulledBundles": inbound.received_bundles,
+            "pushedBundles": inbound.served_bundles,
+            "lastError": null,
+            "remoteVersion": inbound.version,
+            "protocolVersion": inbound.protocol_version,
+            "compatibility": compat,
+            "compatibilityDetail": "Connected via inbound LAN sync",
+            "addedAt": format_utc_millis(inbound.first_seen_at)
+        }));
+    }
+
     Json(json!({"peers": peers}))
 }
 
@@ -306,29 +430,26 @@ pub(super) async fn delete_peer(
         let mut rt = state.runtime.lock().expect("runtime mutex");
         rt.peers.retain(|p| p.id != peer_id);
         rt.peer_stats.remove(&peer_id);
+        rt.inbound_peers.remove(&peer_id);
         let _ = write_json_atomic(&rt.engine.data_dir().join("peers.json"), &rt.peers);
     }
     get_peers(State(state)).await
 }
 
 pub(super) async fn post_discover_peers(State(state): State<AppState>) -> Json<Value> {
-    let (local_id, local_urls) = {
+    let (local_id, port, local_urls) = {
         let rt = state.runtime.lock().expect("runtime mutex");
         let (_, all_urls) = resolve_advertised_urls(rt.bind_addr);
-        (rt.profile.device_id.clone(), all_urls)
+        (rt.profile.device_id.clone(), rt.bind_addr.port(), all_urls)
     };
-    let found: Vec<_> =
-        tokio::task::spawn_blocking(|| discover_lan_peers(Duration::from_millis(1200)))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|peer| {
-                peer.device_id.as_deref() != Some(local_id.as_str())
-                    && !local_urls.iter().any(|u| u == &peer.base_url)
-            })
-            .collect();
+    let target_port = if port == 0 { 18790 } else { port };
+    let found = discover_lan_peers_comprehensive(
+        target_port,
+        &local_id,
+        &local_urls,
+        Duration::from_millis(1600),
+    )
+    .await;
     Json(json!({"discovered": found}))
 }
 
@@ -338,6 +459,7 @@ pub(super) async fn post_sync_now(State(state): State<AppState>) -> Json<Value> 
 
 pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
+    let now = Utc::now();
     let (primary_url, all_lan_urls) = resolve_advertised_urls(rt.bind_addr);
     let mut devices = vec![json!({
         "deviceId": rt.profile.device_id,
@@ -350,7 +472,9 @@ pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
         "transportMode": "direct-lan-http"
     })];
     let mut edges = Vec::new();
+    let mut seen_ids = BTreeSet::new();
     for peer in &rt.peers {
+        seen_ids.insert(peer.id.clone());
         let st = rt.peer_stats.get(&peer.id);
         let online = st.map(|s| s.online).unwrap_or(false);
         let latency = st.and_then(|s| s.latency_ms);
@@ -371,6 +495,32 @@ pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
             "protocolLabel": "LAN HTTP Sync",
             "state": if online { "direct" } else { "offline" },
             "latencyMs": latency
+        }));
+    }
+    for inbound in rt.inbound_peers.values() {
+        if seen_ids.contains(&inbound.device_id) {
+            continue;
+        }
+        if (now - inbound.last_seen_at).num_seconds() > INBOUND_PEER_TTL_SECS {
+            continue;
+        }
+        devices.push(json!({
+            "deviceId": inbound.device_id,
+            "deviceName": inbound.device_name,
+            "platform": inbound.platform,
+            "online": true,
+            "isLocal": false,
+            "endpointHint": inbound.listen_url,
+            "latencyMs": null,
+            "transportMode": "direct-lan-http"
+        }));
+        edges.push(json!({
+            "id": format!("edge-in-{}", inbound.device_id),
+            "source": inbound.device_id,
+            "target": rt.profile.device_id,
+            "protocolLabel": "LAN HTTP Sync",
+            "state": "direct",
+            "latencyMs": null
         }));
     }
     Json(json!({

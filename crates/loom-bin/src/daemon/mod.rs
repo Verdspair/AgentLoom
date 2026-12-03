@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{delete, get, post, put};
+use chrono::DateTime;
 use chrono::Utc;
 use loom_core::engine::LoomEngine;
 use loom_core::env_coord::WorkspaceSyncMode;
@@ -19,8 +20,10 @@ use loom_core::pipeline::SyncPipeline;
 use loom_core::rollback::DEFAULT_RETAIN_SNAPSHOTS;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
 use loom_net::discovery::LanAdvertiser;
+use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
-    CompatibilityLevel, PeerClient, PeerConfig, PeerSyncStats, evaluate_compatibility,
+    CompatibilityLevel, LocalPeerIdentity, PeerClient, PeerConfig, PeerSyncStats,
+    evaluate_compatibility,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,12 +80,27 @@ impl Default for PersistedSettings {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct InboundPeerSeen {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub version: Option<String>,
+    pub protocol_version: Option<u16>,
+    pub listen_url: String,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub received_bundles: usize,
+    pub served_bundles: usize,
+}
+
 pub(super) struct DaemonRuntime {
     pub engine: LoomEngine,
     pub profile: DeviceProfile,
     pub bind_addr: SocketAddr,
     pub peers: Vec<PeerConfig>,
     pub peer_stats: BTreeMap<String, PeerSyncStats>,
+    pub inbound_peers: BTreeMap<String, InboundPeerSeen>,
     pub workspace_modes: BTreeMap<String, WorkspaceSyncMode>,
     pub workspaces: Vec<Value>,
     pub snapshot_targets: BTreeMap<String, PathBuf>,
@@ -133,12 +151,20 @@ impl AppState {
             .map(|p| p.base_url.clone())
             .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.bind_addr.port()));
 
+        let (primary_url, _) = resolve_advertised_urls(config.bind_addr);
+        let local_identity = LocalPeerIdentity {
+            device_id: profile.device_id.clone(),
+            device_name: profile.device_name.clone(),
+            platform: profile.platform.clone(),
+            listen_url: primary_url,
+        };
         let runtime = DaemonRuntime {
             engine,
             profile,
             bind_addr: config.bind_addr,
             peers,
             peer_stats: BTreeMap::new(),
+            inbound_peers: BTreeMap::new(),
             workspace_modes,
             workspaces,
             snapshot_targets,
@@ -151,7 +177,10 @@ impl AppState {
         };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
-            peer_client: Arc::new(PeerClient::default()),
+            peer_client: Arc::new(PeerClient::with_identity(
+                Duration::from_secs(5),
+                Some(local_identity),
+            )),
         })
     }
 
@@ -564,6 +593,17 @@ mod tests {
             .unwrap();
         assert_eq!(added["peers"][0]["online"], true);
         assert_eq!(added["peers"][0]["name"], "alice-win");
+
+        let b_peers: Value = client
+            .get(format!("http://{addr_b}/api/v1/peers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b_peers["peers"][0]["online"], true);
+        assert_eq!(b_peers["peers"][0]["name"], "alice-mac");
 
         let agent_dir = tmp.path().join("mac-agent");
         std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();

@@ -21,6 +21,14 @@ fn default_protocol_version() -> u16 {
     PROTOCOL_VERSION
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPeerIdentity {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub listen_url: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompatibilityLevel {
@@ -139,8 +147,16 @@ pub fn evaluate_compatibility(local_version: &str, remote: &PeerInfo) -> Compati
     }
 }
 
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(120)
+        .collect()
+}
+
 pub struct PeerClient {
     http: reqwest::Client,
+    identity: Option<LocalPeerIdentity>,
 }
 
 impl Default for PeerClient {
@@ -151,19 +167,42 @@ impl Default for PeerClient {
 
 impl PeerClient {
     pub fn new(timeout: Duration) -> Self {
+        Self::with_identity(timeout, None)
+    }
+
+    pub fn with_identity(timeout: Duration, identity: Option<LocalPeerIdentity>) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .expect("reqwest client builds");
-        Self { http }
+        Self { http, identity }
     }
 
-    fn with_compat_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        builder
+    fn with_compat_headers(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        builder = builder
             .header("X-AgentLoom-Protocol", PROTOCOL_VERSION.to_string())
-            .header("X-AgentLoom-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-AgentLoom-Version", env!("CARGO_PKG_VERSION"));
+        if let Some(ref id) = self.identity {
+            let dev_id = sanitize_header_value(&id.device_id);
+            let dev_name = sanitize_header_value(&id.device_name);
+            let platform = sanitize_header_value(&id.platform);
+            let listen_url = sanitize_header_value(&id.listen_url);
+            if !dev_id.is_empty() {
+                builder = builder.header("X-AgentLoom-Device-Id", dev_id);
+            }
+            if !dev_name.is_empty() {
+                builder = builder.header("X-AgentLoom-Device-Name", dev_name);
+            }
+            if !platform.is_empty() {
+                builder = builder.header("X-AgentLoom-Platform", platform);
+            }
+            if !listen_url.is_empty() {
+                builder = builder.header("X-AgentLoom-Listen-Url", listen_url);
+            }
+        }
+        builder
     }
 
     pub async fn fetch_info(&self, base_url: &str) -> Result<(PeerInfo, u64)> {

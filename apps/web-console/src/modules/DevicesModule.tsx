@@ -6,7 +6,7 @@ import {
   Trash2,
   XCircle
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ActionButton,
   CopyActionButton,
@@ -30,6 +30,7 @@ import { detectClientRuntime } from "../lib/clientEnv";
 import { useI18n } from "../lib/i18n";
 import { TERMUX_START_DAEMON_COMMAND } from "../lib/prompts";
 import { useConsoleStore, type DevicesTab } from "../store/consoleStore";
+import { loomTransport } from "../transport/loomTransport";
 import type { DiscoveredLanPeer } from "../types/loom";
 
 function platformText(
@@ -71,6 +72,7 @@ export function DevicesModule() {
   const [peerNameInput, setPeerNameInput] = useState("");
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
   const [diagTarget, setDiagTarget] = useState("");
+  const autoDiscoveredRef = useRef(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -106,6 +108,26 @@ export function DevicesModule() {
       setDiagTarget(network.diagnosticTarget);
     }
   }, [diagTarget, network?.diagnosticTarget]);
+
+  useEffect(() => {
+    if (
+      autoDiscoveredRef.current ||
+      activeTab !== "peers" ||
+      loomTransport.isDemoMode() ||
+      peers.length > 0
+    ) {
+      return;
+    }
+    autoDiscoveredRef.current = true;
+    discoverMutation
+      .mutateAsync()
+      .then((res) => {
+        if (res.discovered.length > 0) {
+          setDiscoveredPeers(res.discovered);
+        }
+      })
+      .catch(() => {});
+  }, [activeTab, discoverMutation, peers.length]);
 
   const handleAddPeer = async (baseUrl: string, name?: string) => {
     const trimmed = baseUrl.trim();
@@ -359,8 +381,18 @@ export function DevicesModule() {
                         className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
                       >
                         <div className="min-w-0">
-                          <div className="text-[13.5px] font-medium text-[var(--loom-text)]">
-                            {item.instanceName.split(".")[0]}
+                          <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
+                            <span>{item.instanceName.split(".")[0]}</span>
+                            {item.platform && (
+                              <span className="text-xs font-normal text-[var(--loom-text-muted)]">
+                                {platformText(item.platform, t)}
+                              </span>
+                            )}
+                            {item.version && (
+                              <span className="text-xs font-normal text-[var(--loom-text-muted)]">
+                                v{item.version}
+                              </span>
+                            )}
                           </div>
                           <div className="font-mono text-xs text-[var(--loom-text-muted)]">
                             {item.baseUrl}

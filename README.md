@@ -21,7 +21,7 @@
 
 ## Key Features
 
-- **Decentralized LAN P2P Sync**: Equal peer nodes discover each other via mDNS (`_agentloom._tcp.local.`) and synchronize directly over LAN HTTP/JSON (`TCP 18790`, proxy-bypassed via `.no_proxy()`). Single-direction connections perform bidirectional push and pull, and 3+ nodes converge via idempotent multi-hop gossip (`outbox` + `inbox`).
+- **Decentralized LAN P2P Sync & Multi-Layer Discovery**: Equal peer nodes discover each other automatically via parallel **mDNS (`_agentloom._tcp.local.`) + bounded active LAN/upstream `/24` HTTP probing (`TCP 18790`)**, working reliably even across double-NAT home routers or multicast-filtered Wi-Fi. Single-direction connections perform bidirectional push and pull, inbound peers are mutually displayed online via identity headers, and 3+ nodes converge via idempotent multi-hop gossip (`outbox` + `inbox`).
 - **Cross-Version Compatibility**: Peers negotiate protocol ranges via `/api/v1/peer/info` and request headers (`X-AgentLoom-Protocol`, `X-AgentLoom-Version`) with tolerant JSON deserialization.
 - **Zero-Preset Declarative Adapters**: Connect any open-source or closed-source agent using validated Adapter YAML v1 definitions, bounded read-only directory inspection (`loom inspect`), local MCP (`loom mcp --mode adapter`), or one-click sanitized template reuse from connected peers (`/api/v1/peer/adapter-templates`).
 - **Universal Handoff Layer (UHL v1.0) & Full-Text Search**: Normalizes extracted logs and SQLite allowlist slices into deterministic JCS-hashed records indexed in local `catalog.sqlite` (FTS5), exportable as Markdown/JSON, local MCP resources (`loom mcp --mode handoff`), or optional OpenAI-compatible refinement.

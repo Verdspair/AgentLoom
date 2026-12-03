@@ -45,12 +45,23 @@ pub(super) async fn get_overview(State(state): State<AppState>) -> Json<Value> {
             })
         })
         .collect();
-    let online_peers = rt.peer_stats.values().filter(|s| s.online).count();
+    let configured_ids: std::collections::BTreeSet<&str> =
+        rt.peers.iter().map(|p| p.id.as_str()).collect();
+    let now = Utc::now();
+    let live_inbound = rt
+        .inbound_peers
+        .values()
+        .filter(|p| {
+            !configured_ids.contains(p.device_id.as_str())
+                && (now - p.last_seen_at).num_seconds() <= 180
+        })
+        .count();
+    let online_peers = rt.peer_stats.values().filter(|s| s.online).count() + live_inbound;
     Json(json!({
         "localDeviceId": rt.profile.device_id,
         "localDeviceName": rt.profile.device_name,
         "onlineDevices": 1 + online_peers,
-        "totalDevices": 1 + rt.peers.len(),
+        "totalDevices": 1 + rt.peers.len() + live_inbound,
         "activeForkCount": rt.engine.apply.forks().len() + rt.conflicts.len(),
         "pendingDraftCount": rt.engine.pending_drafts().len(),
         "pendingApplyQueue": [],

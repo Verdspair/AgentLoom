@@ -97,6 +97,8 @@ export interface DiscoveredLanPeer {
   baseUrl: string;
   deviceId?: string | null;
   version?: string | null;
+  platform?: string | null;
+  discoverySource?: string | null;
 }
 
 export interface DiscoverPeersResponse {
