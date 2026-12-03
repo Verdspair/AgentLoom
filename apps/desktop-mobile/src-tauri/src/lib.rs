@@ -2,19 +2,65 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
-use tauri::Manager;
-use tauri_plugin_shell::ShellExt;
-use tauri_plugin_shell::process::CommandChild;
+use tauri::State;
 
 const DEFAULT_DAEMON_BASE: &str = "http://127.0.0.1:18790";
 
-#[derive(Default)]
-struct ManagedSidecar {
-    child: Mutex<Option<CommandChild>>,
+struct DaemonEndpointState {
+    base_url: Mutex<String>,
 }
 
+impl Default for DaemonEndpointState {
+    fn default() -> Self {
+        let initial = std::env::var("AGENTLOOM_DAEMON_URL")
+            .ok()
+            .and_then(|v| normalize_daemon_url(&v))
+            .unwrap_or_else(|| DEFAULT_DAEMON_BASE.to_string());
+        Self {
+            base_url: Mutex::new(initial),
+        }
+    }
+}
+
+impl DaemonEndpointState {
+    fn current(&self) -> String {
+        self.base_url
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_DAEMON_BASE.to_string())
+    }
+
+    fn set(&self, url: String) {
+        if let Ok(mut guard) = self.base_url.lock() {
+            *guard = url;
+        }
+    }
+}
+
+fn normalize_daemon_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(desktop)]
+enum SidecarHandle {
+    Tauri(tauri_plugin_shell::process::CommandChild),
+    Direct(std::process::Child),
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct ManagedSidecar {
+    child: Mutex<Option<SidecarHandle>>,
+}
+
+#[cfg(desktop)]
 impl ManagedSidecar {
-    fn set(&self, child: CommandChild) {
+    fn set(&self, child: SidecarHandle) {
         if let Ok(mut guard) = self.child.lock() {
             *guard = Some(child);
         }
@@ -22,18 +68,19 @@ impl ManagedSidecar {
 
     fn stop(&self) {
         if let Ok(mut guard) = self.child.lock()
-            && let Some(child) = guard.take()
+            && let Some(handle) = guard.take()
         {
-            let _ = child.kill();
+            match handle {
+                SidecarHandle::Tauri(child) => {
+                    let _ = child.kill();
+                }
+                SidecarHandle::Direct(mut child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
     }
-}
-
-fn daemon_base_url() -> String {
-    std::env::var("AGENTLOOM_DAEMON_URL")
-        .ok()
-        .filter(|v| v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:"))
-        .unwrap_or_else(|| DEFAULT_DAEMON_BASE.to_string())
 }
 
 fn build_local_client() -> Result<reqwest::Client, String> {
@@ -45,8 +92,9 @@ fn build_local_client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-async fn is_daemon_ready(client: &reqwest::Client) -> bool {
-    let url = format!("{}/api/v1/health", daemon_base_url());
+#[cfg(desktop)]
+async fn is_daemon_ready(client: &reqwest::Client, base_url: &str) -> bool {
+    let url = format!("{base_url}/api/v1/health");
     client
         .get(&url)
         .timeout(Duration::from_millis(450))
@@ -56,42 +104,79 @@ async fn is_daemon_ready(client: &reqwest::Client) -> bool {
 }
 
 #[cfg(desktop)]
+fn resolve_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .or_else(|_| std::env::var("HOST"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("agentloom-{}", std::env::consts::OS))
+}
+
+#[cfg(desktop)]
+fn spawn_portable_sibling_loom(args: &[&str]) -> Option<SidecarHandle> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let binary_name = if cfg!(windows) { "loom.exe" } else { "loom" };
+    let candidate = exe_dir.join(binary_name);
+    if !candidate.is_file() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(candidate);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().ok().map(SidecarHandle::Direct)
+}
+
+#[cfg(desktop)]
 fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use tauri_plugin_shell::ShellExt;
+
+    let base_url = app.state::<DaemonEndpointState>().current();
     let already_up = tauri::async_runtime::block_on(async {
         match build_local_client() {
-            Ok(client) => is_daemon_ready(&client).await,
+            Ok(client) => is_daemon_ready(&client, &base_url).await,
             Err(_) => false,
         }
     });
     if already_up {
         return;
     }
-    let host_name = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("agentloom-{}", std::env::consts::OS));
+    let host_name = resolve_device_name();
+    let args = [
+        "daemon",
+        "--bind",
+        "0.0.0.0:18790",
+        "--enable-webui",
+        "--enable-mdns",
+        "--device-name",
+        &host_name,
+        "--sync-interval-secs",
+        "5",
+    ];
 
-    if let Ok(cmd) = app.shell().sidecar("loom")
-        && let Ok((_rx, child)) = cmd
-            .args([
-                "daemon",
-                "--bind",
-                "0.0.0.0:18790",
-                "--enable-webui",
-                "--enable-mdns",
-                "--device-name",
-                &host_name,
-                "--sync-interval-secs",
-                "5",
-            ])
-            .spawn()
-    {
-        app.state::<ManagedSidecar>().set(child);
+    let spawned = app
+        .shell()
+        .sidecar("loom")
+        .ok()
+        .and_then(|cmd| cmd.args(args).spawn().ok())
+        .map(|(_rx, child)| SidecarHandle::Tauri(child))
+        .or_else(|| spawn_portable_sibling_loom(&args));
+
+    if let Some(handle) = spawned {
+        app.state::<ManagedSidecar>().set(handle);
         tauri::async_runtime::block_on(async {
             if let Ok(client) = build_local_client() {
-                for _ in 0..20 {
-                    if is_daemon_ready(&client).await {
+                for _ in 0..25 {
+                    if is_daemon_ready(&client, &base_url).await {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -102,7 +187,19 @@ fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn set_daemon_base_url(
+    endpoint: State<'_, DaemonEndpointState>,
+    url: String,
+) -> Result<String, String> {
+    let normalized = normalize_daemon_url(&url)
+        .ok_or_else(|| "daemon url must start with http:// or https://".to_string())?;
+    endpoint.set(normalized.clone());
+    Ok(normalized)
+}
+
+#[tauri::command]
 async fn loom_rpc(
+    endpoint: State<'_, DaemonEndpointState>,
     method: String,
     path: String,
     body: Option<Value>,
@@ -111,7 +208,7 @@ async fn loom_rpc(
     if !path.starts_with("/api/v1/") {
         return Err("invalid RPC path".into());
     }
-    let url = format!("{}{}", daemon_base_url(), path);
+    let url = format!("{}{}", endpoint.current(), path);
     let client = build_local_client()?;
     let mut req = match method.as_str() {
         "GET" => client.get(&url),
@@ -152,6 +249,7 @@ async fn loom_rpc(
 
 #[cfg(desktop)]
 fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::Manager;
     use tauri::WebviewUrl;
     use tauri::WebviewWindowBuilder;
     use tauri::menu::{Menu, MenuItem};
@@ -184,9 +282,10 @@ fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 }
             }
             "sync_now" => {
-                tauri::async_runtime::spawn(async {
+                let base_url = app_handle.state::<DaemonEndpointState>().current();
+                tauri::async_runtime::spawn(async move {
                     if let Ok(client) = build_local_client() {
-                        let url = format!("{}/api/v1/sync/now", daemon_base_url());
+                        let url = format!("{base_url}/api/v1/sync/now");
                         let _ = client.post(url).json(&serde_json::json!({})).send().await;
                     }
                 });
@@ -204,32 +303,44 @@ fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .manage(DaemonEndpointState::default())
+        .invoke_handler(tauri::generate_handler![loom_rpc, set_daemon_base_url]);
+
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_shell::init())
-        .manage(ManagedSidecar::default())
-        .invoke_handler(tauri::generate_handler![loom_rpc])
+        .manage(ManagedSidecar::default());
+
+    let app = builder
         .setup(|app| {
             #[cfg(desktop)]
             {
                 ensure_bundled_daemon_started(app.handle());
                 setup_desktop_tray(app.handle())?;
             }
+            let _ = app;
             Ok(())
-        });
-
-    let app = builder
+        })
         .build(tauri::generate_context!())
         .expect("failed to build AgentLoom Tauri shell");
 
     app.run(|app_handle, event| {
         #[cfg(desktop)]
-        match event {
-            tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
-                api.prevent_exit();
+        {
+            use tauri::Manager;
+            match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
+                    api.prevent_exit();
+                }
+                tauri::RunEvent::Exit => {
+                    app_handle.state::<ManagedSidecar>().stop();
+                }
+                _ => {}
             }
-            tauri::RunEvent::Exit => {
-                app_handle.state::<ManagedSidecar>().stop();
-            }
-            _ => {}
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = (app_handle, event);
         }
     });
 }

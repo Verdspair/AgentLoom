@@ -329,9 +329,16 @@ export class LoomTransport {
     if (this.baseUrl.startsWith("http://") || this.baseUrl.startsWith("https://")) {
       return `${this.baseUrl.replace(/^http/, "ws")}${DAEMON_API_PATHS.eventsWs}`;
     }
+    if (this.mode === "tauri-ipc") {
+      return `ws://127.0.0.1:18790${DAEMON_API_PATHS.eventsWs}`;
+    }
     if (typeof window !== "undefined" && window.location) {
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      return `${protocol}//${window.location.host}${DAEMON_API_PATHS.eventsWs}`;
+      const { protocol, host, hostname } = window.location;
+      if (protocol === "tauri:" || hostname === "tauri.localhost" || !host) {
+        return `ws://127.0.0.1:18790${DAEMON_API_PATHS.eventsWs}`;
+      }
+      const wsProto = protocol === "https:" ? "wss:" : "ws:";
+      return `${wsProto}//${host}${DAEMON_API_PATHS.eventsWs}`;
     }
     return `ws://127.0.0.1:18790${DAEMON_API_PATHS.eventsWs}`;
   }
