@@ -62,17 +62,13 @@ pub fn is_overlay_iface(name: &str, ip: Ipv4Addr) -> bool {
 }
 
 pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_loopback()
+    !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_link_local()
         || ip.is_multicast()
         || ip.is_broadcast()
         || ip.is_documentation()
-        || is_fakeip_v4(IpAddr::V4(ip))
-    {
-        return false;
-    }
-    true
+        || is_fakeip_v4(IpAddr::V4(ip)))
 }
 
 fn lan_priority(ip: Ipv4Addr, is_overlay: bool) -> u8 {
