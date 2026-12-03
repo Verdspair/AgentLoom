@@ -80,7 +80,7 @@ Open the printed LAN URL (default `http://127.0.0.1:18790` or `http://<LAN-IP>:1
 pnpm tauri:build
 ```
 
-This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform bundle (`.app` / `.dmg` on macOS, `.exe` on Windows).
+This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform installer (`.app` / `.dmg` on macOS, bilingual NSIS `-setup.exe` on Windows with Desktop + Start Menu shortcuts and automatic LAN-only `TCP 18790` firewall setup, and `.deb` / `.AppImage` on Linux).
 
 ### CLI Reference
 

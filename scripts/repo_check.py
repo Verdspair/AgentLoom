@@ -182,6 +182,12 @@ def check_zero_comments() -> list[str]:
                 hits = [(text[: m.start()].count("\n") + 1, "<!--") for m in re.finditer(r"<!--", text)]
             elif ext == ".py":
                 hits = scan_python_comments(text)
+            elif ext == ".nsh":
+                hits = [
+                    (idx, ";")
+                    for idx, line in enumerate(text.splitlines(), 1)
+                    if line.lstrip().startswith((";", "#"))
+                ]
             if hits:
                 errors.append(f"COMMENT {rel}: {hits[:5]}")
     return errors
@@ -223,6 +229,8 @@ def check_privacy() -> list[str]:
                 line_no = txt[: m.start()].count("\n") + 1
                 line_txt = txt.splitlines()[line_no - 1]
                 if pat == r"verdspair" and "github.com/Verdspair/AgentLoom" in line_txt:
+                    continue
+                if pat == r"192\.168\.\d+\.\d+" and m.group(0) == "192.168.0.0" and "192.168.0.0/16" in line_txt:
                     continue
                 if rel == "scripts/repo_check.py":
                     continue
