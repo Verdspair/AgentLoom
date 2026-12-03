@@ -5,15 +5,17 @@ use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::error::{NetError, Result};
-use crate::lan_ip::{detect_lan_ipv4s, is_usable_lan_ipv4};
+use crate::lan_ip::{detect_physical_lan_interfaces, is_usable_lan_ipv4};
 use crate::peer::{PROTOCOL_VERSION, PeerClient};
 
 pub const MDNS_SERVICE_TYPE: &str = "_agentloom._tcp.local.";
+pub const UDP_DISCOVERY_PORT: u16 = 18791;
+const MAX_OPEN_PER_SUBNET_GUARD: usize = 32;
 
 const COMMON_UPSTREAM_PREFIXES: &[(u8, u8, u8)] = &[
     (192, 168, 1),
@@ -45,6 +47,152 @@ pub struct DiscoveredPeer {
     pub discovery_source: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UdpBeaconPacket {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    device_name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    port: u16,
+}
+
+pub struct UdpBeaconResponder {
+    task: JoinHandle<()>,
+}
+
+impl UdpBeaconResponder {
+    pub async fn start(
+        device_id: String,
+        device_name: String,
+        platform: String,
+        http_port: u16,
+    ) -> Result<Self> {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), UDP_DISCOVERY_PORT);
+        let socket = UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| NetError::Invalid(format!("udp beacon bind failed: {e}")))?;
+        let _ = socket.set_broadcast(true);
+        let reply = serde_json::to_vec(&UdpBeaconPacket {
+            kind: "agentloom_announce_v1".into(),
+            device_id,
+            device_name,
+            platform,
+            version: env!("CARGO_PKG_VERSION").into(),
+            port: http_port,
+        })
+        .map_err(|e| NetError::Invalid(e.to_string()))?;
+
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((len, src)) = socket.recv_from(&mut buf).await {
+                if let Ok(pkt) = serde_json::from_slice::<UdpBeaconPacket>(&buf[..len])
+                    && pkt.kind == "agentloom_discover_v1"
+                {
+                    let _ = socket.send_to(&reply, src).await;
+                }
+            }
+        });
+        Ok(Self { task })
+    }
+
+    pub fn stop(self) {
+        self.task.abort();
+    }
+}
+
+pub async fn discover_udp_broadcast_peers(
+    local_device_id: &str,
+    timeout: Duration,
+) -> Vec<DiscoveredPeer> {
+    let Ok(socket) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await
+    else {
+        return Vec::new();
+    };
+    if socket.set_broadcast(true).is_err() {
+        return Vec::new();
+    }
+    let Ok(probe_bytes) = serde_json::to_vec(&UdpBeaconPacket {
+        kind: "agentloom_discover_v1".into(),
+        device_id: local_device_id.into(),
+        device_name: String::new(),
+        platform: String::new(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        port: 0,
+    }) else {
+        return Vec::new();
+    };
+
+    let mut targets = BTreeSet::new();
+    targets.insert(Ipv4Addr::BROADCAST);
+    for iface in detect_physical_lan_interfaces() {
+        if let Some(bcast) = iface.broadcast {
+            targets.insert(bcast);
+        }
+    }
+    for bcast_ip in &targets {
+        let dst = SocketAddr::new(IpAddr::V4(*bcast_ip), UDP_DISCOVERY_PORT);
+        let _ = socket.send_to(&probe_bytes, dst).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut found = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, src))) => {
+                let IpAddr::V4(src_ip) = src.ip() else {
+                    continue;
+                };
+                if !is_usable_lan_ipv4(src_ip) {
+                    continue;
+                }
+                let Ok(pkt) = serde_json::from_slice::<UdpBeaconPacket>(&buf[..len]) else {
+                    continue;
+                };
+                if pkt.kind != "agentloom_announce_v1"
+                    || pkt.device_id.is_empty()
+                    || pkt.device_id == local_device_id
+                {
+                    continue;
+                }
+                let peer_port = if pkt.port == 0 { 18790 } else { pkt.port };
+                if seen_ids.insert(pkt.device_id.clone()) {
+                    found.push(DiscoveredPeer {
+                        instance_name: if pkt.device_name.is_empty() {
+                            src_ip.to_string()
+                        } else {
+                            pkt.device_name
+                        },
+                        host: src_ip.to_string(),
+                        port: peer_port,
+                        base_url: format!("http://{src_ip}:{peer_port}"),
+                        device_id: Some(pkt.device_id),
+                        version: (!pkt.version.is_empty()).then_some(pkt.version),
+                        platform: (!pkt.platform.is_empty()).then_some(pkt.platform),
+                        discovery_source: Some("udp-broadcast".to_string()),
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+    found
+}
+
 pub struct LanAdvertiser {
     daemon: ServiceDaemon,
     fullname: String,
@@ -72,7 +220,10 @@ impl LanAdvertiser {
             ("id", device_id),
             ("os", std::env::consts::OS),
         ];
-        let lan_ips: Vec<IpAddr> = detect_lan_ipv4s().into_iter().map(IpAddr::V4).collect();
+        let lan_ips: Vec<IpAddr> = detect_physical_lan_interfaces()
+            .into_iter()
+            .map(|i| IpAddr::V4(i.ip))
+            .collect();
         let info = if lan_ips.is_empty() {
             ServiceInfo::new(MDNS_SERVICE_TYPE, &label, &host_name, (), port, &props[..])
                 .map_err(|err| NetError::Invalid(format!("mdns service info failed: {err}")))?
@@ -182,12 +333,12 @@ async fn is_gateway_reachable(a: u8, b: u8, c: u8) -> bool {
 }
 
 pub async fn discover_active_subnet_peers(port: u16, local_device_id: &str) -> Vec<DiscoveredPeer> {
-    let local_ips = detect_lan_ipv4s();
-    let local_ip_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
-    let mut subnet_prefixes: BTreeSet<(u8, u8, u8)> = local_ips
+    let phys_ifaces = detect_physical_lan_interfaces();
+    let local_ip_set: BTreeSet<Ipv4Addr> = phys_ifaces.iter().map(|i| i.ip).collect();
+    let mut subnet_prefixes: BTreeSet<(u8, u8, u8)> = phys_ifaces
         .iter()
-        .map(|ip| {
-            let o = ip.octets();
+        .map(|i| {
+            let o = i.ip.octets();
             (o[0], o[1], o[2])
         })
         .collect();
@@ -243,10 +394,21 @@ pub async fn discover_active_subnet_peers(port: u16, local_device_id: &str) -> V
         });
     }
 
-    let mut open_ips = Vec::new();
+    let mut open_by_subnet: BTreeMap<(u8, u8, u8), Vec<Ipv4Addr>> = BTreeMap::new();
     while let Some(res) = probes.join_next().await {
         if let Ok(Some(ip)) = res {
-            open_ips.push(ip);
+            let o = ip.octets();
+            open_by_subnet
+                .entry((o[0], o[1], o[2]))
+                .or_default()
+                .push(ip);
+        }
+    }
+
+    let mut open_ips = Vec::new();
+    for (_prefix, ips) in open_by_subnet {
+        if ips.len() <= MAX_OPEN_PER_SUBNET_GUARD {
+            open_ips.extend(ips);
         }
     }
 
@@ -293,14 +455,18 @@ pub async fn discover_lan_peers_comprehensive(
     local_urls: &[String],
     mdns_timeout: Duration,
 ) -> Vec<DiscoveredPeer> {
+    let udp_task = discover_udp_broadcast_peers(
+        local_device_id,
+        mdns_timeout.min(Duration::from_millis(650)),
+    );
     let mdns_task =
         tokio::task::spawn_blocking(move || discover_lan_peers(mdns_timeout).unwrap_or_default());
     let active_task = discover_active_subnet_peers(port, local_device_id);
-    let (mdns_res, active_peers) = tokio::join!(mdns_task, active_task);
+    let (udp_peers, mdns_res, active_peers) = tokio::join!(udp_task, mdns_task, active_task);
     let mdns_peers = mdns_res.unwrap_or_default();
 
     let mut by_key: BTreeMap<String, DiscoveredPeer> = BTreeMap::new();
-    for peer in mdns_peers.into_iter().chain(active_peers) {
+    for peer in mdns_peers.into_iter().chain(udp_peers).chain(active_peers) {
         if peer.device_id.as_deref() == Some(local_device_id) {
             continue;
         }
@@ -342,9 +508,9 @@ mod tests {
             device_id: Some("dev-win".into()),
             version: Some("0.1.0".into()),
             platform: Some("windows".into()),
-            discovery_source: Some("lan-scan".into()),
+            discovery_source: Some("udp-broadcast".into()),
         };
         assert_eq!(p1.device_id.as_deref(), Some("dev-win"));
-        assert_eq!(p1.discovery_source.as_deref(), Some("lan-scan"));
+        assert_eq!(p1.discovery_source.as_deref(), Some("udp-broadcast"));
     }
 }

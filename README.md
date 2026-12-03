@@ -112,7 +112,7 @@ loom env diff <dir> --json
 
 ## Networking & Permissions
 
-AgentLoom communicates strictly over **mDNS (`UDP 5353`)** and **LAN HTTP/JSON (`TCP 18790`)**. It does **not** use SSH, cloud relays, or VPNs.
+AgentLoom communicates over **UDP LAN Broadcast (`UDP 18791`)**, **mDNS (`UDP 5353`)**, and **LAN HTTP/JSON (`TCP 18790`)**—plus automatic DHCP peer IP roaming by persistent `deviceId` and secondary support for Mesh VPN overlay addresses (Tailscale `100.64.0.0/10` / ZeroTier / WireGuard). It does **not** use SSH or cloud accounts.
 
 | Platform | In-App Auth | First-Run OS Permission |
 |---|---|---|

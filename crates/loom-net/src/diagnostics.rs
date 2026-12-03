@@ -1,8 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::lan_ip::is_cgnat_overlay_v4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +34,26 @@ pub fn is_fakeip_v4(ip: IpAddr) -> bool {
     }
 }
 
+fn parse_or_resolve_target(host_port: &str) -> (Option<SocketAddr>, bool) {
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        return (Some(addr), false);
+    }
+    let with_default_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:18790")
+    };
+    if let Ok(addr) = with_default_port.parse::<SocketAddr>() {
+        return (Some(addr), false);
+    }
+    if let Ok(mut resolved) = with_default_port.to_socket_addrs()
+        && let Some(addr) = resolved.next()
+    {
+        return (Some(addr), true);
+    }
+    (None, true)
+}
+
 pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
     let trimmed = target_url_or_addr.trim();
     let host_port = trimmed
@@ -43,26 +65,38 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
         .unwrap_or(trimmed);
 
     let mut steps = Vec::new();
-    let parsed: Option<SocketAddr> = host_port.parse().ok();
+    let (resolved, used_dns) = parse_or_resolve_target(host_port);
 
-    match parsed {
+    match resolved {
         Some(addr) => {
             let fake = is_fakeip_v4(addr.ip());
+            let overlay = match addr.ip() {
+                IpAddr::V4(v4) => is_cgnat_overlay_v4(v4),
+                IpAddr::V6(_) => false,
+            };
+            let detail = if fake {
+                format!(
+                    "Address {} falls inside 198.18.0.0/15 FakeIP range",
+                    addr.ip()
+                )
+            } else if overlay {
+                format!(
+                    "Mesh VPN / overlay address {} (e.g. Tailscale/CGNAT)",
+                    addr.ip()
+                )
+            } else if used_dns {
+                format!("Resolved '{}' -> {}", host_port, addr)
+            } else {
+                format!("Direct numeric LAN address {}", addr.ip())
+            };
             steps.push(DiagnosticStep {
                 step: 1,
                 layer_name: "Address & FakeIP Check".into(),
                 status: if fake { "blocked" } else { "ok" }.into(),
-                detail: if fake {
-                    format!(
-                        "Address {} falls inside 198.18.0.0/16 FakeIP range",
-                        addr.ip()
-                    )
-                } else {
-                    format!("Direct numeric LAN address {}", addr.ip())
-                },
+                detail,
                 suggestion: if fake {
                     Some(
-                        "Add your LAN host to Mihomo/Clash fake-ip-filter or use direct LAN IPv4."
+                        "Add your LAN host to Clash/Mihomo fake-ip-filter or connect with the peer's direct LAN IPv4."
                             .into(),
                     )
                 } else {
@@ -71,7 +105,7 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
             });
 
             let started = Instant::now();
-            match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(850)) {
                 Ok(_) => {
                     let rtt = started.elapsed().as_millis();
                     steps.push(DiagnosticStep {
@@ -89,7 +123,7 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
                         status: "blocked".into(),
                         detail: format!("Failed to reach {addr}: {err}"),
                         suggestion: Some(
-                            "Verify loom daemon is running on the target machine and firewall permits the port on Private LAN."
+                            "Check that AgentLoom is running and firewall allows TCP 18790 on LAN. On public/campus Wi-Fi with AP client isolation, use a personal hotspot or Tailscale/ZeroTier overlay address."
                                 .into(),
                         ),
                     });
@@ -97,15 +131,15 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
             }
         }
         None => {
-            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18790);
             steps.push(DiagnosticStep {
                 step: 1,
-                layer_name: "Address & FakeIP Check".into(),
-                status: "warning".into(),
-                detail: format!(
-                    "Target '{host_port}' is not an IP:port; cross-subnet homes should prefer direct IP:port such as {fallback}"
+                layer_name: "Address & DNS Resolution".into(),
+                status: "blocked".into(),
+                detail: format!("Could not parse or resolve '{host_port}'"),
+                suggestion: Some(
+                    "Copy the peer's Local Address (IP:18790) directly from its Devices page, or verify mDNS/DNS."
+                        .into(),
                 ),
-                suggestion: Some("Enter the peer's IPv4 address and port directly.".into()),
             });
         }
     }
@@ -120,9 +154,10 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn detects_fakeip_and_probes_local_listener() {
+    fn detects_fakeip_overlay_and_probes_local_listener() {
         assert!(is_fakeip_v4(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5))));
         assert!(!is_fakeip_v4(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
 

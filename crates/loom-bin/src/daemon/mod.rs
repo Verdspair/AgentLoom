@@ -19,7 +19,7 @@ use loom_core::env_coord::WorkspaceSyncMode;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::rollback::DEFAULT_RETAIN_SNAPSHOTS;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
-use loom_net::discovery::LanAdvertiser;
+use loom_net::discovery::{LanAdvertiser, UdpBeaconResponder, discover_lan_peers_comprehensive};
 use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
     CompatibilityLevel, LocalPeerIdentity, PeerClient, PeerConfig, PeerSyncStats,
@@ -110,6 +110,7 @@ pub(super) struct DaemonRuntime {
     pub close_window_behavior: String,
     pub last_diagnostic_target: String,
     pub last_diagnostic_steps: Vec<Value>,
+    pub last_roam_scan_at: Option<DateTime<Utc>>,
 }
 
 impl DaemonRuntime {
@@ -174,6 +175,7 @@ impl AppState {
             close_window_behavior: persisted_settings.close_window_behavior,
             last_diagnostic_target,
             last_diagnostic_steps: Vec::new(),
+            last_roam_scan_at: None,
         };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
@@ -216,6 +218,7 @@ impl AppState {
 
         let mut total_pushed = 0usize;
         let mut total_pulled = 0usize;
+        let mut offline_peer_ids = Vec::new();
 
         for peer in peers_snapshot {
             let mut stats = PeerSyncStats {
@@ -249,6 +252,7 @@ impl AppState {
                 }
                 Err(err) => {
                     stats.last_error = Some(err.to_string());
+                    offline_peer_ids.push(peer.id.clone());
                     let mut rt = self.runtime.lock().expect("runtime mutex");
                     rt.peer_stats.insert(peer.id.clone(), stats);
                     continue;
@@ -297,6 +301,57 @@ impl AppState {
 
             let mut rt = self.runtime.lock().expect("runtime mutex");
             rt.peer_stats.insert(peer.id.clone(), stats);
+        }
+
+        if !offline_peer_ids.is_empty() {
+            let roam_ctx = {
+                let mut rt = self.runtime.lock().expect("runtime mutex");
+                let now = Utc::now();
+                let due = rt
+                    .last_roam_scan_at
+                    .is_none_or(|t| (now - t).num_seconds() >= 60);
+                if due && rt.bind_addr.port() != 0 {
+                    rt.last_roam_scan_at = Some(now);
+                    let (_, local_urls) = resolve_advertised_urls(rt.bind_addr);
+                    Some((
+                        rt.profile.device_id.clone(),
+                        rt.bind_addr.port(),
+                        local_urls,
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((local_id, port, local_urls)) = roam_ctx {
+                let discovered = discover_lan_peers_comprehensive(
+                    port,
+                    &local_id,
+                    &local_urls,
+                    Duration::from_millis(900),
+                )
+                .await;
+                if !discovered.is_empty() {
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    let mut updated = false;
+                    for peer in &mut rt.peers {
+                        if !offline_peer_ids.contains(&peer.id) {
+                            continue;
+                        }
+                        if let Some(found) = discovered
+                            .iter()
+                            .find(|d| d.device_id.as_deref() == Some(peer.id.as_str()))
+                            && found.base_url != peer.base_url
+                        {
+                            peer.base_url = found.base_url.clone();
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        let _ =
+                            write_json_atomic(&rt.engine.data_dir().join("peers.json"), &rt.peers);
+                    }
+                }
+            }
         }
 
         json!({
@@ -430,18 +485,23 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
 
 pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let state = AppState::open(&config)?;
-    let device_id = state
-        .runtime
-        .lock()
-        .expect("runtime mutex")
-        .profile
-        .device_id
-        .clone();
+    let (device_id, device_name, platform) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        (
+            rt.profile.device_id.clone(),
+            rt.profile.device_name.clone(),
+            rt.profile.platform.clone(),
+        )
+    };
     let _advertiser = if config.enable_mdns {
-        LanAdvertiser::start(&config.device_name, &device_id, config.bind_addr.port()).ok()
+        LanAdvertiser::start(&device_name, &device_id, config.bind_addr.port()).ok()
     } else {
         None
     };
+    let _udp_beacon =
+        UdpBeaconResponder::start(device_id, device_name, platform, config.bind_addr.port())
+            .await
+            .ok();
     if config.sync_interval_secs > 0 {
         let loop_state = state.clone();
         let interval = Duration::from_secs(config.sync_interval_secs.max(1));
