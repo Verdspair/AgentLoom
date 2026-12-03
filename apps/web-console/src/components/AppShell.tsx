@@ -10,6 +10,7 @@ import {
 import type { ReactNode } from "react";
 import { useHealthQuery, useOverviewQuery } from "../hooks/useLoomApi";
 import { useConsoleStore } from "../store/consoleStore";
+import { BrandMark } from "./BrandMark";
 import { loomTransport } from "../transport/loomTransport";
 import type { ConsoleModuleId } from "../types/loom";
 
@@ -87,9 +88,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--loom-bg)] text-[var(--loom-text)] lg:flex-row">
       <aside className="hidden w-[210px] shrink-0 flex-col border-r border-[var(--loom-border)] bg-[var(--loom-sidebar)] lg:flex">
         <div className="flex h-14 items-center gap-2.5 px-4">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--loom-primary-bg)] text-[11px] font-bold text-[var(--loom-primary-text)]">
-            L
-          </span>
+          <BrandMark className="h-6 w-6 shrink-0" />
           <span className="text-[14px] font-semibold tracking-tight">AgentLoom</span>
         </div>
 
@@ -153,9 +152,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--loom-border)] bg-[var(--loom-surface)] px-4 lg:hidden">
         <div className="flex items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--loom-primary-bg)] text-[11px] font-bold text-[var(--loom-primary-text)]">
-            L
-          </span>
+          <BrandMark className="h-6 w-6 shrink-0" />
           <span className="text-sm font-semibold">AgentLoom</span>
         </div>
         <div className="flex items-center gap-3">
