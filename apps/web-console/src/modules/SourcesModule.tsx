@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Check,
   FileUp,
+  FolderOpen,
   FolderSearch,
   Play,
   Plus,
@@ -33,6 +34,7 @@ import {
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
 import { formatBytes, formatRelativeIso } from "../lib/format";
+import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import {
   AI_COLLAB_ADAPTER_PROMPT,
   DEFAULT_MANUAL_ADAPTER_YAML,
@@ -125,6 +127,7 @@ export function SourcesModule() {
   const [editorDryRun, setEditorDryRun] = useState<DryRunResponse | null>(null);
 
   const [editingMappingKey, setEditingMappingKey] = useState<string | null>(null);
+  const canPickDir = canPickNativeDirectory();
   const [editingMappingValue, setEditingMappingValue] = useState("");
   const [envModalWorkspace, setEnvModalWorkspace] = useState<WorkspaceRecord | null>(null);
   const [envDiffData, setEnvDiffData] = useState<WorkspaceEnvDiffResponse | null>(null);
@@ -491,9 +494,23 @@ export function SourcesModule() {
                     type="text"
                     value={inspectPath}
                     onChange={(e) => setInspectPath(e.target.value)}
-                    placeholder="输入 Agent 数据目录路径"
-                    className="h-9 min-w-[260px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    placeholder="选择或输入 Agent 数据目录路径"
+                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
+                  {canPickDir && (
+                    <ActionButton
+                      variant="secondary"
+                      onClick={async () => {
+                        const dir = await pickNativeDirectory("选择 Agent 数据目录");
+                        if (dir) {
+                          setInspectPath(dir);
+                        }
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>选择文件夹</span>
+                    </ActionButton>
+                  )}
                   <ActionButton
                     variant="primary"
                     disabled={inspectMutation.isPending}
@@ -664,13 +681,30 @@ export function SourcesModule() {
                   </div>
                 </div>
 
-                <input
-                  type="text"
-                  value={editorAgentDataDir}
-                  onChange={(e) => setEditorAgentDataDir(e.target.value)}
-                  placeholder="数据目录（可选，留空沿用已有配置）"
-                  className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={editorAgentDataDir}
+                    onChange={(e) => setEditorAgentDataDir(e.target.value)}
+                    placeholder="数据目录（可选，留空沿用已有配置）"
+                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+                  />
+                  {canPickDir && (
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      onClick={async () => {
+                        const dir = await pickNativeDirectory("选择 Agent 数据目录");
+                        if (dir) {
+                          setEditorAgentDataDir(dir);
+                        }
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>选择文件夹</span>
+                    </ActionButton>
+                  )}
+                </div>
 
                 {editorView === "yaml" ? (
                   <div className="space-y-2">
@@ -995,6 +1029,21 @@ export function SourcesModule() {
 
                             {isEditing ? (
                               <div className="flex items-center gap-1.5">
+                                {canPickDir && (
+                                  <ActionButton
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={async () => {
+                                      const dir = await pickNativeDirectory("选择本地项目目录");
+                                      if (dir) {
+                                        setEditingMappingValue(dir);
+                                      }
+                                    }}
+                                  >
+                                    <FolderOpen className="h-3.5 w-3.5" />
+                                    <span>选目录</span>
+                                  </ActionButton>
+                                )}
                                 <ActionButton
                                   size="sm"
                                   variant="primary"

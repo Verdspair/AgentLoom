@@ -14,6 +14,7 @@ import {
   SegmentedControl,
   StatusDot
 } from "../components/StatusPrimitives";
+import { QrCodeCard } from "../components/QrCodeCard";
 import { TopologyCanvas } from "../components/TopologyCanvas";
 import {
   useAddPeerMutation,
@@ -501,21 +502,26 @@ export function DevicesModule() {
 
         {activeTab === "android" && (
           <div className="mx-auto w-full max-w-3xl space-y-4 px-5 py-6 lg:px-6">
-            <div className="space-y-3 rounded-xl border border-[var(--loom-border)] p-5">
-              <h2 className="text-[15px] font-semibold">浏览器访问</h2>
-              <p className="text-[13.5px] text-[var(--loom-text-secondary)]">
-                手机与电脑连接同一 Wi-Fi 后，打开下方地址即可查看会话并复制接力内容。
-              </p>
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
-                <code className="truncate font-mono text-[13px] text-[var(--loom-text)]">
-                  {localListenAddr}
-                </code>
-                <CopyActionButton
-                  text={localListenAddr}
-                  label="复制地址"
-                  size="sm"
-                  variant="secondary"
-                />
+            <div className="flex flex-col gap-5 rounded-xl border border-[var(--loom-border)] p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1 space-y-3">
+                <h2 className="text-[15px] font-semibold">手机扫码或浏览器直连</h2>
+                <p className="text-[13.5px] text-[var(--loom-text-secondary)]">
+                  手机与电脑连接同一 Wi-Fi 后，直接用手机相机扫描右侧二维码即可免安装打开，随时查看会话并复制接力内容。
+                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
+                  <code className="truncate font-mono text-[13px] text-[var(--loom-text)]">
+                    {localListenAddr}
+                  </code>
+                  <CopyActionButton
+                    text={localListenAddr}
+                    label="复制地址"
+                    size="sm"
+                    variant="secondary"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-center">
+                <QrCodeCard value={localListenAddr} size={144} />
               </div>
             </div>
 

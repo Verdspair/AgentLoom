@@ -3,6 +3,7 @@ import {
   Copy,
   Download,
   FileText,
+  FolderOpen,
   GitFork,
   MoreHorizontal,
   Play,
@@ -36,6 +37,7 @@ import {
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
+import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type { DiscoveredLanPeer, RefineSessionResponse, SessionRecord } from "../types/loom";
@@ -73,6 +75,7 @@ export function SessionsModule() {
   const [matWrittenPath, setMatWrittenPath] = useState<string | null>(null);
   const [nearbyPeers, setNearbyPeers] = useState<DiscoveredLanPeer[]>([]);
   const autoDiscoveredRef = useRef(false);
+  const canPickDir = canPickNativeDirectory();
 
   const [rollbackOpen, setRollbackOpen] = useState(false);
 
@@ -885,13 +888,30 @@ export function SessionsModule() {
             <label className="text-xs font-medium text-[var(--loom-text-muted)]">
               目标目录（留空则写入默认工作区 .agentloom/handoffs）
             </label>
-            <input
-              type="text"
-              value={matTargetDir}
-              onChange={(e) => setMatTargetDir(e.target.value)}
-              placeholder="例如本地 Agent 会话目录或项目目录"
-              className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={matTargetDir}
+                onChange={(e) => setMatTargetDir(e.target.value)}
+                placeholder="选择或输入本地 Agent 会话目录或项目目录"
+                className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+              />
+              {canPickDir && (
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    const dir = await pickNativeDirectory("选择写回目标目录");
+                    if (dir) {
+                      setMatTargetDir(dir);
+                    }
+                  }}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>选择</span>
+                </ActionButton>
+              )}
+            </div>
           </div>
 
           <div className="space-y-1.5">

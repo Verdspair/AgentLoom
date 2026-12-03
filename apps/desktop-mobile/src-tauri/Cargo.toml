@@ -25,3 +25,4 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "time"] }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "custom-protocol"] }
 tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
