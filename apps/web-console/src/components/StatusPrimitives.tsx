@@ -56,21 +56,26 @@ export function sessionStatusMeta(
 }
 
 export function InfoTooltip({ text, label }: { text: string; label?: string }) {
-  const [open, setOpen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const open = hovered || pinned;
   return (
     <span
       className="relative inline-flex items-center"
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
     >
       <button
         type="button"
         aria-label={label ?? text}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
+        onFocus={() => setHovered(true)}
+        onBlur={() => {
+          setHovered(false);
+          setPinned(false);
+        }}
         onClick={(e) => {
           e.stopPropagation();
-          setOpen((v) => !v);
+          setPinned((v) => !v);
         }}
         className="inline-flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--loom-text-muted)] transition-colors hover:text-[var(--loom-text)] focus:text-[var(--loom-text)] focus:outline-none"
       >
@@ -79,7 +84,7 @@ export function InfoTooltip({ text, label }: { text: string; label?: string }) {
       {open && (
         <span
           role="tooltip"
-          className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-60 -translate-x-1/2 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-elevated)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
+          className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-60 max-w-[75vw] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-elevated)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
         >
           {text}
         </span>
