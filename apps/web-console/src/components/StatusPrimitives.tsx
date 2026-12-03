@@ -84,7 +84,7 @@ export function InfoTooltip({ text, label }: { text: string; label?: string }) {
       {open && (
         <span
           role="tooltip"
-          className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-60 max-w-[75vw] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-elevated)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
+          className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-60 max-w-[75vw] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
         >
           {text}
         </span>
