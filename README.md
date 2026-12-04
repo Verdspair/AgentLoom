@@ -50,9 +50,9 @@ flowchart LR
 |---|---|
 | `crates/loom-adapter` | Declarative Adapter YAML v1 (offline Draft 2020-12 Schema), 4-layer inheritance, cross-OS `PathRef`, directory inspector, and 4 collection blocks (`TextLogBlock`, `SqliteSliceBlock`, `WorkspaceAssetBlock`, `AgentGraphBlock`). |
 | `crates/loom-core` | `LoomEngine`, content-addressed `AuthorityStore`, `SyncPipeline`, UHL v1.0 extraction & optional refiner, FTS5 `catalog.sqlite`, `EventBus`, `RollbackVault`, `ApplyCoordinator`, `materialize`, and `EnvCoordinator`. |
-| `crates/loom-net` | Direct HTTP/JSON `PeerClient`, cross-version compatibility negotiation, real LAN IPv4 detection (`lan_ip`, FakeIP-filtered), mDNS discovery (`mdns-sd`), and peer connectivity diagnostics. |
+| `crates/loom-net` | Direct HTTP/JSON `PeerClient`, cross-version compatibility negotiation, interface-aware LAN/overlay IPv4 detection (`lan_ip`), 3-layer LAN discovery (UDP broadcast `18791` + mDNS + bounded active subnet probe), DHCP peer roaming, and hostname/IP diagnostics. |
 | `crates/loom-bin` | Single multi-mode `loom` binary (`daemon`, `inspect`, `adapter`, `mcp`, `sync`, `env`) with optional compile-time `embed-webui` asset embedding. |
-| `apps/web-console` | 4-tab console (`会话` / `设备` / `接入` / `设置`) built with React 19, TypeScript, Vite 6, Tailwind v4, CodeMirror 6, `@xyflow/react`, ECharts, and offline `qrcode` SVG. |
+| `apps/web-console` | Flattened bilingual (`zh-CN`/`en`) 4-nav console (`会话` / `设备` / `同步内容` / `设置`, max 1 sub-view, client-native adaptation) built with React 19, TypeScript, Vite 6, Tailwind v4, CodeMirror 6, `@xyflow/react`, ECharts, and offline `qrcode` SVG. |
 | `apps/desktop-mobile` | Tauri 2 shell bundling `loom` via official `externalBin` sidecar, system tray, and native folder picker (`tauri-plugin-dialog`). |
 | `scripts/` | `repo_check.py` (zero-comment & privacy gate) and `stage_sidecar.py` (cross-platform `embed-webui` sidecar staging). |
 
@@ -72,7 +72,7 @@ pnpm build:web
 cargo run -p loom-bin --features embed-webui -- daemon --enable-webui --enable-mdns
 ```
 
-Open the printed LAN URL (default `http://127.0.0.1:18790` or `http://<LAN-IP>:18790`) in a browser, or scan the QR code under **设备 → 手机接入** from a phone on the same Wi-Fi.
+Open the printed LAN URL (default `http://127.0.0.1:18790` or `http://<LAN-IP>:18790`) in a browser, or click **Mobile QR / 手机扫码** in **Devices / 设备** from a desktop client to scan from a phone on the same Wi-Fi.
 
 ### Build Desktop Launcher
 
@@ -80,7 +80,7 @@ Open the printed LAN URL (default `http://127.0.0.1:18790` or `http://<LAN-IP>:1
 pnpm tauri:build
 ```
 
-This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform installer (`.app` / `.dmg` on macOS, bilingual NSIS `-setup.exe` on Windows with Desktop + Start Menu shortcuts and automatic LAN-only `TCP 18790` firewall setup, and `.deb` / `.AppImage` on Linux).
+This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform installer (`.app` / `.dmg` on macOS, bilingual NSIS `-setup.exe` on Windows with Desktop + Start Menu shortcuts and automatic LAN-only `TCP 18790` / `UDP 18791` firewall setup, and `.deb` / `.AppImage` on Linux).
 
 ### CLI Reference
 

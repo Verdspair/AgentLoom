@@ -11,11 +11,16 @@
   - 统一根目录 Rust + pnpm + Tauri 2 Monorepo 与 GitHub Actions Linux CI（全绿通过）。
   - 完成 macOS（`AgentLoom.app` / `.dmg`）与 Windows 11（`AgentLoom.exe` + `loom.exe`）一体化启动器，采用 M1「双丝入梭」全平台品牌图标，默认启用真实局域网 IP 识别、mDNS 发现与内嵌静态 WebUI。
   - 完成 `/api/v1/peer/info` 跨版本协议协商、3 节点多跳去中心化 Gossip 扩散（`outbox` + `inbox`）、首页自动发现一键连、对等脱敏 Adapter 规则一键复用、手机接入离线 SVG 二维码以及桌面原生文件夹选择弹窗。
-- **阶段 3：安全可选写回与多工作区路由**
+- **阶段 3：安全可选写回、全场景通用网络与三端官方安装器**
   - 完成 `loom-core::materialize` 透明 JSONL 写回、跨系统路径改写、写前 `RollbackVault` 快照精准还原、多工作区同步路由、`settings.json` 持久化与真实磁盘占用统计。
+  - 完成全场景 3 层发现引擎（UDP 18791 局域网定向广播 + 修复后 mDNS + 有界物理/可达上级 `/24` 探测带 TUN 劫持保护）、容器/虚网卡过滤与 Mesh VPN 覆盖网次选、非对称 NAT 双向在线感知、按持久 `deviceId` 的 DHCP 自动漫游自愈，以及域名/IP/AP 隔离诊断。
+  - 完成官方跨平台安装器流水线（`.github/workflows/release.yml`）：macOS `.dmg`、Windows 中英自适应 NSIS `Setup.exe`（桌面与开始菜单快捷方式 + 自动放行并卸载清理仅局域网 `TCP 18790` / `UDP 18791` 防火墙钩子）、Linux `.deb` / `.AppImage`。
+- **阶段 4：全客户端原生适配、中英双语与扁平化交互体验**
+  - 正式版彻底移除静默回退假演示数据逻辑（仅显式 `forceDemo` / `?demo=1` 启用），拉顺前后端 RPC 与探测超时层级，新增诚实断连状态与重试机制。
+  - 所有客户端收敛为 4 栏扁平导航（`会话` / `设备` / `同步内容` / `设置`，最多 1 层子视图）：会话页支持时间分组、智能筛选、1 主 1 次动作条、原地「摘要/完整记录」阅读、内置分叉处理弹窗、自动预填写回路径与移动端全屏二级详情；设备页合并为单页原地诊断 + 右上角「拓扑视图」与「手机扫码」；同步内容页提供 3 步选路卡片与项目路径/环境默认折叠；设置页按客户端形态裁剪为「常规 / 存储与安全」2 页，全站支持 `zh-CN` / `en` 双语与不透明 `InfoTooltip`。
 
 ## 后续阶段
 
-- **真实 Agent 实战接入（需用户授权目录范围）**：只读 `loom inspect` 探测并配置 Prime Agent / Codex / Qoder / WorkBuddy 等日常工具（严格排除凭据文件与密钥表），验证跨机实战同步。
-- **Windows 自动安装器与移动端真机**：打包带局域网 `18790` 防火墙自动放行规则的 Windows `.msi`/NSIS 安装包，并完成 Tauri 2 Android APK / Termux `loom` 实机验证。
-- **Linux 桌面实机验证**：完成主流 Linux 发行版原生桌面 GUI 与安装包验收。
+- **真实 Agent 实战接入（需用户授权目录范围）**：只读 `loom inspect` 探测并配置日常 AI 编程工具（严格排除凭据文件与密钥表），验证跨机实战同步。
+- **实机安装器与移动端真机验证**：在真实 Windows 上手工双击验收 NSIS `Setup.exe` 安装与卸载流程，并完成 Tauri 2 Android APK / Termux `loom` 实机验证。
+- **Linux 桌面实机验证**：完成主流 Linux 发行版原生桌面 GUI 与 `.deb` / `.AppImage` 实机验收。
