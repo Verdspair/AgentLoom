@@ -119,7 +119,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <nav className="flex-1 space-y-1 px-2.5 py-2">
           {NAV_ITEMS.map((item) => {
             const active = activeModule === item.id;
-            const badgeCount = item.id === "settings" ? openForks : 0;
+            const badgeCount = item.id === "sessions" ? openForks : 0;
 
             return (
               <button
@@ -218,16 +218,22 @@ export function AppShell({ children }: { children: ReactNode }) {
       <nav className="fixed right-0 bottom-0 left-0 z-40 grid min-h-14 grid-cols-4 border-t border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] backdrop-blur-md lg:hidden">
         {NAV_ITEMS.map((item) => {
           const active = activeModule === item.id;
+          const badgeCount = item.id === "sessions" ? openForks : 0;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setActiveModule(item.id)}
-              className={`flex cursor-pointer flex-col items-center justify-center gap-1 text-xs font-medium ${
+              className={`relative flex cursor-pointer flex-col items-center justify-center gap-1 text-xs font-medium ${
                 active ? "text-[var(--loom-text)]" : "text-[var(--loom-text-muted)]"
               }`}
             >
-              {item.icon}
+              <span className="relative">
+                {item.icon}
+                {badgeCount > 0 && (
+                  <span className="absolute -top-1 -right-2 h-2 w-2 rounded-full bg-[var(--loom-warn)]" />
+                )}
+              </span>
               <span>{t(item.labelKey)}</span>
             </button>
           );

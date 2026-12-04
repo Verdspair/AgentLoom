@@ -1,38 +1,35 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useConsoleStore } from "../store/consoleStore";
 
-describe("consoleStore 4-tab navigation state", () => {
+describe("consoleStore flattened 4-nav state", () => {
   beforeEach(() => {
     useConsoleStore.setState({
       activeModule: "sessions",
-      devicesInitialTab: "peers",
+      devicesView: "list",
       sourcesInitialTab: "agents",
       settingsInitialTab: "general",
-      storageInitialSubTab: "conflicts",
       selectedConflictId: null,
       globalQuery: ""
     });
   });
 
-  it("defaults to sessions and routes cross-module shortcuts accurately", () => {
+  it("defaults to sessions and routes flattened cross-module shortcuts accurately", () => {
     expect(useConsoleStore.getState().activeModule).toBe("sessions");
 
     useConsoleStore.getState().openSourcesTab("projects");
     expect(useConsoleStore.getState().activeModule).toBe("sources");
     expect(useConsoleStore.getState().sourcesInitialTab).toBe("projects");
 
-    useConsoleStore.getState().openDevicesTab("diagnose");
+    useConsoleStore.getState().openDevicesView("topology");
     expect(useConsoleStore.getState().activeModule).toBe("devices");
-    expect(useConsoleStore.getState().devicesInitialTab).toBe("diagnose");
+    expect(useConsoleStore.getState().devicesView).toBe("topology");
 
-    useConsoleStore.getState().openConflictInSettings("conf_fork_01");
-    expect(useConsoleStore.getState().activeModule).toBe("settings");
-    expect(useConsoleStore.getState().settingsInitialTab).toBe("storage");
-    expect(useConsoleStore.getState().storageInitialSubTab).toBe("conflicts");
+    useConsoleStore.getState().openConflictInSessions("conf_fork_01");
+    expect(useConsoleStore.getState().activeModule).toBe("sessions");
     expect(useConsoleStore.getState().selectedConflictId).toBe("conf_fork_01");
 
-    useConsoleStore.getState().openSettingsTab("model");
+    useConsoleStore.getState().openSettingsTab("storage");
     expect(useConsoleStore.getState().activeModule).toBe("settings");
-    expect(useConsoleStore.getState().settingsInitialTab).toBe("model");
+    expect(useConsoleStore.getState().settingsInitialTab).toBe("storage");
   });
 });

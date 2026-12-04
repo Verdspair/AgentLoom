@@ -1,21 +1,27 @@
 import {
+  ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  List,
+  Network,
   Plus,
+  QrCode,
   Radar,
   RefreshCw,
   Trash2,
   XCircle
 } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { QrCodeCard } from "../components/QrCodeCard";
 import {
   ActionButton,
   CopyActionButton,
   EmptyState,
   InfoTooltip,
-  SegmentedControl,
+  ModalDialog,
   StatusDot
 } from "../components/StatusPrimitives";
-import { QrCodeCard } from "../components/QrCodeCard";
 import { TopologyCanvas } from "../components/TopologyCanvas";
 import {
   useAddPeerMutation,
@@ -29,9 +35,9 @@ import {
 import { detectClientRuntime } from "../lib/clientEnv";
 import { useI18n } from "../lib/i18n";
 import { TERMUX_START_DAEMON_COMMAND } from "../lib/prompts";
-import { useConsoleStore, type DevicesTab } from "../store/consoleStore";
+import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
-import type { DiscoveredLanPeer } from "../types/loom";
+import type { DiagnosticStepResult, DiscoveredLanPeer } from "../types/loom";
 
 function platformText(
   platform: string,
@@ -60,23 +66,83 @@ function platformText(
   }
 }
 
+function DiagnosticStepsInline({
+  steps,
+  loading,
+  loadingLabel,
+  emptyLabel,
+  hideLabel,
+  onHide
+}: {
+  steps: DiagnosticStepResult[];
+  loading: boolean;
+  loadingLabel: string;
+  emptyLabel: string;
+  hideLabel: string;
+  onHide: () => void;
+}) {
+  return (
+    <div className="space-y-3 border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 px-4 py-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[var(--loom-text-muted)]">
+          {loading ? loadingLabel : null}
+        </span>
+        <ActionButton size="sm" variant="ghost" onClick={onHide}>
+          <span>{hideLabel}</span>
+        </ActionButton>
+      </div>
+
+      {!loading && steps.length === 0 ? (
+        <p className="text-xs text-[var(--loom-text-muted)]">{emptyLabel}</p>
+      ) : (
+        <div className="space-y-2.5">
+          {steps.map((step) => {
+            const isOk = step.status === "ok";
+            return (
+              <div key={`${step.step}-${step.layerName}`} className="space-y-1">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--loom-text)]">
+                  {isOk ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--loom-success)]" />
+                  ) : (
+                    <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--loom-danger)]" />
+                  )}
+                  <span>{step.layerName}</span>
+                </div>
+                <p className="pl-5.5 text-xs text-[var(--loom-text-secondary)]">{step.detail}</p>
+                {step.suggestion && (
+                  <p className="pl-5.5 text-xs text-[var(--loom-warn)]">{step.suggestion}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DevicesModule() {
   const { locale, t } = useI18n();
-  const runtime = detectClientRuntime();
+  const runtime = useMemo(() => detectClientRuntime(), []);
   const pushToast = useConsoleStore((s) => s.pushToast);
-  const initialTab = useConsoleStore((s) => s.devicesInitialTab);
+  const devicesView = useConsoleStore((s) => s.devicesView);
+  const openDevicesView = useConsoleStore((s) => s.openDevicesView);
 
-  const [activeTab, setActiveTab] = useState<DevicesTab>(initialTab);
+  const isTopologyView = !runtime.isMobileClient && devicesView === "topology";
+
+  const [mobileQrOpen, setMobileQrOpen] = useState(false);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [peerUrlInput, setPeerUrlInput] = useState("");
   const [peerNameInput, setPeerNameInput] = useState("");
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
+  const [expandedPeerId, setExpandedPeerId] = useState<string | null>(null);
+  const [diagnosingPeerId, setDiagnosingPeerId] = useState<string | null>(null);
+  const [peerDiagSteps, setPeerDiagSteps] = useState<Record<string, DiagnosticStepResult[]>>({});
+  const [manualDiagOpen, setManualDiagOpen] = useState(false);
   const [diagTarget, setDiagTarget] = useState("");
+  const [manualDiagnosing, setManualDiagnosing] = useState(false);
+  const [manualDiagSteps, setManualDiagSteps] = useState<DiagnosticStepResult[]>([]);
   const autoDiscoveredRef = useRef(false);
-
-  useEffect(() => {
-    setActiveTab(initialTab);
-  }, [initialTab]);
 
   const { data: network } = useNetworkQuery();
   const { data: peersData } = usePeersQuery();
@@ -112,7 +178,7 @@ export function DevicesModule() {
   useEffect(() => {
     if (
       autoDiscoveredRef.current ||
-      activeTab !== "peers" ||
+      isTopologyView ||
       loomTransport.isDemoMode() ||
       peers.length > 0
     ) {
@@ -127,7 +193,7 @@ export function DevicesModule() {
         }
       })
       .catch(() => {});
-  }, [activeTab, discoverMutation, peers.length]);
+  }, [discoverMutation, isTopologyView, peers.length]);
 
   const handleAddPeer = async (baseUrl: string, name?: string) => {
     const trimmed = baseUrl.trim();
@@ -171,6 +237,15 @@ export function DevicesModule() {
   const handleRemovePeer = async (peerId: string, peerName: string) => {
     try {
       await removePeerMutation.mutateAsync(peerId);
+      setExpandedPeerId((curr) => (curr === peerId ? null : curr));
+      setPeerDiagSteps((prev) => {
+        if (!(peerId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
       pushToast({
         tone: "info",
         title: t("devices.removedPeer", { name: peerName })
@@ -209,18 +284,15 @@ export function DevicesModule() {
     }
   };
 
-  const handleRunDiagnose = async (targetOverride?: string) => {
-    const target = (targetOverride ?? diagTarget).trim();
-    if (!target) {
-      pushToast({
-        tone: "warn",
-        title: locale === "zh-CN" ? "请输入目标地址" : "Enter a target address"
-      });
-      return;
-    }
-    setDiagTarget(target);
+  const handleTestPeer = async (peerId: string, baseUrl: string) => {
+    setExpandedPeerId(peerId);
+    setDiagnosingPeerId(peerId);
     try {
-      await diagnoseMutation.mutateAsync(target);
+      const res = await diagnoseMutation.mutateAsync(baseUrl);
+      setPeerDiagSteps((prev) => ({
+        ...prev,
+        [peerId]: res.diagnosticSteps ?? []
+      }));
     } catch (err) {
       pushToast({
         tone: "danger",
@@ -232,6 +304,38 @@ export function DevicesModule() {
               ? "请检查地址格式"
               : "Check the address format"
       });
+    } finally {
+      setDiagnosingPeerId((curr) => (curr === peerId ? null : curr));
+    }
+  };
+
+  const handleManualDiagnoseSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const target = diagTarget.trim();
+    if (!target) {
+      pushToast({
+        tone: "warn",
+        title: locale === "zh-CN" ? "请输入目标地址" : "Enter a target address"
+      });
+      return;
+    }
+    setManualDiagnosing(true);
+    try {
+      const res = await diagnoseMutation.mutateAsync(target);
+      setManualDiagSteps(res.diagnosticSteps ?? []);
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: locale === "zh-CN" ? "检测失败" : "Check failed",
+        detail:
+          err instanceof Error
+            ? err.message
+            : locale === "zh-CN"
+              ? "请检查地址格式"
+              : "Check the address format"
+      });
+    } finally {
+      setManualDiagnosing(false);
     }
   };
 
@@ -257,41 +361,74 @@ export function DevicesModule() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
-        <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">{t("devices.title")}</h1>
-          <SegmentedControl
-            size="sm"
-            value={activeTab}
-            onChange={setActiveTab}
-            options={[
-              { value: "peers", label: t("devices.tabPeers") },
-              { value: "topology", label: t("devices.tabTopology") },
-              { value: "diagnose", label: t("devices.tabDiagnose") },
-              { value: "android", label: t("devices.tabMobile") }
-            ]}
-          />
-        </div>
+      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2 sm:px-5 lg:px-6">
+        <h1 className="text-[18px] font-semibold tracking-tight">{t("devices.title")}</h1>
 
-        <ActionButton
-          variant="secondary"
-          size="sm"
-          disabled={syncNowMutation.isPending}
-          onClick={() => void handleSyncNow()}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
-          <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
-        </ActionButton>
+        <div className="flex flex-wrap items-center gap-2">
+          {!runtime.isMobileClient && (
+            <>
+              <ActionButton
+                variant="ghost"
+                size="sm"
+                onClick={() => openDevicesView(isTopologyView ? "list" : "topology")}
+              >
+                {isTopologyView ? (
+                  <List className="h-3.5 w-3.5" />
+                ) : (
+                  <Network className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {isTopologyView ? t("devices.listBtn") : t("devices.topologyBtn")}
+                </span>
+              </ActionButton>
+              <ActionButton
+                variant="secondary"
+                size="sm"
+                onClick={() => setMobileQrOpen(true)}
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                <span>{t("devices.mobileBtn")}</span>
+              </ActionButton>
+            </>
+          )}
+
+          <ActionButton
+            variant="primary"
+            size="sm"
+            disabled={syncNowMutation.isPending}
+            onClick={() => void handleSyncNow()}
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`}
+            />
+            <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
+          </ActionButton>
+        </div>
       </div>
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
-        {activeTab === "peers" && (
-          <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
-            <div className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-3">
+        {isTopologyView ? (
+          <div className="mx-auto w-full max-w-5xl space-y-4 px-4 py-5 sm:px-5 lg:px-6">
+            <div className="flex items-center justify-between">
+              <ActionButton size="sm" variant="ghost" onClick={() => openDevicesView("list")}>
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>{t("devices.backToPeers")}</span>
+              </ActionButton>
+            </div>
+            <TopologyCanvas
+              devices={devices}
+              edges={edges}
+              selectedDeviceId={selectedDeviceId}
+              onSelectDevice={setSelectedDeviceId}
+            />
+          </div>
+        ) : (
+          <div className="mx-auto w-full max-w-4xl space-y-5 px-4 py-5 sm:px-5 lg:px-6">
+            <section className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-3.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3 text-[13px]">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
                   <span className="text-[var(--loom-text-muted)]">{t("devices.localAddr")}</span>
-                  <code className="font-mono text-[13px] font-medium text-[var(--loom-text)]">
+                  <code className="break-all font-mono text-[13px] font-medium text-[var(--loom-text)]">
                     {localListenAddr}
                   </code>
                   <span className="text-xs text-[var(--loom-text-muted)]">
@@ -309,14 +446,15 @@ export function DevicesModule() {
                   }
                 />
               </div>
+
               {alternateLanUrls.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs text-[var(--loom-text-muted)]">
                   <span>{t("devices.otherNics")}</span>
                   {alternateLanUrls.map((url) => (
                     <CopyActionButton
                       key={url}
                       text={url}
-                      label={url.replace(/^http:\/\//, "")}
+                      label={url.replace("http://", "").replace("https://", "")}
                       copiedLabel={t("common.copied")}
                       size="sm"
                       variant="ghost"
@@ -327,321 +465,320 @@ export function DevicesModule() {
                   ))}
                 </div>
               )}
-            </div>
+            </section>
 
-            <form
-              onSubmit={handleFormSubmit}
-              className="flex flex-wrap items-center gap-2.5"
-            >
-              <input
-                type="text"
-                value={peerUrlInput}
-                onChange={(e) => setPeerUrlInput(e.target.value)}
-                placeholder={t("devices.peerAddrPlaceholder")}
-                className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-              <input
-                type="text"
-                value={peerNameInput}
-                onChange={(e) => setPeerNameInput(e.target.value)}
-                placeholder={t("devices.peerNamePlaceholder")}
-                className="h-9 w-40 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-              <ActionButton
-                type="submit"
-                variant="primary"
-                disabled={addPeerMutation.isPending || syncNowMutation.isPending}
+            <section className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4">
+              <form
+                onSubmit={handleFormSubmit}
+                className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span>
-                  {addPeerMutation.isPending ? t("devices.connecting") : t("devices.connect")}
-                </span>
-              </ActionButton>
-              <ActionButton
-                variant="secondary"
-                disabled={discoverMutation.isPending}
-                onClick={() => void handleDiscoverLan()}
-              >
-                <Radar className={`h-3.5 w-3.5 ${discoverMutation.isPending ? "animate-spin" : ""}`} />
-                <span>{t("devices.discover")}</span>
-              </ActionButton>
-            </form>
-
-            {discoveredPeers.length > 0 && (
-              <div className="space-y-2">
-                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("devices.discoveredTitle", { count: discoveredPeers.length })}
-                </div>
-                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                  {discoveredPeers.map((item) => {
-                    const alreadyAdded = peers.some((p) => p.baseUrl === item.baseUrl);
-                    return (
-                      <div
-                        key={`${item.baseUrl}-${item.instanceName}`}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
-                            <span>{item.instanceName.split(".")[0]}</span>
-                            {item.platform && (
-                              <span className="text-xs font-normal text-[var(--loom-text-muted)]">
-                                {platformText(item.platform, t)}
-                              </span>
-                            )}
-                            {item.version && (
-                              <span className="text-xs font-normal text-[var(--loom-text-muted)]">
-                                v{item.version}
-                              </span>
-                            )}
-                          </div>
-                          <div className="font-mono text-xs text-[var(--loom-text-muted)]">
-                            {item.baseUrl}
-                          </div>
-                        </div>
-                        <ActionButton
-                          size="sm"
-                          variant="secondary"
-                          disabled={addPeerMutation.isPending}
-                          onClick={() =>
-                            void handleAddPeer(item.baseUrl, item.instanceName.split(".")[0])
-                          }
-                        >
-                          <span>
-                            {alreadyAdded ? t("devices.reconnect") : t("devices.connect")}
-                          </span>
-                        </ActionButton>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {peers.length === 0 ? (
-              <EmptyState
-                message={t("devices.noPeers")}
-                action={
+                <input
+                  type="text"
+                  value={peerUrlInput}
+                  onChange={(e) => setPeerUrlInput(e.target.value)}
+                  placeholder={t("devices.peerAddrPlaceholder")}
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:min-w-[220px]"
+                />
+                <input
+                  type="text"
+                  value={peerNameInput}
+                  onChange={(e) => setPeerNameInput(e.target.value)}
+                  placeholder={t("devices.peerNamePlaceholder")}
+                  className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:w-40"
+                />
+                <div className="flex items-center gap-2">
+                  <ActionButton
+                    type="submit"
+                    variant="primary"
+                    disabled={addPeerMutation.isPending || syncNowMutation.isPending}
+                    className="flex-1 sm:flex-none"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>
+                      {addPeerMutation.isPending ? t("devices.connecting") : t("devices.connect")}
+                    </span>
+                  </ActionButton>
                   <ActionButton
                     variant="secondary"
                     disabled={discoverMutation.isPending}
                     onClick={() => void handleDiscoverLan()}
+                    className="flex-1 sm:flex-none"
                   >
-                    <Radar className="h-3.5 w-3.5" />
-                    <span>{t("devices.discoverLan")}</span>
+                    <Radar
+                      className={`h-3.5 w-3.5 ${discoverMutation.isPending ? "animate-spin" : ""}`}
+                    />
+                    <span>{t("devices.discover")}</span>
                   </ActionButton>
-                }
-              />
-            ) : (
-              <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                {peers.map((peer) => (
-                  <div
-                    key={peer.id}
-                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2.5">
-                        <StatusDot tone={peer.online ? "success" : "neutral"} />
-                        <span className="text-[14px] font-medium text-[var(--loom-text)]">
-                          {peer.name}
-                        </span>
-                        <span className="text-xs text-[var(--loom-text-muted)]">
-                          {platformText(peer.platform, t)}
-                        </span>
-                        {compatibilityLabel(peer) && (
-                          <span
-                            className={`text-xs ${
-                              peer.compatibility === "incompatible"
-                                ? "text-[var(--loom-danger)]"
-                                : "text-[var(--loom-text-muted)]"
-                            }`}
-                          >
-                            {compatibilityLabel(peer)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 text-xs text-[var(--loom-text-muted)]">
-                        <span className="font-mono">{peer.baseUrl}</span>
-                        <span>
-                          {peer.online
-                            ? peer.latencyMs !== null
-                              ? `${peer.latencyMs} ms`
-                              : t("devices.online")
-                            : peer.lastError || t("devices.offline")}
-                        </span>
-                        <span className="font-mono">
-                          ↑{peer.pushedBundles} ↓{peer.pulledBundles}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <ActionButton
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setActiveTab("diagnose");
-                          void handleRunDiagnose(peer.baseUrl);
-                        }}
-                      >
-                        <span>{t("devices.diagnose")}</span>
-                      </ActionButton>
-                      <ActionButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={removePeerMutation.isPending}
-                        onClick={() => void handleRemovePeer(peer.id, peer.name)}
-                        aria-label={t("devices.removeAria", { name: peer.name })}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-danger)]" />
-                      </ActionButton>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === "topology" && (
-          <div className="mx-auto w-full max-w-5xl px-5 py-6 lg:px-6">
-            <TopologyCanvas
-              devices={devices}
-              edges={edges}
-              selectedDeviceId={selectedDeviceId}
-              onSelectDevice={setSelectedDeviceId}
-            />
-          </div>
-        )}
-
-        {activeTab === "diagnose" && (
-          <div className="mx-auto w-full max-w-3xl space-y-5 px-5 py-6 lg:px-6">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <input
-                type="text"
-                value={diagTarget}
-                onChange={(e) => setDiagTarget(e.target.value)}
-                placeholder={t("devices.diagnosePlaceholder")}
-                className="h-9 min-w-[240px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-              <ActionButton
-                variant="primary"
-                disabled={diagnoseMutation.isPending}
-                onClick={() => void handleRunDiagnose()}
-              >
-                <span>
-                  {diagnoseMutation.isPending
-                    ? t("devices.diagnoseRunning")
-                    : t("devices.diagnoseStart")}
-                </span>
-              </ActionButton>
-            </div>
-
-            {peers.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
-                {peers.map((peer) => (
-                  <ActionButton
-                    key={peer.id}
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => void handleRunDiagnose(peer.baseUrl)}
-                  >
-                    <span>{peer.name}</span>
-                  </ActionButton>
-                ))}
-              </div>
-            )}
-
-            {(network?.diagnosticSteps ?? []).length === 0 ? (
-              <EmptyState message={t("devices.diagnoseEmpty")} />
-            ) : (
-              <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                {(network?.diagnosticSteps ?? []).map((step) => {
-                  const isOk = step.status === "ok";
-                  return (
-                    <div key={`${step.step}-${step.layerName}`} className="space-y-1.5 px-4 py-4">
-                      <div className="flex items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
-                        {isOk ? (
-                          <CheckCircle2 className="h-4 w-4 text-[var(--loom-success)]" />
-                        ) : (
-                          <XCircle className="h-4 w-4 text-[var(--loom-danger)]" />
-                        )}
-                        <span>{step.layerName}</span>
-                      </div>
-                      <p className="pl-6 text-[13px] text-[var(--loom-text-secondary)]">
-                        {step.detail}
-                      </p>
-                      {step.suggestion && (
-                        <p className="pl-6 text-xs text-[var(--loom-warn)]">{step.suggestion}</p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === "android" && (
-          <div className="mx-auto w-full max-w-3xl space-y-4 px-5 py-6 lg:px-6">
-            <div className="flex flex-col gap-5 rounded-xl border border-[var(--loom-border)] p-5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 flex-1 space-y-3">
-                <div className="flex items-center gap-1.5">
-                  <h2 className="text-[15px] font-semibold">{t("devices.mobileQrTitle")}</h2>
-                  <InfoTooltip text={t("devices.mobileQrTip")} />
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
-                  <code className="truncate font-mono text-[13px] text-[var(--loom-text)]">
-                    {localListenAddr}
-                  </code>
-                  <CopyActionButton
-                    text={localListenAddr}
-                    label={t("devices.copyAddr")}
-                    copiedLabel={t("common.copied")}
-                    size="sm"
-                    variant="secondary"
-                    onCopied={() =>
-                      pushToast({
-                        tone: "success",
-                        title: t("devices.copiedUrl", { url: localListenAddr })
-                      })
+              </form>
+
+              {discoveredPeers.length > 0 && (
+                <div className="mt-4 space-y-2 border-t border-[var(--loom-border)] pt-3.5">
+                  <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                    {t("devices.discoveredTitle", { count: discoveredPeers.length })}
+                  </div>
+                  <div className="divide-y divide-[var(--loom-border)] rounded-lg border border-[var(--loom-border)]">
+                    {discoveredPeers.map((item) => {
+                      const alreadyAdded = peers.some((p) => p.baseUrl === item.baseUrl);
+                      return (
+                        <div
+                          key={`${item.baseUrl}-${item.instanceName}`}
+                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
+                              <span>{item.instanceName.split(".")[0]}</span>
+                              {item.platform && (
+                                <span className="text-xs font-normal text-[var(--loom-text-muted)]">
+                                  {platformText(item.platform, t)}
+                                </span>
+                              )}
+                              {item.version && (
+                                <span className="text-xs font-normal text-[var(--loom-text-muted)]">
+                                  v{item.version}
+                                </span>
+                              )}
+                            </div>
+                            <div className="break-all font-mono text-xs text-[var(--loom-text-muted)]">
+                              {item.baseUrl}
+                            </div>
+                          </div>
+                          <ActionButton
+                            size="sm"
+                            variant="secondary"
+                            disabled={addPeerMutation.isPending}
+                            onClick={() =>
+                              void handleAddPeer(item.baseUrl, item.instanceName.split(".")[0])
+                            }
+                          >
+                            <span>
+                              {alreadyAdded ? t("devices.reconnect") : t("devices.connect")}
+                            </span>
+                          </ActionButton>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section>
+              {peers.length === 0 ? (
+                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                  <EmptyState
+                    message={t("devices.noPeers")}
+                    action={
+                      <ActionButton
+                        variant="secondary"
+                        disabled={discoverMutation.isPending}
+                        onClick={() => void handleDiscoverLan()}
+                      >
+                        <Radar className="h-3.5 w-3.5" />
+                        <span>{t("devices.discoverLan")}</span>
+                      </ActionButton>
                     }
                   />
                 </div>
-              </div>
-              {!runtime.isMobileClient && (
-                <div className="flex justify-center">
-                  <QrCodeCard value={localListenAddr} size={144} />
+              ) : (
+                <div className="divide-y divide-[var(--loom-border)] overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                  {peers.map((peer) => {
+                    const isExpanded = expandedPeerId === peer.id;
+                    const isDiagnosing = diagnosingPeerId === peer.id;
+                    const steps = peerDiagSteps[peer.id] ?? [];
+                    return (
+                      <div key={peer.id}>
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <StatusDot tone={peer.online ? "success" : "neutral"} />
+                              <span className="text-[14px] font-medium text-[var(--loom-text)]">
+                                {peer.name}
+                              </span>
+                              <span className="text-xs text-[var(--loom-text-muted)]">
+                                {platformText(peer.platform, t)}
+                              </span>
+                              {compatibilityLabel(peer) && (
+                                <span
+                                  className={`text-xs ${
+                                    peer.compatibility === "incompatible"
+                                      ? "text-[var(--loom-danger)]"
+                                      : "text-[var(--loom-text-muted)]"
+                                  }`}
+                                >
+                                  {compatibilityLabel(peer)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+                              <span className="break-all font-mono">{peer.baseUrl}</span>
+                              <span title={peer.lastError ?? undefined}>
+                                {peer.online
+                                  ? peer.latencyMs !== null
+                                    ? `${peer.latencyMs} ms`
+                                    : t("devices.online")
+                                  : t("devices.offline")}
+                              </span>
+                              <span className="font-mono">
+                                ↑{peer.pushedBundles} ↓{peer.pulledBundles}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <ActionButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={isDiagnosing}
+                              onClick={() => void handleTestPeer(peer.id, peer.baseUrl)}
+                            >
+                              <span>
+                                {isDiagnosing ? t("devices.diagnoseRunning") : t("devices.diagnose")}
+                              </span>
+                            </ActionButton>
+                            <ActionButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={removePeerMutation.isPending}
+                              onClick={() => void handleRemovePeer(peer.id, peer.name)}
+                              aria-label={t("devices.removeAria", { name: peer.name })}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-danger)]" />
+                            </ActionButton>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <DiagnosticStepsInline
+                            steps={steps}
+                            loading={isDiagnosing}
+                            loadingLabel={t("devices.diagnoseRunning")}
+                            emptyLabel={t("devices.diagnoseEmpty")}
+                            hideLabel={t("devices.hideDiagnose")}
+                            onHide={() => setExpandedPeerId(null)}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-            </div>
+            </section>
 
-            <div className="space-y-3 rounded-xl border border-[var(--loom-border)] p-5">
-              <div className="flex items-center gap-1.5">
-                <h2 className="text-[15px] font-semibold">{t("devices.termuxTitle")}</h2>
-                <InfoTooltip text={t("devices.termuxTip")} />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5">
-                <code className="overflow-x-auto font-mono text-xs text-[var(--loom-text)]">
-                  {TERMUX_START_DAEMON_COMMAND}
-                </code>
-                <CopyActionButton
-                  text={TERMUX_START_DAEMON_COMMAND}
-                  label={t("devices.copyCmd")}
-                  copiedLabel={t("common.copied")}
-                  size="sm"
-                  variant="secondary"
-                  onCopied={() => pushToast({ tone: "success", title: t("devices.copiedCmd") })}
-                />
-              </div>
-              <div className="pt-1">
-                <ActionButton size="sm" variant="ghost" onClick={() => setActiveTab("peers")}>
-                  <span>{t("devices.backToPeers")}</span>
-                </ActionButton>
-              </div>
-            </div>
+            <section className="pt-1">
+              <button
+                type="button"
+                onClick={() => setManualDiagOpen((open) => !open)}
+                className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)] transition-colors hover:text-[var(--loom-text-secondary)]"
+              >
+                {manualDiagOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+                <span>{t("devices.manualDiagnoseToggle")}</span>
+              </button>
+
+              {manualDiagOpen && (
+                <div className="mt-2.5 overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                  <form
+                    onSubmit={(e) => void handleManualDiagnoseSubmit(e)}
+                    className="flex flex-col gap-2.5 p-3.5 sm:flex-row sm:items-center"
+                  >
+                    <input
+                      type="text"
+                      value={diagTarget}
+                      onChange={(e) => setDiagTarget(e.target.value)}
+                      placeholder={t("devices.diagnosePlaceholder")}
+                      className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    />
+                    <ActionButton
+                      type="submit"
+                      size="sm"
+                      variant="secondary"
+                      disabled={manualDiagnosing}
+                    >
+                      <span>
+                        {manualDiagnosing
+                          ? t("devices.diagnoseRunning")
+                          : t("devices.diagnoseStart")}
+                      </span>
+                    </ActionButton>
+                  </form>
+
+                  {(manualDiagnosing || manualDiagSteps.length > 0) && (
+                    <DiagnosticStepsInline
+                      steps={manualDiagSteps}
+                      loading={manualDiagnosing}
+                      loadingLabel={t("devices.diagnoseRunning")}
+                      emptyLabel={t("devices.diagnoseEmpty")}
+                      hideLabel={t("devices.hideDiagnose")}
+                      onHide={() => setManualDiagSteps([])}
+                    />
+                  )}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </div>
+
+      <ModalDialog
+        open={mobileQrOpen && !runtime.isMobileClient}
+        title={t("devices.mobileQrTitle")}
+        onClose={() => setMobileQrOpen(false)}
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-5">
+          <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-center">
+            <QrCodeCard value={localListenAddr} size={148} />
+            <div className="min-w-0 flex-1 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--loom-text)]">
+                <span>{t("devices.localAddr")}</span>
+                <InfoTooltip text={t("devices.mobileQrTip")} />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3 py-2">
+                <code className="break-all font-mono text-xs text-[var(--loom-text)]">
+                  {localListenAddr}
+                </code>
+                <CopyActionButton
+                  text={localListenAddr}
+                  label={t("devices.copyAddr")}
+                  copiedLabel={t("common.copied")}
+                  size="sm"
+                  variant="secondary"
+                  onCopied={() =>
+                    pushToast({
+                      tone: "success",
+                      title: t("devices.copiedUrl", { url: localListenAddr })
+                    })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 border-t border-[var(--loom-border)] pt-4">
+            <div className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--loom-text)]">
+              <span>{t("devices.termuxTitle")}</span>
+              <InfoTooltip text={t("devices.termuxTip")} />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--loom-surface-subtle)] px-3 py-2">
+              <code className="overflow-x-auto font-mono text-xs text-[var(--loom-text)]">
+                {TERMUX_START_DAEMON_COMMAND}
+              </code>
+              <CopyActionButton
+                text={TERMUX_START_DAEMON_COMMAND}
+                label={t("devices.copyCmd")}
+                copiedLabel={t("common.copied")}
+                size="sm"
+                variant="secondary"
+                onCopied={() => pushToast({ tone: "success", title: t("devices.copiedCmd") })}
+              />
+            </div>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

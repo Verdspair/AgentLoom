@@ -1,12 +1,14 @@
 import {
+  ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
-  FileText,
   FolderOpen,
   GitFork,
+  Link2,
   MoreHorizontal,
-  Play,
   RefreshCw,
   RotateCcw,
   Search,
@@ -23,13 +25,18 @@ import {
   StatusDot,
   sessionStatusMeta
 } from "../components/StatusPrimitives";
+import { YamlMergeViewer } from "../components/YamlCodeEditor";
 import {
+  useAdaptersQuery,
   useAddPeerMutation,
+  useConflictsQuery,
   useDiscoverLanPeersMutation,
+  useHealthQuery,
   useMaterializeSessionMutation,
   useOverviewQuery,
   usePeersQuery,
   useRefineSessionMutation,
+  useResolveConflictMutation,
   useRestoreSnapshotMutation,
   useSessionHandoffQuery,
   useSessionsQuery,
@@ -37,35 +44,115 @@ import {
   useSyncNowMutation,
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
+import { detectClientRuntime } from "../lib/clientEnv";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
-import type { DiscoveredLanPeer, RefineSessionResponse, SessionRecord } from "../types/loom";
+import type {
+  ConflictRecord,
+  DiscoveredLanPeer,
+  RefineSessionResponse,
+  SessionRecord,
+  TimelineEntry
+} from "../types/loom";
 
 type SessionsView = "list" | "timeline";
+type DetailTab = "summary" | "full";
+type DayBucket = "today" | "yesterday" | "earlier";
+type ConflictDiffMode = "turns" | "file" | "config";
+
+function getSessionDayBucket(iso: string): DayBucket {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) {
+    return "earlier";
+  }
+  const target = new Date(parsed);
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const yesterdayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  const targetStart = new Date(target.getFullYear(), target.getMonth(), target.getDate()).getTime();
+  if (targetStart >= todayStart) {
+    return "today";
+  }
+  if (targetStart >= yesterdayStart) {
+    return "yesterday";
+  }
+  return "earlier";
+}
+
+function findMatchingSessionForTimeline(
+  entry: TimelineEntry,
+  sessions: SessionRecord[]
+): SessionRecord | null {
+  const entryWithSession = entry as TimelineEntry & { sessionId?: string };
+  if (entryWithSession.sessionId) {
+    const bySessionId = sessions.find((s) => s.id === entryWithSession.sessionId);
+    if (bySessionId) {
+      return bySessionId;
+    }
+  }
+  const byId = sessions.find((s) => s.id === entry.id);
+  if (byId) {
+    return byId;
+  }
+  const byExactSummary = sessions.find(
+    (s) =>
+      s.workspaceId === entry.workspaceId &&
+      s.deviceId === entry.deviceId &&
+      s.summary === entry.summary
+  );
+  if (byExactSummary) {
+    return byExactSummary;
+  }
+  const byAgentAndDevice = sessions.find(
+    (s) =>
+      s.workspaceId === entry.workspaceId &&
+      s.deviceId === entry.deviceId &&
+      s.agentLabel === entry.agentLabel
+  );
+  if (byAgentAndDevice) {
+    return byAgentAndDevice;
+  }
+  const byWorkspaceAndDevice = sessions.find(
+    (s) => s.workspaceId === entry.workspaceId && s.deviceId === entry.deviceId
+  );
+  if (byWorkspaceAndDevice) {
+    return byWorkspaceAndDevice;
+  }
+  return sessions.find((s) => s.workspaceId === entry.workspaceId) ?? null;
+}
 
 export function SessionsModule() {
   const { locale, t } = useI18n();
   const globalQuery = useConsoleStore((s) => s.globalQuery);
   const setGlobalQuery = useConsoleStore((s) => s.setGlobalQuery);
-  const openConflictInSettings = useConsoleStore((s) => s.openConflictInSettings);
-  const openDevicesTab = useConsoleStore((s) => s.openDevicesTab);
+  const selectedConflictId = useConsoleStore((s) => s.selectedConflictId);
+  const openConflictInSessions = useConsoleStore((s) => s.openConflictInSessions);
+  const openDevicesView = useConsoleStore((s) => s.openDevicesView);
   const openSourcesTab = useConsoleStore((s) => s.openSourcesTab);
   const openSettingsTab = useConsoleStore((s) => s.openSettingsTab);
   const pushToast = useConsoleStore((s) => s.pushToast);
+
+  const clientRuntime = useMemo(() => detectClientRuntime(), []);
+  const canPickDir = clientRuntime.supportsNativeFolderPicker && canPickNativeDirectory();
 
   const [viewMode, setViewMode] = useState<SessionsView>("list");
   const [deviceFilter, setDeviceFilter] = useState("all");
   const [adapterFilter, setAdapterFilter] = useState("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [detailTab, setDetailTab] = useState<DetailTab>("summary");
+  const [handoffFormat, setHandoffFormat] = useState<"markdown" | "json">("markdown");
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copiedQuick, setCopiedQuick] = useState(false);
+  const [copiedUri, setCopiedUri] = useState(false);
 
-  const [fullRecordOpen, setFullRecordOpen] = useState(false);
-  const [handoffFormat, setHandoffFormat] = useState<"markdown" | "json">("markdown");
+  const [conflictsModalOpen, setConflictsModalOpen] = useState(false);
+  const [activeConflictId, setActiveConflictId] = useState<string | null>(null);
+  const [diffViewMode, setDiffViewMode] = useState<ConflictDiffMode>("turns");
+  const [ancestorExpanded, setAncestorExpanded] = useState(false);
 
   const [refineOpen, setRefineOpen] = useState(false);
   const [approveOutbound, setApproveOutbound] = useState(false);
@@ -78,7 +165,6 @@ export function SessionsModule() {
   const [matWrittenPath, setMatWrittenPath] = useState<string | null>(null);
   const [nearbyPeers, setNearbyPeers] = useState<DiscoveredLanPeer[]>([]);
   const autoDiscoveredRef = useRef(false);
-  const canPickDir = canPickNativeDirectory();
 
   const [rollbackOpen, setRollbackOpen] = useState(false);
 
@@ -86,9 +172,13 @@ export function SessionsModule() {
   const [workspaceFilter, setWorkspaceFilter] = useState("all");
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const { data: health } = useHealthQuery();
   const { data: overview } = useOverviewQuery();
+  const { data: adaptersData } = useAdaptersQuery();
   const { data: peersData } = usePeersQuery();
+  const { data: conflictsData } = useConflictsQuery();
   const { data: settings } = useSettingsQuery();
   const { data: workspacesData } = useWorkspacesQuery();
   const { data: filteredSessions } = useSessionsQuery({
@@ -103,16 +193,27 @@ export function SessionsModule() {
   const discoverMutation = useDiscoverLanPeersMutation();
   const addPeerMutation = useAddPeerMutation();
   const restoreMutation = useRestoreSnapshotMutation();
+  const resolveConflictMutation = useResolveConflictMutation();
 
+  const localDeviceId = health?.deviceId ?? overview?.localDeviceId ?? null;
   const allSessions = overview?.sessions ?? [];
   const visibleSessions = filteredSessions ?? allSessions;
+  const conflicts = conflictsData?.conflicts ?? [];
+  const adapterCount = adaptersData?.adapters.length ?? 0;
+  const peerCount = peersData?.peers.length ?? 0;
+
+  const hasActiveFilter =
+    globalQuery.trim().length > 0 || deviceFilter !== "all" || adapterFilter !== "all";
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
+        setMobileDetailOpen(false);
         setViewMode("list");
-        searchInputRef.current?.focus();
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+        }, 0);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -120,25 +221,80 @@ export function SessionsModule() {
   }, []);
 
   useEffect(() => {
-    if (visibleSessions.length === 0) {
-      setSelectedId(null);
+    if (!moreMenuOpen) {
       return;
     }
-    if (!selectedId || !visibleSessions.some((item) => item.id === selectedId)) {
-      setSelectedId(visibleSessions[0].id);
+    const handlePointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
+    if (selectedConflictId) {
+      setActiveConflictId(selectedConflictId);
+      setDiffViewMode("turns");
+      setAncestorExpanded(false);
+      setConflictsModalOpen(true);
     }
-  }, [selectedId, visibleSessions]);
+  }, [selectedConflictId]);
+
+  useEffect(() => {
+    if (visibleSessions.length === 0) {
+      if (!selectedId || !allSessions.some((item) => item.id === selectedId) || hasActiveFilter) {
+        setSelectedId(null);
+      }
+      return;
+    }
+    const inVisible = selectedId ? visibleSessions.some((item) => item.id === selectedId) : false;
+    if (!inVisible) {
+      const inAllWithoutFilter =
+        !hasActiveFilter && selectedId
+          ? allSessions.some((item) => item.id === selectedId)
+          : false;
+      if (!inAllWithoutFilter) {
+        setSelectedId(visibleSessions[0].id);
+      }
+    }
+  }, [allSessions, hasActiveFilter, selectedId, visibleSessions]);
 
   useEffect(() => {
     setMoreMenuOpen(false);
+    setDetailTab("summary");
+    setHandoffFormat("markdown");
     setRefineResult(null);
     setApproveOutbound(false);
+    setCopiedQuick(false);
+    setCopiedUri(false);
   }, [selectedId]);
 
-  const selectedSession = useMemo<SessionRecord | null>(
-    () => visibleSessions.find((item) => item.id === selectedId) ?? visibleSessions[0] ?? null,
-    [selectedId, visibleSessions]
-  );
+  const selectedSession = useMemo<SessionRecord | null>(() => {
+    if (selectedId) {
+      const inVisible = visibleSessions.find((item) => item.id === selectedId);
+      if (inVisible) {
+        return inVisible;
+      }
+      if (!hasActiveFilter) {
+        const inAll = allSessions.find((item) => item.id === selectedId);
+        if (inAll) {
+          return inAll;
+        }
+      }
+    }
+    return visibleSessions[0] ?? null;
+  }, [allSessions, hasActiveFilter, selectedId, visibleSessions]);
 
   const { data: handoffData } = useSessionHandoffQuery(selectedSession?.id ?? null);
 
@@ -158,6 +314,44 @@ export function SessionsModule() {
     return Array.from(map.entries());
   }, [allSessions]);
 
+  useEffect(() => {
+    if (deviceOptions.length <= 1 && deviceFilter !== "all") {
+      setDeviceFilter("all");
+    }
+  }, [deviceFilter, deviceOptions.length]);
+
+  useEffect(() => {
+    if (adapterOptions.length <= 1 && adapterFilter !== "all") {
+      setAdapterFilter("all");
+    }
+  }, [adapterFilter, adapterOptions.length]);
+
+  const groupedSessions = useMemo(() => {
+    const buckets: Record<DayBucket, SessionRecord[]> = {
+      today: [],
+      yesterday: [],
+      earlier: []
+    };
+    for (const session of visibleSessions) {
+      buckets[getSessionDayBucket(session.updatedAt)].push(session);
+    }
+    const groups: Array<{ key: DayBucket; label: string; items: SessionRecord[] }> = [];
+    if (buckets.today.length > 0) {
+      groups.push({ key: "today", label: t("sessions.groupToday"), items: buckets.today });
+    }
+    if (buckets.yesterday.length > 0) {
+      groups.push({
+        key: "yesterday",
+        label: t("sessions.groupYesterday"),
+        items: buckets.yesterday
+      });
+    }
+    if (buckets.earlier.length > 0) {
+      groups.push({ key: "earlier", label: t("sessions.groupEarlier"), items: buckets.earlier });
+    }
+    return groups;
+  }, [t, visibleSessions]);
+
   const timelineGroups = useMemo(() => {
     const entries = (workspacesData?.dailyTimeline ?? []).filter((entry) => {
       if (dayFilter !== "all" && entry.dateKey !== dayFilter) {
@@ -174,19 +368,88 @@ export function SessionsModule() {
     if (today.length > 0) {
       groups.push({
         key: "today",
-        label: locale === "zh-CN" ? "今天" : "Today",
+        label: t("sessions.groupToday"),
         items: today
       });
     }
     if (yesterday.length > 0) {
       groups.push({
         key: "yesterday",
-        label: locale === "zh-CN" ? "昨天" : "Yesterday",
+        label: t("sessions.groupYesterday"),
         items: yesterday
       });
     }
     return groups;
-  }, [dayFilter, locale, workspaceFilter, workspacesData?.dailyTimeline]);
+  }, [dayFilter, t, workspaceFilter, workspacesData?.dailyTimeline]);
+
+  const focusedConflict = useMemo<ConflictRecord | null>(() => {
+    if (conflicts.length === 0) {
+      return null;
+    }
+    if (activeConflictId) {
+      const exact = conflicts.find((c) => c.id === activeConflictId);
+      if (exact) {
+        return exact;
+      }
+    }
+    return conflicts.find((c) => c.status === "open") ?? conflicts[0] ?? null;
+  }, [activeConflictId, conflicts]);
+
+  const effectiveConflictDiffMode: ConflictDiffMode =
+    !focusedConflict ||
+    (diffViewMode === "file" && !focusedConflict.fileDiff) ||
+    (diffViewMode === "config" && !focusedConflict.configConflict)
+      ? "turns"
+      : diffViewMode;
+
+  const openConflictsModal = (conflictId?: string | null) => {
+    const targetId =
+      conflictId ??
+      conflicts.find((c) => c.status === "open")?.id ??
+      conflicts[0]?.id ??
+      null;
+    setActiveConflictId(targetId);
+    setDiffViewMode("turns");
+    setAncestorExpanded(false);
+    setConflictsModalOpen(true);
+  };
+
+  const handleCloseConflictsModal = () => {
+    setConflictsModalOpen(false);
+    if (selectedConflictId) {
+      openConflictInSessions(null);
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflictId: string,
+    strategy: "keep_both" | "select_baseline_a" | "select_baseline_b" | "generate_fused_uhl"
+  ) => {
+    try {
+      await resolveConflictMutation.mutateAsync({ conflictId, strategy });
+      pushToast({ tone: "success", title: t("settings.conflictResolved") });
+    } catch {
+      pushToast({ tone: "danger", title: t("settings.saveFailed") });
+    }
+  };
+
+  const handleOpenMaterializeModal = (session: SessionRecord) => {
+    const workspace = workspacesData?.workspaces.find((ws) => ws.id === session.workspaceId);
+    const localMapping = localDeviceId
+      ? workspace?.mappings.find((m) => m.deviceId === localDeviceId)
+      : undefined;
+    const sourceMapping =
+      session.deviceId !== localDeviceId
+        ? workspace?.mappings.find((m) => m.deviceId === session.deviceId)
+        : undefined;
+
+    setMatTargetDir(localMapping?.physicalRoot ?? "");
+    setMatRewriteTo(localMapping?.physicalRoot ?? "");
+    setMatRewriteFrom(sourceMapping?.physicalRoot ?? "");
+    setMatFilename("");
+    setMatWrittenPath(null);
+    setMaterializeOpen(true);
+  };
 
   const handleSyncNow = async () => {
     try {
@@ -225,6 +488,37 @@ export function SessionsModule() {
       title: t("sessions.copiedHandoff")
     });
     setTimeout(() => setCopiedQuick(false), 1800);
+  };
+
+  const handleCopyResourceUri = async () => {
+    const uri = handoffData?.mcpResourceUri;
+    if (!uri) {
+      return;
+    }
+    await copyTextToClipboard(uri);
+    setCopiedUri(true);
+    pushToast({
+      tone: "success",
+      title: t("sessions.copiedClipboard")
+    });
+    setTimeout(() => setCopiedUri(false), 1800);
+  };
+
+  const handleOpenTimelineEntry = (entry: TimelineEntry) => {
+    const matched = findMatchingSessionForTimeline(entry, allSessions);
+    if (!matched) {
+      return;
+    }
+    if (!visibleSessions.some((s) => s.id === matched.id)) {
+      setGlobalQuery("");
+      setDeviceFilter("all");
+      setAdapterFilter("all");
+    }
+    setSelectedId(matched.id);
+    setViewMode("list");
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setMobileDetailOpen(true);
+    }
   };
 
   useEffect(() => {
@@ -332,7 +626,7 @@ export function SessionsModule() {
       setRollbackOpen(false);
       pushToast({
         tone: "success",
-        title: locale === "zh-CN" ? "已恢复到最近快照" : "Restored to latest snapshot"
+        title: t("settings.restoredToast")
       });
     } catch (err) {
       pushToast({
@@ -343,8 +637,23 @@ export function SessionsModule() {
     }
   };
 
+  const openRefineModal = () => {
+    setRefineResult(null);
+    setApproveOutbound(false);
+    setRefineOpen(true);
+  };
+
   const renderSessionDetail = (session: SessionRecord) => {
     const status = sessionStatusMeta(session.status, locale);
+    const isLocalDevice = Boolean(localDeviceId && session.deviceId === localDeviceId);
+    const refinerEnabled = Boolean(settings?.refiner.enabled);
+    const showMoreMenu = !refinerEnabled || Boolean(session.latestSnapshotId);
+    const fullRecordContent = handoffData
+      ? handoffFormat === "markdown"
+        ? handoffData.markdown
+        : JSON.stringify(handoffData.jsonPayload, null, 2)
+      : session.summary;
+
     return (
       <div className="space-y-6">
         <div>
@@ -358,7 +667,14 @@ export function SessionsModule() {
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span className="font-mono text-xs">{session.branch}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
-            <span>{session.deviceName}</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span>{session.deviceName}</span>
+              {isLocalDevice && (
+                <span className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--loom-text-secondary)]">
+                  {t("sessions.localDeviceBadge")}
+                </span>
+              )}
+            </span>
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span>{session.agentLabel}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
@@ -371,88 +687,81 @@ export function SessionsModule() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <ActionButton
-            variant="secondary"
-            disabled={!handoffData && !session.summary}
-            onClick={() => void handleQuickCopyHandoff()}
-          >
-            {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
-          </ActionButton>
+          <div className="inline-flex items-center gap-1">
+            <ActionButton
+              variant="primary"
+              disabled={!handoffData && !session.summary}
+              onClick={() => void handleQuickCopyHandoff()}
+            >
+              {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
+            </ActionButton>
+            <ActionButton
+              variant="ghost"
+              disabled={!handoffData?.mcpResourceUri}
+              title={t("sessions.copyResourceUri")}
+              aria-label={t("sessions.copyResourceUri")}
+              onClick={() => void handleCopyResourceUri()}
+              className="px-2.5"
+            >
+              {copiedUri ? (
+                <Check className="h-3.5 w-3.5 text-[var(--loom-success)]" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" />
+              )}
+            </ActionButton>
+          </div>
 
           <ActionButton
             variant="secondary"
-            onClick={() => {
-              setHandoffFormat("markdown");
-              setFullRecordOpen(true);
-            }}
-          >
-            <FileText className="h-3.5 w-3.5" />
-            <span>{t("sessions.viewFull")}</span>
-          </ActionButton>
-
-          <ActionButton
-            variant="secondary"
-            onClick={() => {
-              setMatWrittenPath(null);
-              setMaterializeOpen(true);
-            }}
+            onClick={() => handleOpenMaterializeModal(session)}
           >
             <Download className="h-3.5 w-3.5" />
             <span>{t("sessions.materialize")}</span>
           </ActionButton>
 
-          <ActionButton
-            variant="ghost"
-            onClick={() => {
-              setRefineResult(null);
-              setApproveOutbound(false);
-              setRefineOpen(true);
-            }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>{t("sessions.refine")}</span>
-          </ActionButton>
+          {refinerEnabled && (
+            <ActionButton variant="ghost" onClick={openRefineModal}>
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{t("sessions.refine")}</span>
+            </ActionButton>
+          )}
 
           {session.forkConflictId && (
             <ActionButton
               variant="ghost"
-              onClick={() => openConflictInSettings(session.forkConflictId!)}
-              className="text-[var(--loom-warn)]"
+              onClick={() => openConflictsModal(session.forkConflictId)}
+              className="border-[var(--loom-warn)]/30 bg-[var(--loom-warn-soft)] text-[var(--loom-warn)] hover:bg-[var(--loom-warn-soft)] hover:text-[var(--loom-warn)]"
             >
               <GitFork className="h-3.5 w-3.5" />
-              <span>{t("sessions.viewFork")}</span>
+              <span>{t("sessions.resolveFork")}</span>
             </ActionButton>
           )}
 
-          {(session.canResumeLocally || session.latestSnapshotId) && (
-            <div className="relative">
+          {showMoreMenu && (
+            <div ref={moreMenuRef} className="relative">
               <ActionButton
                 variant="ghost"
-                aria-label={locale === "zh-CN" ? "更多操作" : "More actions"}
+                aria-label={t("sessions.moreActions")}
+                title={t("sessions.moreActions")}
                 onClick={() => setMoreMenuOpen((prev) => !prev)}
+                className="px-2.5"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </ActionButton>
               {moreMenuOpen && (
-                <div className="loom-surface absolute top-10 left-0 z-20 w-40 rounded-lg py-1 shadow-lg">
-                  {session.canResumeLocally && (
+                <div className="loom-surface absolute top-10 right-0 z-20 w-44 rounded-lg py-1 shadow-lg sm:right-auto sm:left-0">
+                  {!refinerEnabled && (
                     <button
                       type="button"
                       onClick={() => {
                         setMoreMenuOpen(false);
-                        pushToast({
-                          tone: "info",
-                          title:
-                            locale === "zh-CN"
-                              ? `已提交 ${session.workspaceName} 本机续接`
-                              : `Queued local resume for ${session.workspaceName}`
-                        });
+                        openRefineModal();
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
-                      <Play className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
-                      <span>{locale === "zh-CN" ? "本机继续" : "Resume Locally"}</span>
+                      <Sparkles className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
+                      <span>{t("sessions.refine")}</span>
                     </button>
                   )}
                   {session.latestSnapshotId && (
@@ -465,7 +774,7 @@ export function SessionsModule() {
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
                       <RotateCcw className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
-                      <span>{locale === "zh-CN" ? "恢复快照" : "Restore Snapshot"}</span>
+                      <span>{t("sessions.restoreSnapshot")}</span>
                     </button>
                   )}
                 </div>
@@ -474,50 +783,96 @@ export function SessionsModule() {
           )}
         </div>
 
-        <div className="space-y-5 border-t border-[var(--loom-border)] pt-6">
-          <div>
-            <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
-              {t("sessions.summary")}
-            </h3>
-            <p className="mt-2 text-[14px] leading-relaxed text-[var(--loom-text)]">
-              {session.summary}
-            </p>
-            {!session.canResumeLocally && session.resumeBlockedReason && (
-              <p className="mt-2.5 text-[13px] text-[var(--loom-warn)]">
-                {session.resumeBlockedReason}
-              </p>
-            )}
+        <div className="space-y-5 border-t border-[var(--loom-border)] pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <SegmentedControl
+              size="sm"
+              value={detailTab}
+              onChange={setDetailTab}
+              options={[
+                { value: "summary", label: t("sessions.detailTabSummary") },
+                { value: "full", label: t("sessions.detailTabFull") }
+              ]}
+            />
           </div>
 
-          {handoffData && handoffData.jsonPayload.highlights.length > 0 && (
-            <div>
-              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
-                {t("sessions.highlights")}
-              </h3>
-              <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                {handoffData.jsonPayload.highlights.map((item) => (
-                  <li key={item} className="flex items-start gap-2.5">
-                    <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-border-strong)]" />
-                    <span>{item}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {detailTab === "summary" ? (
+            <div className="space-y-5">
+              <div>
+                <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                  {t("sessions.summary")}
+                </h3>
+                <p className="mt-2 text-[14px] leading-relaxed text-[var(--loom-text)]">
+                  {session.summary}
+                </p>
+                {!session.canResumeLocally && session.resumeBlockedReason && (
+                  <p className="mt-2.5 text-[13px] text-[var(--loom-warn)]">
+                    {session.resumeBlockedReason}
+                  </p>
+                )}
+              </div>
 
-          {handoffData && handoffData.jsonPayload.openTasks.length > 0 && (
-            <div>
-              <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
-                {t("sessions.openTasks")}
-              </h3>
-              <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                {handoffData.jsonPayload.openTasks.map((task) => (
-                  <li key={task} className="flex items-start gap-2.5">
-                    <span className="mt-1.5 h-3.5 w-3.5 shrink-0 rounded border border-[var(--loom-border-strong)]" />
-                    <span>{task}</span>
-                  </li>
-                ))}
-              </ul>
+              {handoffData && handoffData.jsonPayload.highlights.length > 0 && (
+                <div>
+                  <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                    {t("sessions.highlights")}
+                  </h3>
+                  <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                    {handoffData.jsonPayload.highlights.map((item) => (
+                      <li key={item} className="flex items-start gap-2.5">
+                        <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-border-strong)]" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {handoffData && handoffData.jsonPayload.openTasks.length > 0 && (
+                <div>
+                  <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                    {t("sessions.openTasks")}
+                  </h3>
+                  <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                    {handoffData.jsonPayload.openTasks.map((task) => (
+                      <li key={task} className="flex items-start gap-2.5">
+                        <span className="mt-1.5 h-3.5 w-3.5 shrink-0 rounded border border-[var(--loom-border-strong)]" />
+                        <span>{task}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <SegmentedControl
+                  size="sm"
+                  value={handoffFormat}
+                  onChange={setHandoffFormat}
+                  options={[
+                    { value: "markdown", label: "Markdown" },
+                    { value: "json", label: "JSON" }
+                  ]}
+                />
+                <CopyActionButton
+                  variant="secondary"
+                  size="sm"
+                  label={t("sessions.copyAll")}
+                  copiedLabel={t("common.copied")}
+                  text={fullRecordContent}
+                  onCopied={() =>
+                    pushToast({
+                      tone: "success",
+                      title: t("sessions.copiedClipboard")
+                    })
+                  }
+                />
+              </div>
+              <pre className="loom-scrollbar max-h-[60vh] overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--loom-text)]">
+                {fullRecordContent}
+              </pre>
             </div>
           )}
         </div>
@@ -527,51 +882,77 @@ export function SessionsModule() {
 
   const openForks = overview?.activeForkCount ?? 0;
   const pendingQueue = overview?.pendingApplyQueue ?? [];
-  const hasActiveFilter =
-    globalQuery.trim().length > 0 || deviceFilter !== "all" || adapterFilter !== "all";
+  const showMobileDetail = mobileDetailOpen && Boolean(selectedSession);
+  const shortcutLabel = clientRuntime.clientOs === "macos" ? "⌘K" : "Ctrl K";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
-        <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">{t("sessions.title")}</h1>
-          <SegmentedControl
-            size="sm"
-            value={viewMode}
-            onChange={setViewMode}
-            options={[
-              { value: "list", label: t("sessions.tabList") },
-              { value: "timeline", label: t("sessions.tabTimeline") }
-            ]}
-          />
+      {showMobileDetail && selectedSession && (
+        <div className="flex min-h-0 flex-1 flex-col bg-[var(--loom-surface)] lg:hidden">
+          <div className="sticky top-0 z-20 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 backdrop-blur-xs">
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-1 pr-2 text-[13px] font-medium text-[var(--loom-text)] hover:text-[var(--loom-accent-text)]"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span>{t("sessions.backToList")}</span>
+            </button>
+            <span className="truncate text-xs text-[var(--loom-text-muted)]">
+              {selectedSession.workspaceName}
+            </span>
+          </div>
+          <div className="loom-scrollbar flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+            <div className="mx-auto max-w-3xl">{renderSessionDetail(selectedSession)}</div>
+          </div>
+        </div>
+      )}
+
+      <div
+        className={`${showMobileDetail ? "hidden lg:flex" : "flex"} min-h-0 flex-1 flex-col`}
+      >
+        <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2 sm:px-5 lg:px-6">
+          <div className="flex items-center gap-3 sm:gap-4">
+            <h1 className="text-[18px] font-semibold tracking-tight">{t("sessions.title")}</h1>
+            <SegmentedControl
+              size="sm"
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: "list", label: t("sessions.tabList") },
+                { value: "timeline", label: t("sessions.tabTimeline") }
+              ]}
+            />
+          </div>
+
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => openDevicesView("list")}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 text-xs text-[var(--loom-text-secondary)] transition-colors hover:bg-[var(--loom-surface-hover)] hover:text-[var(--loom-text)]"
+            >
+              <span className="h-2 w-2 rounded-full bg-[var(--loom-success)]" />
+              <span>{t("sessions.onlineCount", { count: overview?.onlineDevices ?? 0 })}</span>
+            </button>
+
+            <ActionButton
+              variant="primary"
+              size="sm"
+              disabled={syncNowMutation.isPending}
+              onClick={() => void handleSyncNow()}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`}
+              />
+              <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
+            </ActionButton>
+          </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => openDevicesTab("peers")}
-            className="hidden cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)] sm:inline-flex"
-          >
-            <span className="h-2 w-2 rounded-full bg-[var(--loom-success)]" />
-            <span>{t("sessions.onlineCount", { count: overview?.onlineDevices ?? 0 })}</span>
-          </button>
-
-          <ActionButton
-            variant="primary"
-            size="sm"
-            disabled={syncNowMutation.isPending}
-            onClick={() => void handleSyncNow()}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
-            <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
-          </ActionButton>
-        </div>
-      </div>
-
-      {viewMode === "list" ? (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-[var(--loom-border)] px-5 py-2.5 lg:px-6">
-            <div className="flex flex-1 flex-wrap items-center gap-2">
+        {viewMode === "list" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {(allSessions.length > 0 || hasActiveFilter) && (
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--loom-border)] px-4 py-2.5 sm:px-5 lg:px-6">
               <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--loom-text-muted)]" />
                 <input
@@ -580,353 +961,608 @@ export function SessionsModule() {
                   value={globalQuery}
                   onChange={(e) => setGlobalQuery(e.target.value)}
                   placeholder={t("sessions.searchPlaceholder")}
-                  className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-3 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
+                  className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-12 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
                 />
+                {!clientRuntime.isMobileClient && !globalQuery && (
+                  <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-[var(--loom-border)] bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-muted)] sm:inline-flex">
+                    {shortcutLabel}
+                  </kbd>
+                )}
               </div>
 
-              <select
-                aria-label={t("sessions.filterDeviceAria")}
-                value={deviceFilter}
-                onChange={(e) => setDeviceFilter(e.target.value)}
-                className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
-              >
-                <option value="all">{t("sessions.filterAllDevices")}</option>
-                {deviceOptions.map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
+              {deviceOptions.length > 1 && (
+                <select
+                  aria-label={t("sessions.filterDeviceAria")}
+                  value={deviceFilter}
+                  onChange={(e) => setDeviceFilter(e.target.value)}
+                  className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                >
+                  <option value="all">{t("sessions.filterAllDevices")}</option>
+                  {deviceOptions.map(([id, name]) => (
+                    <option key={id} value={id}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              )}
 
-              <select
-                aria-label={t("sessions.filterAgentAria")}
-                value={adapterFilter}
-                onChange={(e) => setAdapterFilter(e.target.value)}
-                className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
-              >
-                <option value="all">{t("sessions.filterAllAgents")}</option>
-                {adapterOptions.map(([id, label]) => (
-                  <option key={id} value={id}>
-                    {label}
-                  </option>
-                ))}
-              </select>
+              {adapterOptions.length > 1 && (
+                <select
+                  aria-label={t("sessions.filterAgentAria")}
+                  value={adapterFilter}
+                  onChange={(e) => setAdapterFilter(e.target.value)}
+                  className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                >
+                  <option value="all">{t("sessions.filterAllAgents")}</option>
+                  {adapterOptions.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
+            )}
 
             {(openForks > 0 || pendingQueue.length > 0) && (
-              <div className="flex items-center gap-3 text-xs">
-                {pendingQueue.length > 0 && (
-                  <span className="text-[var(--loom-text-muted)]">
-                    {locale === "zh-CN"
-                      ? `${pendingQueue.length} 个会话待生效`
-                      : `${pendingQueue.length} queued`}
-                  </span>
-                )}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/70 px-4 py-2 text-xs sm:px-5 lg:px-6">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  {openForks > 0 && (
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--loom-warn)]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--loom-warn)]" />
+                      <span>
+                        {locale === "zh-CN"
+                          ? `${openForks} 处分叉待处理`
+                          : `${openForks} fork(s) to resolve`}
+                      </span>
+                    </span>
+                  )}
+                  {pendingQueue.length > 0 && (
+                    <span className="inline-flex items-center gap-1.5 text-[var(--loom-text-secondary)]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--loom-info)]" />
+                      <span>
+                        {locale === "zh-CN"
+                          ? `${pendingQueue.length} 个会话待生效`
+                          : `${pendingQueue.length} queued`}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
                 {openForks > 0 && (
                   <button
                     type="button"
-                    onClick={() => openConflictInSettings("conf_fork_01")}
-                    className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--loom-warn)] hover:underline"
+                    onClick={() => openConflictsModal()}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--loom-warn)] hover:underline"
                   >
-                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--loom-warn)]" />
-                    <span>
-                      {locale === "zh-CN"
-                        ? `${openForks} 处分叉待处理`
-                        : `${openForks} fork(s) to resolve`}
-                    </span>
+                    <GitFork className="h-3.5 w-3.5" />
+                    <span>{t("sessions.resolveFork")}</span>
                   </button>
                 )}
               </div>
             )}
-          </div>
 
-          {visibleSessions.length === 0 ? (
-            <div className="flex flex-1 items-center justify-center px-6">
-              {hasActiveFilter ? (
-                <EmptyState
-                  message={t("sessions.noMatches")}
-                  action={
-                    <ActionButton
-                      variant="secondary"
-                      onClick={() => {
-                        setGlobalQuery("");
-                        setDeviceFilter("all");
-                        setAdapterFilter("all");
-                      }}
-                    >
-                      <span>{t("sessions.clearFilters")}</span>
-                    </ActionButton>
-                  }
-                />
-              ) : (
-                <div className="w-full max-w-md space-y-5 py-12">
-                  <div className="text-center text-[15px] font-medium text-[var(--loom-text)]">
-                    {t("sessions.emptyTitle")}
-                  </div>
-                  <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-                      <div className="flex items-center gap-3">
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
-                          1
-                        </span>
-                        <span className="text-[13.5px] text-[var(--loom-text)]">
-                          {t("sessions.stepAddAgent")}
-                        </span>
-                      </div>
+            {visibleSessions.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center px-4 sm:px-6">
+                {hasActiveFilter ? (
+                  <EmptyState
+                    message={t("sessions.noMatches")}
+                    action={
                       <ActionButton
-                        size="sm"
-                        variant="primary"
-                        onClick={() => openSourcesTab("agents")}
-                      >
-                        <span>{t("sessions.stepAddAgentBtn")}</span>
-                      </ActionButton>
-                    </div>
-                    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-                      <div className="flex items-center gap-3">
-                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
-                          2
-                        </span>
-                        <span className="text-[13.5px] text-[var(--loom-text)]">
-                          {t("sessions.stepConnectPeer")}
-                        </span>
-                      </div>
-                      <ActionButton
-                        size="sm"
                         variant="secondary"
-                        onClick={() => openDevicesTab("peers")}
+                        onClick={() => {
+                          setGlobalQuery("");
+                          setDeviceFilter("all");
+                          setAdapterFilter("all");
+                        }}
                       >
-                        <span>{t("sessions.stepConnectPeerBtn")}</span>
+                        <span>{t("sessions.clearFilters")}</span>
                       </ActionButton>
+                    }
+                  />
+                ) : (
+                  <div className="w-full max-w-md space-y-5 py-12">
+                    <div className="text-center text-[15px] font-medium text-[var(--loom-text)]">
+                      {t("sessions.emptyTitle")}
                     </div>
-                  </div>
-                  {nearbyPeers.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="text-center text-xs text-[var(--loom-text-muted)]">
-                        {t("sessions.nearbyFound")}
-                      </div>
-                      <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                        {nearbyPeers.map((item) => (
-                          <div
-                            key={`${item.baseUrl}-${item.instanceName}`}
-                            className="flex items-center justify-between gap-3 px-4 py-3"
+                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div className="flex items-center gap-3">
+                          {adapterCount > 0 ? (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
+                              <Check className="h-3.5 w-3.5" />
+                            </span>
+                          ) : (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
+                              1
+                            </span>
+                          )}
+                          <span
+                            className={`text-[13.5px] ${
+                              adapterCount > 0
+                                ? "text-[var(--loom-text-secondary)]"
+                                : "text-[var(--loom-text)]"
+                            }`}
                           >
-                            <div className="min-w-0">
-                              <div className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-                                {item.instanceName.split(".")[0]}
-                              </div>
-                              <div className="font-mono text-xs text-[var(--loom-text-muted)]">
-                                {item.baseUrl}
-                              </div>
-                            </div>
+                            {adapterCount > 0
+                              ? t("sessions.stepDoneAgents", { count: adapterCount })
+                              : t("sessions.stepAddAgent")}
+                          </span>
+                        </div>
+                        {adapterCount === 0 && (
+                          <ActionButton
+                            size="sm"
+                            variant="primary"
+                            onClick={() => openSourcesTab("agents")}
+                          >
+                            <span>{t("sessions.stepAddAgentBtn")}</span>
+                          </ActionButton>
+                        )}
+                      </div>
+
+                      <div className="px-4 py-3.5">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="flex items-center gap-3">
+                            {peerCount > 0 ? (
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
+                                <Check className="h-3.5 w-3.5" />
+                              </span>
+                            ) : (
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
+                                2
+                              </span>
+                            )}
+                            <span
+                              className={`text-[13.5px] ${
+                                peerCount > 0
+                                  ? "text-[var(--loom-text-secondary)]"
+                                  : "text-[var(--loom-text)]"
+                              }`}
+                            >
+                              {peerCount > 0
+                                ? t("sessions.stepDonePeers", { count: peerCount })
+                                : t("sessions.stepConnectPeer")}
+                            </span>
+                          </div>
+                          {peerCount === 0 && (
                             <ActionButton
                               size="sm"
-                              variant="primary"
-                              disabled={addPeerMutation.isPending || syncNowMutation.isPending}
-                              onClick={() => void handleQuickConnectPeer(item)}
+                              variant="secondary"
+                              onClick={() => openDevicesView("list")}
                             >
-                              <span>{t("sessions.quickConnect")}</span>
+                              <span>{t("sessions.stepConnectPeerBtn")}</span>
                             </ActionButton>
+                          )}
+                        </div>
+
+                        {peerCount === 0 && nearbyPeers.length > 0 && (
+                          <div className="mt-3 space-y-2 border-t border-[var(--loom-border)] pt-3">
+                            <div className="text-xs text-[var(--loom-text-muted)]">
+                              {t("sessions.nearbyFound")}
+                            </div>
+                            <div className="divide-y divide-[var(--loom-border)] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50">
+                              {nearbyPeers.map((item) => (
+                                <div
+                                  key={`${item.baseUrl}-${item.instanceName}`}
+                                  className="flex items-center justify-between gap-3 px-3 py-2.5"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate text-[13px] font-medium text-[var(--loom-text)]">
+                                      {item.instanceName.split(".")[0]}
+                                    </div>
+                                    <div className="truncate font-mono text-xs text-[var(--loom-text-muted)]">
+                                      {item.baseUrl}
+                                    </div>
+                                  </div>
+                                  <ActionButton
+                                    size="sm"
+                                    variant="primary"
+                                    disabled={
+                                      addPeerMutation.isPending || syncNowMutation.isPending
+                                    }
+                                    onClick={() => void handleQuickConnectPeer(item)}
+                                  >
+                                    <span>{t("sessions.quickConnect")}</span>
+                                  </ActionButton>
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                        ))}
+                        )}
                       </div>
                     </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex min-h-0 flex-1">
+                <div className="loom-scrollbar w-full shrink-0 overflow-y-auto lg:w-[340px] lg:border-r lg:border-[var(--loom-border)] xl:w-[380px]">
+                  {groupedSessions.map((group) => (
+                    <div key={group.key}>
+                      <div className="sticky top-0 z-10 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 py-1.5 text-[11px] font-medium text-[var(--loom-text-muted)] backdrop-blur-xs sm:px-5">
+                        {group.label}
+                      </div>
+                      {group.items.map((session) => {
+                        const active = selectedSession?.id === session.id;
+                        const status = sessionStatusMeta(session.status, locale);
+                        const isLocal = Boolean(
+                          localDeviceId && session.deviceId === localDeviceId
+                        );
+                        return (
+                          <button
+                            key={session.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedId(session.id);
+                              if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                setMobileDetailOpen(true);
+                              }
+                            }}
+                            className={`w-full cursor-pointer border-b border-[var(--loom-border)] px-4 py-3.5 text-left transition-colors sm:px-5 ${
+                              active
+                                ? "bg-[var(--loom-selection)]"
+                                : "hover:bg-[var(--loom-surface-subtle)]/70"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <StatusDot tone={status.tone} />
+                                <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
+                                  {session.title}
+                                </span>
+                              </div>
+                              <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
+                                {formatRelativeIso(session.updatedAt)}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center gap-1.5 truncate pl-4 text-xs text-[var(--loom-text-muted)]">
+                              <span className="truncate">
+                                {session.agentLabel} · {session.workspaceName} ·{" "}
+                                {session.deviceName}
+                              </span>
+                              {isLocal && (
+                                <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+                                  {t("sessions.localDeviceBadge")}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="loom-scrollbar hidden min-w-0 flex-1 overflow-y-auto lg:block">
+                  {selectedSession ? (
+                    <div className="max-w-3xl px-8 py-7">
+                      {renderSessionDetail(selectedSession)}
+                    </div>
+                  ) : (
+                    <EmptyState
+                      message={
+                        locale === "zh-CN"
+                          ? "选择一个会话查看详情"
+                          : "Select a session to view details"
+                      }
+                    />
                   )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="loom-scrollbar flex-1 overflow-y-auto">
+            <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-5 lg:px-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <SegmentedControl
+                  size="sm"
+                  value={dayFilter}
+                  onChange={setDayFilter}
+                  options={[
+                    { value: "all", label: locale === "zh-CN" ? "全部" : "All" },
+                    { value: "today", label: t("sessions.groupToday") },
+                    { value: "yesterday", label: t("sessions.groupYesterday") }
+                  ]}
+                />
+
+                {(workspacesData?.workspaces.length ?? 0) > 1 && (
+                  <select
+                    aria-label={locale === "zh-CN" ? "筛选项目" : "Filter by workspace"}
+                    value={workspaceFilter}
+                    onChange={(e) => setWorkspaceFilter(e.target.value)}
+                    className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                  >
+                    <option value="all">
+                      {locale === "zh-CN" ? "全部项目" : "All workspaces"}
+                    </option>
+                    {(workspacesData?.workspaces ?? []).map((ws) => (
+                      <option key={ws.id} value={ws.id}>
+                        {ws.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {timelineGroups.length === 0 ? (
+                <EmptyState message={t("sessions.noTimeline")} />
+              ) : (
+                <div className="space-y-8">
+                  {timelineGroups.map((group) => (
+                    <section key={group.key} className="space-y-3">
+                      <h2 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                        {group.label}
+                      </h2>
+                      <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                        {group.items.map((entry) => {
+                          const hasMatch = Boolean(
+                            findMatchingSessionForTimeline(entry, allSessions)
+                          );
+                          return (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              disabled={!hasMatch}
+                              onClick={() => handleOpenTimelineEntry(entry)}
+                              className={`flex w-full gap-4 px-4 py-3.5 text-left transition-colors ${
+                                hasMatch
+                                  ? "cursor-pointer hover:bg-[var(--loom-surface-subtle)]/70"
+                                  : "cursor-default"
+                              }`}
+                            >
+                              <div className="w-12 shrink-0 pt-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
+                                {entry.displayTime}
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
+                                    <span className="font-medium text-[var(--loom-text)]">
+                                      {entry.workspaceName}
+                                    </span>
+                                    <span>·</span>
+                                    <span>{entry.deviceName}</span>
+                                    <span>·</span>
+                                    <span>{entry.agentLabel}</span>
+                                    <span>·</span>
+                                    <span>{t("sessions.turns", { count: entry.turnCount })}</span>
+                                  </div>
+                                  {hasMatch && (
+                                    <span className="inline-flex shrink-0 items-center gap-0.5 text-xs text-[var(--loom-text-muted)]">
+                                      <span className="hidden sm:inline">
+                                        {t("sessions.openSessionFromTimeline")}
+                                      </span>
+                                      <ChevronRight className="h-3.5 w-3.5" />
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                                  {entry.summary}
+                                </p>
+                                {entry.syncGapNote && (
+                                  <div className="text-xs text-[var(--loom-warn)]">
+                                    {entry.syncGapNote}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ))}
                 </div>
               )}
             </div>
-          ) : (
-            <div className="flex min-h-0 flex-1">
-              <div className="loom-scrollbar w-full shrink-0 overflow-y-auto lg:w-[340px] lg:border-r lg:border-[var(--loom-border)] xl:w-[380px]">
-                {visibleSessions.map((session) => {
-                  const active = selectedSession?.id === session.id;
-                  const status = sessionStatusMeta(session.status, locale);
+          </div>
+        )}
+      </div>
+
+      <ModalDialog
+        open={conflictsModalOpen}
+        title={t("sessions.conflictsModalTitle")}
+        onClose={handleCloseConflictsModal}
+        maxWidthClass="max-w-4xl"
+      >
+        {conflicts.length === 0 || !focusedConflict ? (
+          <EmptyState message={t("settings.noConflicts")} />
+        ) : (
+          <div className="space-y-5">
+            {conflicts.length > 1 && (
+              <div className="flex flex-wrap gap-2">
+                {conflicts.map((conflict) => {
+                  const selected = conflict.id === focusedConflict.id;
                   return (
                     <button
-                      key={session.id}
+                      key={conflict.id}
                       type="button"
                       onClick={() => {
-                        setSelectedId(session.id);
-                        if (typeof window !== "undefined" && window.innerWidth < 1024) {
-                          setMobileDetailOpen(true);
-                        }
+                        setActiveConflictId(conflict.id);
+                        setDiffViewMode("turns");
+                        setAncestorExpanded(false);
                       }}
-                      className={`w-full cursor-pointer border-b border-[var(--loom-border)] px-5 py-3.5 text-left transition-colors ${
-                        active
-                          ? "bg-[var(--loom-selection)]"
-                          : "hover:bg-[var(--loom-surface-subtle)]/70"
+                      className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                        selected
+                          ? "border-[var(--loom-border-strong)] bg-[var(--loom-selection)] text-[var(--loom-text)]"
+                          : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)]"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <StatusDot tone={status.tone} />
-                          <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-                            {session.title}
-                          </span>
-                        </div>
-                        <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
-                          {formatRelativeIso(session.updatedAt)}
-                        </span>
-                      </div>
-                      <div className="mt-1 truncate pl-4 text-xs text-[var(--loom-text-muted)]">
-                        {session.deviceName} · {session.agentLabel} · {session.workspaceName}
-                      </div>
+                      <StatusDot tone={conflict.status === "open" ? "warn" : "success"} />
+                      <span>{conflict.workspaceName}</span>
+                      <span className="font-mono text-[11px] text-[var(--loom-text-muted)]">
+                        {conflict.branch}
+                      </span>
                     </button>
                   );
                 })}
               </div>
+            )}
 
-              <div className="loom-scrollbar hidden min-w-0 flex-1 overflow-y-auto lg:block">
-                {selectedSession ? (
-                  <div className="max-w-3xl px-8 py-7">{renderSessionDetail(selectedSession)}</div>
-                ) : (
-                  <EmptyState
-                    message={
-                      locale === "zh-CN"
-                        ? "选择一个会话查看详情"
-                        : "Select a session to view details"
+            <section className="space-y-4 rounded-xl border border-[var(--loom-border)] p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <StatusDot
+                    tone={focusedConflict.status === "open" ? "warn" : "success"}
+                    label={
+                      focusedConflict.status === "open"
+                        ? t("settings.conflictOpen")
+                        : t("settings.conflictResolved")
                     }
                   />
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="loom-scrollbar flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-3xl space-y-6 px-5 py-6 lg:px-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <SegmentedControl
-                size="sm"
-                value={dayFilter}
-                onChange={setDayFilter}
-                options={[
-                  { value: "all", label: locale === "zh-CN" ? "全部" : "All" },
-                  { value: "today", label: locale === "zh-CN" ? "今天" : "Today" },
-                  { value: "yesterday", label: locale === "zh-CN" ? "昨天" : "Yesterday" }
-                ]}
-              />
+                  <span className="text-[15px] font-semibold text-[var(--loom-text)]">
+                    {focusedConflict.workspaceName}
+                  </span>
+                  <span className="text-xs text-[var(--loom-text-muted)]">
+                    {focusedConflict.agentLabel} · {focusedConflict.branch}
+                  </span>
+                </div>
 
-              <select
-                aria-label={locale === "zh-CN" ? "筛选项目" : "Filter by workspace"}
-                value={workspaceFilter}
-                onChange={(e) => setWorkspaceFilter(e.target.value)}
-                className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                <SegmentedControl
+                  size="sm"
+                  value={effectiveConflictDiffMode}
+                  onChange={setDiffViewMode}
+                  options={[
+                    { value: "turns", label: t("settings.diffTurns") },
+                    ...(focusedConflict.fileDiff
+                      ? [{ value: "file" as const, label: t("settings.diffFile") }]
+                      : []),
+                    ...(focusedConflict.configConflict
+                      ? [{ value: "config" as const, label: t("settings.diffConfig") }]
+                      : [])
+                  ]}
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setAncestorExpanded((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5 text-left text-xs text-[var(--loom-text-secondary)]"
               >
-                <option value="all">{locale === "zh-CN" ? "全部项目" : "All workspaces"}</option>
-                {(workspacesData?.workspaces ?? []).map((ws) => (
-                  <option key={ws.id} value={ws.id}>
-                    {ws.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+                <span>
+                  {t("settings.forkOrigin", {
+                    turn: focusedConflict.commonAncestor.turnNumber,
+                    summary: focusedConflict.commonAncestor.summary
+                  })}
+                </span>
+                {ancestorExpanded ? (
+                  <ChevronDown className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
+                )}
+              </button>
 
-            {timelineGroups.length === 0 ? (
-              <EmptyState message={t("sessions.noTimeline")} />
-            ) : (
-              <div className="space-y-8">
-                {timelineGroups.map((group) => (
-                  <section key={group.key} className="space-y-3">
-                    <h2 className="text-xs font-medium text-[var(--loom-text-muted)]">
-                      {group.label}
-                    </h2>
-                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                      {group.items.map((entry) => (
-                        <div key={entry.id} className="flex gap-4 px-4 py-3.5">
-                          <div className="w-12 shrink-0 pt-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
-                            {entry.displayTime}
-                          </div>
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
-                              <span className="font-medium text-[var(--loom-text)]">
-                                {entry.workspaceName}
+              {ancestorExpanded && (
+                <div className="px-1 font-mono text-xs text-[var(--loom-text-muted)]">
+                  {focusedConflict.commonAncestor.checkpointRef}
+                </div>
+              )}
+
+              {effectiveConflictDiffMode === "turns" && (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {[focusedConflict.branchA, focusedConflict.branchB].map((branch, idx) => (
+                    <div
+                      key={`${branch.deviceId}-${idx}`}
+                      className="space-y-3 rounded-xl border border-[var(--loom-border)] p-4"
+                    >
+                      <div className="text-[13.5px] font-medium text-[var(--loom-text)]">
+                        {t("settings.branchLabel", {
+                          tag: idx === 0 ? "A" : "B",
+                          label: branch.label
+                        })}
+                      </div>
+                      <div className="space-y-3">
+                        {branch.turns.map((turn) => (
+                          <div
+                            key={turn.turnId}
+                            className="space-y-1 rounded-lg bg-[var(--loom-surface-subtle)] p-3 text-xs"
+                          >
+                            <div className="flex items-center justify-between text-[var(--loom-text-muted)]">
+                              <span>
+                                {locale === "en"
+                                  ? `Turn ${turn.turnNumber}`
+                                  : `第 ${turn.turnNumber} 轮`}
                               </span>
-                              <span>·</span>
-                              <span>{entry.deviceName}</span>
-                              <span>·</span>
-                              <span>{entry.agentLabel}</span>
-                              <span>·</span>
-                              <span>{t("sessions.turns", { count: entry.turnCount })}</span>
+                              <span>{formatRelativeIso(turn.observedAt)}</span>
                             </div>
-                            <p className="text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                              {entry.summary}
+                            <p className="text-[13px] text-[var(--loom-text)]">
+                              {turn.promptSummary}
                             </p>
+                            <div className="font-mono text-xs text-[var(--loom-text-muted)]">
+                              {turn.artifactDelta}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
                     </div>
-                  </section>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+                  ))}
+                </div>
+              )}
 
-      <div className="lg:hidden">
-        <ModalDialog
-          open={mobileDetailOpen && Boolean(selectedSession)}
-          title={
-            selectedSession?.workspaceName ??
-            (locale === "zh-CN" ? "会话详情" : "Session Details")
-          }
-          onClose={() => setMobileDetailOpen(false)}
-        >
-          {selectedSession && renderSessionDetail(selectedSession)}
-        </ModalDialog>
-      </div>
+              {effectiveConflictDiffMode === "file" && focusedConflict.fileDiff && (
+                <div className="space-y-2">
+                  <div className="font-mono text-xs text-[var(--loom-text-muted)]">
+                    {focusedConflict.fileDiff.pathRef}
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    <pre className="overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-xs">
+                      {focusedConflict.fileDiff.leftCode}
+                    </pre>
+                    <pre className="overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 font-mono text-xs">
+                      {focusedConflict.fileDiff.rightCode}
+                    </pre>
+                  </div>
+                </div>
+              )}
 
-      <ModalDialog
-        open={fullRecordOpen && Boolean(selectedSession)}
-        title={selectedSession?.title ?? t("sessions.fullRecordTitle")}
-        onClose={() => setFullRecordOpen(false)}
-        maxWidthClass="max-w-3xl"
-      >
-        {handoffData && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <SegmentedControl
-                size="sm"
-                value={handoffFormat}
-                onChange={setHandoffFormat}
-                options={[
-                  { value: "markdown", label: locale === "zh-CN" ? "文本" : "Text" },
-                  { value: "json", label: "JSON" }
-                ]}
-              />
-              <div className="flex items-center gap-2">
-                <CopyActionButton
-                  text={handoffData.mcpResourceUri}
-                  label={t("sessions.copyResourceUri")}
-                  copiedLabel={t("common.copied")}
+              {effectiveConflictDiffMode === "config" && focusedConflict.configConflict && (
+                <YamlMergeViewer
+                  leftDoc={focusedConflict.configConflict.leftYaml}
+                  rightDoc={focusedConflict.configConflict.rightYaml}
+                  heightClass="h-60"
+                />
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] pt-4">
+                <ActionButton
+                  size="sm"
                   variant="ghost"
+                  disabled={resolveConflictMutation.isPending}
+                  onClick={() => void handleResolveConflict(focusedConflict.id, "keep_both")}
+                >
+                  <span>{t("settings.keepBoth")}</span>
+                </ActionButton>
+                <ActionButton
                   size="sm"
-                />
-                <CopyActionButton
+                  variant="secondary"
+                  disabled={resolveConflictMutation.isPending}
+                  onClick={() =>
+                    void handleResolveConflict(focusedConflict.id, "select_baseline_a")
+                  }
+                >
+                  <span>{t("settings.useBranchA")}</span>
+                </ActionButton>
+                <ActionButton
+                  size="sm"
+                  variant="secondary"
+                  disabled={resolveConflictMutation.isPending}
+                  onClick={() =>
+                    void handleResolveConflict(focusedConflict.id, "select_baseline_b")
+                  }
+                >
+                  <span>{t("settings.useBranchB")}</span>
+                </ActionButton>
+                <ActionButton
+                  size="sm"
                   variant="primary"
-                  size="sm"
-                  label={t("sessions.copyAll")}
-                  copiedLabel={t("common.copied")}
-                  text={
-                    handoffFormat === "markdown"
-                      ? handoffData.markdown
-                      : JSON.stringify(handoffData.jsonPayload, null, 2)
+                  disabled={resolveConflictMutation.isPending}
+                  onClick={() =>
+                    void handleResolveConflict(focusedConflict.id, "generate_fused_uhl")
                   }
-                  onCopied={() =>
-                    pushToast({
-                      tone: "success",
-                      title: t("sessions.copiedClipboard")
-                    })
-                  }
-                />
+                >
+                  <span>{t("settings.fuseHandoff")}</span>
+                </ActionButton>
               </div>
-            </div>
-
-            <pre className="loom-scrollbar max-h-[55vh] overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap">
-              {handoffFormat === "markdown"
-                ? handoffData.markdown
-                : JSON.stringify(handoffData.jsonPayload, null, 2)}
-            </pre>
+            </section>
           </div>
         )}
       </ModalDialog>
@@ -1057,7 +1693,7 @@ export function SessionsModule() {
                   type="button"
                   onClick={() => {
                     setRefineOpen(false);
-                    openSettingsTab("model");
+                    openSettingsTab("general");
                   }}
                   className="cursor-pointer font-medium text-[var(--loom-accent-text)] hover:underline"
                 >
@@ -1120,7 +1756,7 @@ export function SessionsModule() {
 
       <ModalDialog
         open={rollbackOpen && Boolean(selectedSession)}
-        title={locale === "zh-CN" ? "恢复快照" : "Restore Snapshot"}
+        title={t("sessions.restoreSnapshot")}
         onClose={() => setRollbackOpen(false)}
         maxWidthClass="max-w-md"
       >

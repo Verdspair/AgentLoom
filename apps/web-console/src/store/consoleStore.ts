@@ -8,10 +8,9 @@ export interface ToastNotice {
   detail?: string;
 }
 
-export type DevicesTab = "peers" | "topology" | "diagnose" | "android";
-export type SourcesTab = "agents" | "projects" | "skills";
-export type SettingsTab = "general" | "storage" | "model" | "advanced";
-export type StorageSubTab = "conflicts" | "snapshots" | "cleanup";
+export type DevicesView = "list" | "topology";
+export type SourcesTab = "agents" | "projects";
+export type SettingsTab = "general" | "storage";
 export type LocalePreference = "system" | "zh-CN" | "en";
 
 const LOCALE_STORAGE_KEY = "agentloom-locale";
@@ -42,10 +41,9 @@ interface ConsoleState {
   recentEvents: LoomEventFrame[];
   toasts: ToastNotice[];
   selectedConflictId: string | null;
-  devicesInitialTab: DevicesTab;
+  devicesView: DevicesView;
   sourcesInitialTab: SourcesTab;
   settingsInitialTab: SettingsTab;
-  storageInitialSubTab: StorageSubTab;
   setActiveModule: (moduleId: ConsoleModuleId) => void;
   setThemePreference: (pref: "system" | "dark" | "light") => void;
   setLocalePreference: (pref: LocalePreference) => void;
@@ -55,10 +53,10 @@ interface ConsoleState {
   appendEvents: (frames: LoomEventFrame[]) => void;
   pushToast: (toast: Omit<ToastNotice, "id">) => void;
   dismissToast: (id: string) => void;
-  openConflictInSettings: (conflictId: string) => void;
-  openDevicesTab: (tab: DevicesTab) => void;
+  openConflictInSessions: (conflictId: string | null) => void;
+  openDevicesView: (view?: DevicesView) => void;
   openSourcesTab: (tab: SourcesTab) => void;
-  openSettingsTab: (tab: SettingsTab, subTab?: StorageSubTab) => void;
+  openSettingsTab: (tab: SettingsTab) => void;
 }
 
 export const useConsoleStore = create<ConsoleState>((set) => ({
@@ -72,10 +70,9 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   recentEvents: [],
   toasts: [],
   selectedConflictId: null,
-  devicesInitialTab: "peers",
+  devicesView: "list",
   sourcesInitialTab: "agents",
   settingsInitialTab: "general",
-  storageInitialSubTab: "conflicts",
   setActiveModule: (activeModule) => set({ activeModule }),
   setThemePreference: (themePreference) => set({ themePreference }),
   setLocalePreference: (localePreference) => {
@@ -110,27 +107,24 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
     set((state) => ({
       toasts: state.toasts.filter((item) => item.id !== id)
     })),
-  openConflictInSettings: (conflictId) =>
+  openConflictInSessions: (conflictId) =>
     set({
       selectedConflictId: conflictId,
-      settingsInitialTab: "storage",
-      storageInitialSubTab: "conflicts",
-      activeModule: "settings"
+      activeModule: "sessions"
     }),
-  openDevicesTab: (devicesInitialTab) =>
+  openDevicesView: (view = "list") =>
     set({
-      devicesInitialTab,
+      devicesView: view,
       activeModule: "devices"
     }),
-  openSourcesTab: (sourcesInitialTab) =>
+  openSourcesTab: (tab) =>
     set({
-      sourcesInitialTab,
+      sourcesInitialTab: tab,
       activeModule: "sources"
     }),
-  openSettingsTab: (settingsInitialTab, storageInitialSubTab) =>
-    set((state) => ({
-      settingsInitialTab,
-      storageInitialSubTab: storageInitialSubTab ?? state.storageInitialSubTab,
+  openSettingsTab: (tab) =>
+    set({
+      settingsInitialTab: tab,
       activeModule: "settings"
-    }))
+    })
 }));

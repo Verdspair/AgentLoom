@@ -1,6 +1,11 @@
 import {
   ArrowLeft,
+  Bot,
   Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  FileCode2,
   FileUp,
   FolderOpen,
   FolderSearch,
@@ -9,7 +14,7 @@ import {
   Save,
   Trash2
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ActionButton,
   CopyActionButton,
@@ -34,14 +39,11 @@ import {
   useWorkspaceEnvDiffMutation,
   useWorkspacesQuery
 } from "../hooks/useLoomApi";
+import { detectClientRuntime } from "../lib/clientEnv";
 import { formatBytes, formatRelativeIso } from "../lib/format";
 import { useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
-import {
-  AI_COLLAB_ADAPTER_PROMPT,
-  DEFAULT_MANUAL_ADAPTER_YAML,
-  SAMPLE_EXTERNAL_RECIPE_YAML
-} from "../lib/prompts";
+import { DEFAULT_MANUAL_ADAPTER_YAML, SAMPLE_EXTERNAL_RECIPE_YAML } from "../lib/prompts";
 import {
   extractFormFromYaml,
   patchYamlWithForm,
@@ -59,7 +61,7 @@ import type {
 } from "../types/loom";
 
 type AgentAddMode = "auto" | "ai" | "yaml";
-type EditorView = "yaml" | "form";
+type EditorView = "form" | "yaml";
 
 function findingKindLabel(kind: InspectFinding["kind"], locale: ResolvedLocale): string {
   switch (kind) {
@@ -140,15 +142,17 @@ function formatRelativeTime(iso: string, locale: ResolvedLocale): string {
 
 export function SourcesModule() {
   const { locale, t } = useI18n();
+  const runtime = useMemo(() => detectClientRuntime(), []);
+  const canPickDir = runtime.supportsNativeFolderPicker && canPickNativeDirectory();
   const pushToast = useConsoleStore((s) => s.pushToast);
   const initialTab = useConsoleStore((s) => s.sourcesInitialTab);
 
   const [activeTab, setActiveTab] = useState<SourcesTab>(initialTab);
   const [addingAgent, setAddingAgent] = useState(false);
   const [addMode, setAddMode] = useState<AgentAddMode>("auto");
-  const [editorView, setEditorView] = useState<EditorView>("yaml");
+  const [editorView, setEditorView] = useState<EditorView>("form");
 
-  const [inspectPath, setInspectPath] = useState("/Users/alice/.demo-cli-agent");
+  const [inspectPath, setInspectPath] = useState("");
   const [inspectResult, setInspectResult] = useState<InspectResponse | null>(null);
   const [selectedFindings, setSelectedFindings] = useState<string[]>([]);
 
@@ -161,9 +165,11 @@ export function SourcesModule() {
   const [validateRes, setValidateRes] = useState<ValidateAdapterResponse | null>(null);
   const [editorDryRun, setEditorDryRun] = useState<DryRunResponse | null>(null);
 
-  const [editingMappingKey, setEditingMappingKey] = useState<string | null>(null);
-  const canPickDir = canPickNativeDirectory();
-  const [editingMappingValue, setEditingMappingValue] = useState("");
+  const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
+  const [mappingDrafts, setMappingDrafts] = useState<Record<string, string>>({});
+  const [savingMappingKey, setSavingMappingKey] = useState<string | null>(null);
+  const [skillsExpanded, setSkillsExpanded] = useState(false);
+
   const [envModalWorkspace, setEnvModalWorkspace] = useState<WorkspaceRecord | null>(null);
   const [envDiffData, setEnvDiffData] = useState<WorkspaceEnvDiffResponse | null>(null);
   const [envLogs, setEnvLogs] = useState<Record<string, string[]>>({});
@@ -197,14 +203,19 @@ export function SourcesModule() {
   const aiCollabPrompt =
     locale === "en"
       ? [
-          "Please generate an AgentLoom adapter configuration (YAML) for my local agent data directory.",
-          "Use loom mcp to inspect the directory structure and fields first, keep only session logs or chat tables, and skip credentials, cookies, tokens, and active -wal/-shm files.",
-          "Output only the ready-to-use YAML so I can paste and save it in AgentLoom."
+          "Please configure an AgentLoom adapter (YAML) for my local AI tool data directory.",
+          "Run `loom inspect <dir>` (or use `loom mcp`) to inspect the directory structure and fields first. Keep only session logs or chat tables, and skip credentials, cookies, tokens, and active -wal/-shm files.",
+          "Apply it with `loom adapter apply`, or output the ready-to-use YAML so I can paste and save it in AgentLoom."
         ].join("\n")
-      : AI_COLLAB_ADAPTER_PROMPT;
+      : [
+          "请帮我为本机 AI 工具数据目录生成并配置 AgentLoom 同步规则（YAML）。",
+          "先执行 `loom inspect <目录>`（或通过 `loom mcp`）查看目录结构与字段，只保留会话日志或聊天表，跳过登录凭据、Cookie、Token 及活跃的 -wal/-shm 文件。",
+          "完成后可直接通过 `loom adapter apply` 应用，或直接输出可用 YAML，我会在 AgentLoom 中粘贴保存。"
+        ].join("\n");
 
   const handleYamlEdit = (nextYaml: string) => {
     setEditorYaml(nextYaml);
+    setValidateRes(null);
     setEditorDryRun(null);
     const extracted = extractFormFromYaml(nextYaml);
     setYamlParseWarning(extracted.parseError);
@@ -218,12 +229,20 @@ export function SourcesModule() {
     setFormState(nextForm);
     setEditorYaml(patchYamlWithForm(editorYaml, nextForm));
     setYamlParseWarning(null);
+    setValidateRes(null);
     setEditorDryRun(null);
+  };
+
+  const handleStartAddAgent = () => {
+    setAddMode("auto");
+    setValidateRes(null);
+    setEditorDryRun(null);
+    setAddingAgent(true);
   };
 
   const handleRunInspect = async () => {
     try {
-      const res = await inspectMutation.mutateAsync(inspectPath);
+      const res = await inspectMutation.mutateAsync(inspectPath.trim());
       setInspectResult(res);
       setSelectedFindings(res.findings.map((f) => f.findingId));
     } catch (err) {
@@ -247,7 +266,7 @@ export function SourcesModule() {
     try {
       const saved = await saveAdapterMutation.mutateAsync({
         configYaml: inspectResult.suggestedYaml,
-        agentDataDir: inspectPath
+        agentDataDir: inspectPath.trim() || undefined
       });
       setAddingAgent(false);
       setInspectResult(null);
@@ -270,26 +289,42 @@ export function SourcesModule() {
   };
 
   const handleValidateEditor = async () => {
-    const res = await validateMutation.mutateAsync({
-      configYaml: editorYaml,
-      baseRevision: null
-    });
-    setValidateRes(res);
+    try {
+      const res = await validateMutation.mutateAsync({
+        configYaml: editorYaml,
+        baseRevision: null
+      });
+      setValidateRes(res);
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: locale === "en" ? "Validation failed" : "校验失败",
+        detail: err instanceof Error ? err.message : t("common.retry")
+      });
+    }
   };
 
   const handleDryRunEditor = async () => {
-    const res = await dryRunMutation.mutateAsync({
-      configYaml: editorYaml,
-      baseRevision: null
-    });
-    setEditorDryRun(res);
+    try {
+      const res = await dryRunMutation.mutateAsync({
+        configYaml: editorYaml,
+        baseRevision: null
+      });
+      setEditorDryRun(res);
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: locale === "en" ? "Dry run failed" : "预演失败",
+        detail: err instanceof Error ? err.message : t("common.retry")
+      });
+    }
   };
 
   const handleSaveEditor = async () => {
     try {
       const saved = await saveAdapterMutation.mutateAsync({
         configYaml: editorYaml,
-        agentDataDir: editorAgentDataDir || undefined
+        agentDataDir: editorAgentDataDir.trim() || undefined
       });
       setValidateRes(null);
       setEditorDryRun(null);
@@ -313,24 +348,59 @@ export function SourcesModule() {
   };
 
   const handleDeleteAdapter = async (id: string) => {
-    await deleteAdapterMutation.mutateAsync(id);
-    pushToast({
-      tone: "info",
-      title: t("sources.deletedToast", { id })
-    });
+    try {
+      await deleteAdapterMutation.mutateAsync(id);
+      pushToast({
+        tone: "info",
+        title: t("sources.deletedToast", { id })
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: locale === "en" ? "Delete failed" : "移除失败",
+        detail: err instanceof Error ? err.message : t("common.retry")
+      });
+    }
   };
 
-  const handleSaveMapping = async (workspaceId: string, deviceId: string) => {
-    await updateMappingMutation.mutateAsync({
-      workspaceId,
-      deviceId,
-      physicalRoot: editingMappingValue
-    });
-    setEditingMappingKey(null);
-    pushToast({
-      tone: "success",
-      title: locale === "en" ? "Workspace path updated" : "已更新项目路径"
-    });
+  const toggleWorkspaceExpanded = (workspaceId: string) => {
+    setExpandedWorkspaces((prev) => ({
+      ...prev,
+      [workspaceId]: !prev[workspaceId]
+    }));
+  };
+
+  const handleSaveMapping = async (
+    workspaceId: string,
+    deviceId: string,
+    physicalRoot: string
+  ) => {
+    const rowKey = `${workspaceId}:${deviceId}`;
+    setSavingMappingKey(rowKey);
+    try {
+      await updateMappingMutation.mutateAsync({
+        workspaceId,
+        deviceId,
+        physicalRoot: physicalRoot.trim()
+      });
+      setMappingDrafts((prev) => {
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+      pushToast({
+        tone: "success",
+        title: locale === "en" ? "Workspace path updated" : "已更新项目路径"
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: t("settings.saveFailed"),
+        detail: err instanceof Error ? err.message : t("common.retry")
+      });
+    } finally {
+      setSavingMappingKey((current) => (current === rowKey ? null : current));
+    }
   };
 
   const handleChangeSyncMode = async (workspaceId: string, syncMode: WorkspaceSyncMode) => {
@@ -378,22 +448,60 @@ export function SourcesModule() {
   };
 
   const handlePrepareEnv = async (workspaceId: string, envId: string, toolchain: string) => {
-    const res = await prepareEnvMutation.mutateAsync({ workspaceId, envId });
-    setEnvLogs((prev) => ({ ...prev, [`${workspaceId}:${envId}`]: res.logs }));
-    pushToast({
-      tone: "success",
-      title: locale === "en" ? `${toolchain} ready` : `${toolchain} 准备完成`
-    });
+    try {
+      const res = await prepareEnvMutation.mutateAsync({ workspaceId, envId });
+      setEnvLogs((prev) => ({ ...prev, [`${workspaceId}:${envId}`]: res.logs }));
+      pushToast({
+        tone: "success",
+        title: locale === "en" ? `${toolchain} ready` : `${toolchain} 准备完成`
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: locale === "en" ? "Prepare failed" : "环境预览失败",
+        detail: err instanceof Error ? err.message : t("common.retry")
+      });
+    }
   };
 
   const activeEnvWorkspace =
     workspaces.find((w) => w.id === envModalWorkspace?.id) ?? envModalWorkspace;
 
+  const modeChoices: Array<{
+    id: AgentAddMode;
+    title: string;
+    description: string;
+    badge?: string;
+    icon: typeof FolderSearch;
+  }> = [
+    {
+      id: "auto",
+      title: t("sources.modeAuto"),
+      description: t("sources.modeAutoDesc"),
+      badge: t("sources.recommendedBadge"),
+      icon: FolderSearch
+    },
+    {
+      id: "ai",
+      title: t("sources.modeAi"),
+      description: t("sources.modeAiDesc"),
+      icon: Bot
+    },
+    {
+      id: "yaml",
+      title: t("sources.modeYaml"),
+      description: t("sources.modeYamlDesc"),
+      icon: FileCode2
+    }
+  ];
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-5 py-2 lg:px-6">
-        <div className="flex items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">{t("sources.title")}</h1>
+      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2.5 sm:px-5 lg:px-6">
+        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--loom-text)]">
+            {t("sources.title")}
+          </h1>
           <SegmentedControl
             size="sm"
             value={activeTab}
@@ -405,21 +513,13 @@ export function SourcesModule() {
             }}
             options={[
               { value: "agents", label: t("sources.tabAgents") },
-              { value: "projects", label: t("sources.tabProjects") },
-              { value: "skills", label: t("sources.tabSkills") }
+              { value: "projects", label: t("sources.tabProjects") }
             ]}
           />
         </div>
 
         {activeTab === "agents" && !addingAgent && (
-          <ActionButton
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              setAddMode("auto");
-              setAddingAgent(true);
-            }}
-          >
+          <ActionButton variant="primary" size="sm" onClick={handleStartAddAgent}>
             <Plus className="h-3.5 w-3.5" />
             <span>{t("sources.addAgent")}</span>
           </ActionButton>
@@ -435,34 +535,28 @@ export function SourcesModule() {
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {activeTab === "agents" && !addingAgent && (
-          <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
+          <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-5 sm:py-6 lg:px-6">
             {adapters.length === 0 ? (
               <EmptyState
                 message={t("sources.emptyAgents")}
                 action={
-                  <ActionButton
-                    variant="primary"
-                    onClick={() => {
-                      setAddMode("auto");
-                      setAddingAgent(true);
-                    }}
-                  >
+                  <ActionButton variant="primary" onClick={handleStartAddAgent}>
                     <Plus className="h-3.5 w-3.5" />
                     <span>{t("sources.addAgent")}</span>
                   </ActionButton>
                 }
               />
             ) : (
-              <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+              <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
                 {adapters.map((item) => (
                   <div
                     key={item.id}
-                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:px-5 sm:py-4"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2.5">
                         <StatusDot tone={item.state === "active" ? "success" : "warn"} />
-                        <span className="text-[14px] font-medium text-[var(--loom-text)]">
+                        <span className="truncate text-[14px] font-medium text-[var(--loom-text)]">
                           {item.displayName}
                         </span>
                       </div>
@@ -480,6 +574,7 @@ export function SourcesModule() {
                         variant="ghost"
                         onClick={() => {
                           handleYamlEdit(item.configYaml);
+                          setEditorAgentDataDir("");
                           setAddMode("yaml");
                           setEditorView("yaml");
                           setAddingAgent(true);
@@ -491,6 +586,7 @@ export function SourcesModule() {
                         size="sm"
                         variant="ghost"
                         aria-label={`${t("common.delete")} ${item.id}`}
+                        disabled={deleteAdapterMutation.isPending}
                         onClick={() => void handleDeleteAdapter(item.id)}
                       >
                         <Trash2 className="h-3.5 w-3.5 text-[var(--loom-text-muted)] hover:text-[var(--loom-danger)]" />
@@ -507,14 +603,14 @@ export function SourcesModule() {
                   <span>{t("sources.sharedTitle", { count: sharedTemplates.length })}</span>
                   <InfoTooltip text={t("sources.sharedTip")} />
                 </div>
-                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
                   {sharedTemplates.map((tpl) => (
                     <div
                       key={`${tpl.fromPeerId}-${tpl.id}`}
-                      className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5"
+                      className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:px-5"
                     >
                       <div className="min-w-0">
-                        <div className="text-[14px] font-medium text-[var(--loom-text)]">
+                        <div className="truncate text-[14px] font-medium text-[var(--loom-text)]">
                           {tpl.id}
                         </div>
                         <div className="mt-0.5 text-xs text-[var(--loom-text-muted)]">
@@ -529,6 +625,7 @@ export function SourcesModule() {
                         variant="secondary"
                         onClick={() => {
                           handleYamlEdit(tpl.configYaml);
+                          setEditorAgentDataDir("");
                           setAddMode("yaml");
                           setEditorView("yaml");
                           setAddingAgent(true);
@@ -550,62 +647,99 @@ export function SourcesModule() {
         )}
 
         {activeTab === "agents" && addingAgent && (
-          <div className="mx-auto w-full max-w-4xl space-y-6 px-5 py-6 lg:px-6">
-            <SegmentedControl
-              value={addMode}
-              onChange={setAddMode}
-              options={[
-                { value: "auto", label: t("sources.modeAuto") },
-                { value: "ai", label: t("sources.modeAi") },
-                { value: "yaml", label: t("sources.modeYaml") }
-              ]}
-            />
+          <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-5 sm:py-6 lg:px-6">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {modeChoices.map((choice) => {
+                const Icon = choice.icon;
+                const selected = addMode === choice.id;
+                return (
+                  <button
+                    key={choice.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setAddMode(choice.id)}
+                    className={`flex cursor-pointer flex-col items-start gap-2 rounded-xl border p-4 text-left transition-all ${
+                      selected
+                        ? "border-[var(--loom-accent)] bg-[var(--loom-selection)] shadow-2xs"
+                        : "border-[var(--loom-border)] bg-[var(--loom-surface)] hover:border-[var(--loom-border-strong)] hover:bg-[var(--loom-surface-hover)]"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-lg ${
+                          selected
+                            ? "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
+                            : "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)]"
+                        }`}
+                      >
+                        <Icon className="h-4 w-4" />
+                      </span>
+                      {choice.badge && (
+                        <span className="rounded-full bg-[var(--loom-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
+                          {choice.badge}
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-[14px] font-semibold text-[var(--loom-text)]">
+                        {choice.title}
+                      </div>
+                      <p className="text-xs leading-relaxed text-[var(--loom-text-secondary)]">
+                        {choice.description}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
 
             {addMode === "auto" && (
-              <div className="space-y-5">
-                <div className="flex flex-wrap items-center gap-2.5">
+              <div className="space-y-5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:p-5">
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                   <input
                     type="text"
                     value={inspectPath}
                     onChange={(e) => setInspectPath(e.target.value)}
                     placeholder={t("sources.inspectPlaceholder")}
-                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
-                  {canPickDir && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canPickDir && (
+                      <ActionButton
+                        variant="secondary"
+                        onClick={async () => {
+                          const dir = await pickNativeDirectory(t("common.chooseFolder"));
+                          if (dir) {
+                            setInspectPath(dir);
+                          }
+                        }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{t("common.choose")}</span>
+                      </ActionButton>
+                    )}
                     <ActionButton
-                      variant="secondary"
-                      onClick={async () => {
-                        const dir = await pickNativeDirectory(t("common.chooseFolder"));
-                        if (dir) {
-                          setInspectPath(dir);
-                        }
-                      }}
+                      variant="primary"
+                      disabled={inspectMutation.isPending}
+                      onClick={() => void handleRunInspect()}
                     >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>{t("common.chooseFolder")}</span>
+                      <FolderSearch className="h-3.5 w-3.5" />
+                      <span>
+                        {inspectMutation.isPending ? t("sources.scanning") : t("sources.scan")}
+                      </span>
                     </ActionButton>
-                  )}
-                  <ActionButton
-                    variant="primary"
-                    disabled={inspectMutation.isPending}
-                    onClick={() => void handleRunInspect()}
-                  >
-                    <FolderSearch className="h-3.5 w-3.5" />
-                    <span>
-                      {inspectMutation.isPending ? t("sources.scanning") : t("sources.scan")}
-                    </span>
-                  </ActionButton>
+                  </div>
                 </div>
 
                 {inspectResult && (
                   <div className="space-y-4">
-                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
+                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
                       {inspectResult.findings.map((finding) => {
                         const checked = selectedFindings.includes(finding.findingId);
                         return (
                           <label
                             key={finding.findingId}
-                            className="flex cursor-pointer items-start gap-3 px-4 py-3.5"
+                            className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--loom-surface-subtle)]/60"
                           >
                             <input
                               type="checkbox"
@@ -627,7 +761,9 @@ export function SourcesModule() {
                               </div>
                               <div className="mt-1 space-y-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
                                 {finding.safeSelectors.map((sel) => (
-                                  <div key={sel}>{sel}</div>
+                                  <div key={sel} className="truncate">
+                                    {sel}
+                                  </div>
                                 ))}
                               </div>
                             </div>
@@ -653,12 +789,13 @@ export function SourcesModule() {
                       </div>
                     )}
 
-                    <div className="flex items-center justify-end gap-2">
+                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] pt-4">
                       <ActionButton
                         variant="secondary"
                         onClick={() => {
                           handleYamlEdit(inspectResult.suggestedYaml);
                           setEditorAgentDataDir(inspectPath);
+                          setEditorView("yaml");
                           setAddMode("yaml");
                         }}
                       >
@@ -683,19 +820,19 @@ export function SourcesModule() {
             )}
 
             {addMode === "ai" && (
-              <div className="space-y-5">
+              <div className="space-y-5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:p-5">
                 <div className="flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--loom-text)]">
                   <span>{t("sources.aiPromptTitle")}</span>
                   <InfoTooltip
                     text={
                       locale === "en"
-                        ? "Send this prompt to any AI assistant, then paste the generated YAML in the YAML tab."
-                        : "把下方提示词发给任意 AI 助手生成配置，再切换到 YAML 页粘贴保存。"
+                        ? "Send this prompt to any AI coding assistant to configure via loom inspect / loom adapter apply, or paste the generated YAML manually."
+                        : "将提示词发给任意 AI 编程助手，可通过 loom inspect / loom adapter apply 自动配置，或切换到 YAML 页粘贴保存。"
                     }
                   />
                 </div>
 
-                <pre className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--loom-text)]">
+                <pre className="overflow-x-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--loom-text)]">
                   {aiCollabPrompt}
                 </pre>
 
@@ -710,17 +847,23 @@ export function SourcesModule() {
                       pushToast({ tone: "success", title: t("sources.copiedPrompt") })
                     }
                   />
-                  <ActionButton variant="secondary" onClick={() => setAddMode("yaml")}>
+                  <ActionButton
+                    variant="secondary"
+                    onClick={() => {
+                      setEditorView("yaml");
+                      setAddMode("yaml");
+                    }}
+                  >
                     <span>{locale === "en" ? "Paste YAML" : "去粘贴 YAML"}</span>
                   </ActionButton>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--loom-border)] px-4 py-3 text-[13px]">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="text-[var(--loom-text-muted)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3 text-[13px]">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                    <span className="text-xs text-[var(--loom-text-muted)]">
                       {locale === "en" ? "MCP Command" : "MCP 启动命令"}
                     </span>
-                    <code className="font-mono text-xs text-[var(--loom-text)]">
+                    <code className="truncate font-mono text-xs text-[var(--loom-text)]">
                       {adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
                     </code>
                   </div>
@@ -736,66 +879,14 @@ export function SourcesModule() {
             )}
 
             {addMode === "yaml" && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SegmentedControl
-                    size="sm"
-                    value={editorView}
-                    onChange={setEditorView}
-                    options={[
-                      { value: "yaml", label: t("sources.viewYaml") },
-                      { value: "form", label: t("sources.viewForm") }
-                    ]}
-                  />
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ActionButton
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => handleYamlEdit(SAMPLE_EXTERNAL_RECIPE_YAML)}
-                    >
-                      <FileUp className="h-3.5 w-3.5" />
-                      <span>{locale === "en" ? "Example" : "示例"}</span>
-                    </ActionButton>
-                    <ActionButton
-                      size="sm"
-                      variant="secondary"
-                      disabled={validateMutation.isPending}
-                      onClick={() => void handleValidateEditor()}
-                    >
-                      <span>{t("sources.validate")}</span>
-                    </ActionButton>
-                    <ActionButton
-                      size="sm"
-                      variant="secondary"
-                      disabled={dryRunMutation.isPending}
-                      onClick={() => void handleDryRunEditor()}
-                    >
-                      <span>{t("sources.dryRun")}</span>
-                    </ActionButton>
-                    <ActionButton
-                      size="sm"
-                      variant="primary"
-                      disabled={saveAdapterMutation.isPending || Boolean(yamlParseWarning)}
-                      onClick={() => void handleSaveEditor()}
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      <span>
-                        {saveAdapterMutation.isPending
-                          ? t("common.saving")
-                          : t("sources.saveApply")}
-                      </span>
-                    </ActionButton>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="space-y-4 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:p-5">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <input
                     type="text"
                     value={editorAgentDataDir}
                     onChange={(e) => setEditorAgentDataDir(e.target.value)}
                     placeholder={t("sources.editorDirPlaceholder")}
-                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
                   {canPickDir && (
                     <ActionButton
@@ -809,9 +900,30 @@ export function SourcesModule() {
                       }}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
-                      <span>{t("common.chooseFolder")}</span>
+                      <span>{t("common.choose")}</span>
                     </ActionButton>
                   )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <SegmentedControl
+                    size="sm"
+                    value={editorView}
+                    onChange={setEditorView}
+                    options={[
+                      { value: "form", label: t("sources.viewForm") },
+                      { value: "yaml", label: t("sources.viewYaml") }
+                    ]}
+                  />
+
+                  <ActionButton
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => handleYamlEdit(SAMPLE_EXTERNAL_RECIPE_YAML)}
+                  >
+                    <FileUp className="h-3.5 w-3.5" />
+                    <span>{locale === "en" ? "Example" : "示例"}</span>
+                  </ActionButton>
                 </div>
 
                 {editorView === "yaml" ? (
@@ -822,7 +934,7 @@ export function SourcesModule() {
                     )}
                   </div>
                 ) : (
-                  <div className="space-y-4 rounded-xl border border-[var(--loom-border)] p-5 text-[13px]">
+                  <div className="space-y-4 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/35 p-4 text-[13px] sm:p-5">
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <label className="space-y-1.5">
                         <span className="text-xs text-[var(--loom-text-muted)]">
@@ -831,7 +943,7 @@ export function SourcesModule() {
                         <input
                           value={formState.id}
                           onChange={(e) => handleFormPatch({ id: e.target.value })}
-                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                         />
                       </label>
                       <label className="space-y-1.5">
@@ -845,7 +957,7 @@ export function SourcesModule() {
                               sourceKind: e.target.value as AdapterFormModel["sourceKind"]
                             })
                           }
-                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px]"
+                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                         >
                           <option value="textLog">
                             {locale === "en" ? "Session Log (JSONL / Text)" : "会话日志 (JSONL / 文本)"}
@@ -869,7 +981,7 @@ export function SourcesModule() {
                           <input
                             value={formState.globPattern}
                             onChange={(e) => handleFormPatch({ globPattern: e.target.value })}
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
                         <label className="space-y-1.5">
@@ -883,7 +995,7 @@ export function SourcesModule() {
                                 textEncoding: e.target.value as "jsonl" | "utf8-lines"
                               })
                             }
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px]"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           >
                             <option value="jsonl">JSONL</option>
                             <option value="utf8-lines">
@@ -902,7 +1014,7 @@ export function SourcesModule() {
                                 onChange={(e) =>
                                   handleFormPatch({ sessionIdPointer: e.target.value })
                                 }
-                                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                               />
                             </label>
                             <label className="space-y-1.5">
@@ -912,7 +1024,7 @@ export function SourcesModule() {
                               <input
                                 value={formState.textPointer}
                                 onChange={(e) => handleFormPatch({ textPointer: e.target.value })}
-                                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                               />
                             </label>
                           </>
@@ -931,7 +1043,7 @@ export function SourcesModule() {
                             onChange={(e) =>
                               handleFormPatch({ sqlitePathSegments: e.target.value })
                             }
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
                         <label className="space-y-1.5">
@@ -941,7 +1053,7 @@ export function SourcesModule() {
                           <input
                             value={formState.sqliteTableName}
                             onChange={(e) => handleFormPatch({ sqliteTableName: e.target.value })}
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
                         <label className="space-y-1.5">
@@ -951,7 +1063,7 @@ export function SourcesModule() {
                           <input
                             value={formState.sqliteKeyColumn}
                             onChange={(e) => handleFormPatch({ sqliteKeyColumn: e.target.value })}
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
                         <label className="space-y-1.5">
@@ -961,7 +1073,7 @@ export function SourcesModule() {
                           <input
                             value={formState.sqliteTextColumn}
                             onChange={(e) => handleFormPatch({ sqliteTextColumn: e.target.value })}
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
                       </div>
@@ -978,10 +1090,10 @@ export function SourcesModule() {
                             onChange={(e) =>
                               handleFormPatch({ workspaceIncludeGlob: e.target.value })
                             }
-                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                            className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                           />
                         </label>
-                        <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+                        <label className="flex cursor-pointer items-center gap-2 text-[13px] text-[var(--loom-text)]">
                           <input
                             type="checkbox"
                             checked={formState.gitWip}
@@ -1010,7 +1122,7 @@ export function SourcesModule() {
                           onChange={(e) =>
                             handleFormPatch({ maxRecordBytes: Number(e.target.value) || 65536 })
                           }
-                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                         />
                       </label>
                       <label className="space-y-1.5">
@@ -1025,7 +1137,7 @@ export function SourcesModule() {
                           onChange={(e) =>
                             handleFormPatch({ maxScanFiles: Number(e.target.value) || 10000 })
                           }
-                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                         />
                       </label>
                       <label className="space-y-1.5">
@@ -1040,7 +1152,7 @@ export function SourcesModule() {
                           onChange={(e) =>
                             handleFormPatch({ rollbackSnapshots: Number(e.target.value) || 10 })
                           }
-                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs"
+                          className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
                         />
                       </label>
                     </div>
@@ -1103,188 +1215,371 @@ export function SourcesModule() {
                     )}
                   </div>
                 )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] pt-4">
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={validateMutation.isPending}
+                    onClick={() => void handleValidateEditor()}
+                  >
+                    <span>{t("sources.validate")}</span>
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={dryRunMutation.isPending}
+                    onClick={() => void handleDryRunEditor()}
+                  >
+                    <span>{t("sources.dryRun")}</span>
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="primary"
+                    disabled={saveAdapterMutation.isPending || Boolean(yamlParseWarning)}
+                    onClick={() => void handleSaveEditor()}
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>
+                      {saveAdapterMutation.isPending
+                        ? t("common.saving")
+                        : t("sources.saveApply")}
+                    </span>
+                  </ActionButton>
+                </div>
               </div>
             )}
           </div>
         )}
 
         {activeTab === "projects" && (
-          <div className="mx-auto w-full max-w-4xl space-y-5 px-5 py-6 lg:px-6">
+          <div className="mx-auto w-full max-w-4xl space-y-5 px-4 py-5 sm:px-5 sm:py-6 lg:px-6">
             {workspaces.length === 0 ? (
               <EmptyState message={t("sources.noProjects")} />
             ) : (
-              workspaces.map((ws) => {
-                const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
-                return (
-                  <section
-                    key={ws.id}
-                    className="overflow-hidden rounded-xl border border-[var(--loom-border)]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-5 py-3.5">
-                      <div className="flex items-center gap-2.5">
-                        <h2 className="text-[15px] font-semibold text-[var(--loom-text)]">
-                          {ws.name}
-                        </h2>
-                        <span className="font-mono text-xs text-[var(--loom-text-muted)]">
-                          {ws.defaultBranch}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <div className="flex items-center gap-1 text-xs text-[var(--loom-text-muted)]">
-                          <span>{t("sources.syncModeLabel")}</span>
-                          <InfoTooltip text={t("sources.syncModeTip")} />
+              <div className="space-y-3.5">
+                {workspaces.map((ws) => {
+                  const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
+                  const isExpanded = Boolean(expandedWorkspaces[ws.id]);
+                  return (
+                    <section
+                      key={ws.id}
+                      className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]"
+                    >
+                      <div className="flex flex-col gap-3 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <h2 className="truncate text-[15px] font-semibold text-[var(--loom-text)]">
+                            {ws.name}
+                          </h2>
+                          <span className="shrink-0 font-mono text-xs text-[var(--loom-text-muted)]">
+                            {ws.defaultBranch}
+                          </span>
                         </div>
-                        <SegmentedControl
-                          size="sm"
-                          value={currentMode}
-                          onChange={(mode) => void handleChangeSyncMode(ws.id, mode)}
-                          options={[
-                            { value: "history_only", label: t("sources.modeHistoryOnly") },
-                            { value: "diff_aware", label: t("sources.modeDiffAware") },
-                            { value: "local_prepare", label: t("sources.modeLocalPrepare") }
-                          ]}
-                        />
-                        <ActionButton
-                          size="sm"
-                          variant="secondary"
-                          disabled={envDiffMutation.isPending}
-                          onClick={() => void handleOpenEnvModal(ws)}
-                        >
-                          <span>{t("sources.envDiff")}</span>
-                        </ActionButton>
-                      </div>
-                    </div>
 
-                    <div className="divide-y divide-[var(--loom-border)]">
-                      {ws.mappings.map((mapping) => {
-                        const rowKey = `${ws.id}:${mapping.deviceId}`;
-                        const isEditing = editingMappingKey === rowKey;
-                        return (
-                          <div
-                            key={rowKey}
-                            className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-[13px]"
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="max-w-full overflow-x-auto">
+                            <SegmentedControl
+                              size="sm"
+                              value={currentMode}
+                              onChange={(mode) => void handleChangeSyncMode(ws.id, mode)}
+                              options={[
+                                { value: "history_only", label: t("sources.modeHistoryOnly") },
+                                { value: "diff_aware", label: t("sources.modeDiffAware") },
+                                { value: "local_prepare", label: t("sources.modeLocalPrepare") }
+                              ]}
+                            />
+                          </div>
+                          <InfoTooltip text={t("sources.syncModeTip")} />
+
+                          <ActionButton
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => toggleWorkspaceExpanded(ws.id)}
                           >
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1">
-                              <div className="flex w-40 shrink-0 items-center gap-2">
-                                <StatusDot tone={mapping.verified ? "success" : "warn"} />
-                                <span className="truncate font-medium text-[var(--loom-text)]">
-                                  {mapping.deviceName}
-                                </span>
-                                <span className="text-xs text-[var(--loom-text-muted)]">
-                                  {platformText(mapping.platform, t)}
-                                </span>
+                            <span>
+                              {isExpanded
+                                ? t("sources.collapseProject")
+                                : t("sources.customizeProject")}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            )}
+                          </ActionButton>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="border-t border-[var(--loom-border)]">
+                          <div className="divide-y divide-[var(--loom-border)]">
+                            {ws.mappings.map((mapping) => {
+                              const rowKey = `${ws.id}:${mapping.deviceId}`;
+                              const draftValue = mappingDrafts[rowKey] ?? mapping.physicalRoot;
+                              const isDirty = draftValue !== mapping.physicalRoot;
+                              const isSaving = savingMappingKey === rowKey;
+                              return (
+                                <div
+                                  key={rowKey}
+                                  className="flex flex-col gap-2.5 px-4 py-3 text-[13px] sm:px-5 md:flex-row md:items-center md:justify-between"
+                                >
+                                  <div className="flex w-full shrink-0 items-center gap-2 md:w-44">
+                                    <StatusDot tone={mapping.verified ? "success" : "warn"} />
+                                    <span className="truncate font-medium text-[var(--loom-text)]">
+                                      {mapping.deviceName}
+                                    </span>
+                                    <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
+                                      {platformText(mapping.platform, t)}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center">
+                                    <input
+                                      type="text"
+                                      value={draftValue}
+                                      onChange={(e) =>
+                                        setMappingDrafts((prev) => ({
+                                          ...prev,
+                                          [rowKey]: e.target.value
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (
+                                          e.key === "Enter" &&
+                                          isDirty &&
+                                          draftValue.trim().length > 0 &&
+                                          !isSaving
+                                        ) {
+                                          void handleSaveMapping(
+                                            ws.id,
+                                            mapping.deviceId,
+                                            draftValue
+                                          );
+                                        }
+                                      }}
+                                      className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
+                                    />
+
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {canPickDir && (
+                                        <ActionButton
+                                          size="sm"
+                                          variant="secondary"
+                                          onClick={async () => {
+                                            const dir = await pickNativeDirectory(
+                                              t("common.chooseFolder")
+                                            );
+                                            if (dir) {
+                                              setMappingDrafts((prev) => ({
+                                                ...prev,
+                                                [rowKey]: dir
+                                              }));
+                                            }
+                                          }}
+                                        >
+                                          <FolderOpen className="h-3.5 w-3.5" />
+                                          <span>{t("common.pickDir")}</span>
+                                        </ActionButton>
+                                      )}
+                                      <ActionButton
+                                        size="sm"
+                                        variant={isDirty ? "primary" : "secondary"}
+                                        disabled={
+                                          !isDirty ||
+                                          draftValue.trim().length === 0 ||
+                                          isSaving
+                                        }
+                                        onClick={() =>
+                                          void handleSaveMapping(
+                                            ws.id,
+                                            mapping.deviceId,
+                                            draftValue
+                                          )
+                                        }
+                                      >
+                                        <span>
+                                          {isSaving ? t("common.saving") : t("common.save")}
+                                        </span>
+                                      </ActionButton>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {currentMode !== "history_only" && (
+                            <div className="space-y-3 rounded-b-xl border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-3.5 sm:px-5">
+                              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                                <div className="flex flex-wrap items-center gap-3">
+                                  <span className="text-xs font-medium text-[var(--loom-text-muted)]">
+                                    {locale === "en" ? "Environment" : "运行环境"}
+                                  </span>
+                                  {currentMode === "diff_aware" && ws.environments.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2.5">
+                                      {ws.environments.map((env) => {
+                                        const meta = envStatusMeta(env.localStatus, locale);
+                                        return (
+                                          <StatusDot
+                                            key={env.id}
+                                            tone={meta.tone}
+                                            label={`${env.toolchain} · ${meta.label}`}
+                                            className="text-xs"
+                                          />
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <ActionButton
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={envDiffMutation.isPending}
+                                  onClick={() => void handleOpenEnvModal(ws)}
+                                >
+                                  <span>{t("sources.envDiff")}</span>
+                                </ActionButton>
                               </div>
 
-                              {isEditing ? (
-                                <input
-                                  value={editingMappingValue}
-                                  onChange={(e) => setEditingMappingValue(e.target.value)}
-                                  className="h-8 min-w-[220px] flex-1 rounded-lg border border-[var(--loom-accent)] bg-[var(--loom-surface)] px-2.5 font-mono text-xs focus:outline-none"
-                                />
-                              ) : (
-                                <span className="truncate font-mono text-xs text-[var(--loom-text-secondary)]">
-                                  {mapping.physicalRoot}
-                                </span>
+                              {currentMode === "local_prepare" && ws.environments.length > 0 && (
+                                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                                  {ws.environments.map((env) => {
+                                    const meta = envStatusMeta(env.localStatus, locale);
+                                    const logs = envLogs[`${ws.id}:${env.id}`];
+                                    return (
+                                      <div key={env.id} className="space-y-2.5 px-4 py-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-3">
+                                          <div className="min-w-0">
+                                            <div className="flex items-center gap-2">
+                                              <StatusDot tone={meta.tone} />
+                                              <span className="text-[13px] font-medium text-[var(--loom-text)]">
+                                                {env.toolchain}
+                                              </span>
+                                              <span className="text-xs text-[var(--loom-text-muted)]">
+                                                {meta.label}
+                                              </span>
+                                            </div>
+                                            <div className="mt-0.5 truncate pl-4 font-mono text-xs text-[var(--loom-text-muted)]">
+                                              {env.commandPreview}
+                                            </div>
+                                          </div>
+
+                                          <ActionButton
+                                            size="sm"
+                                            variant={
+                                              env.localStatus === "matched"
+                                                ? "secondary"
+                                                : "primary"
+                                            }
+                                            disabled={prepareEnvMutation.isPending}
+                                            onClick={() =>
+                                              void handlePrepareEnv(ws.id, env.id, env.toolchain)
+                                            }
+                                          >
+                                            {env.localStatus === "matched" ? (
+                                              <>
+                                                <Check className="h-3.5 w-3.5" />
+                                                <span>
+                                                  {locale === "en" ? "Re-check" : "重新检查"}
+                                                </span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Play className="h-3.5 w-3.5" />
+                                                <span>{t("sources.envPrepare")}</span>
+                                              </>
+                                            )}
+                                          </ActionButton>
+                                        </div>
+
+                                        {logs && logs.length > 0 && (
+                                          <div className="rounded-lg bg-[var(--loom-surface-subtle)] p-2.5 font-mono text-xs text-[var(--loom-text-secondary)]">
+                                            {logs.map((line, i) => (
+                                              <div key={i}>{line}</div>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
                               )}
                             </div>
-
-                            {isEditing ? (
-                              <div className="flex items-center gap-1.5">
-                                {canPickDir && (
-                                  <ActionButton
-                                    size="sm"
-                                    variant="secondary"
-                                    onClick={async () => {
-                                      const dir = await pickNativeDirectory(
-                                        t("common.chooseFolder")
-                                      );
-                                      if (dir) {
-                                        setEditingMappingValue(dir);
-                                      }
-                                    }}
-                                  >
-                                    <FolderOpen className="h-3.5 w-3.5" />
-                                    <span>{t("common.pickDir")}</span>
-                                  </ActionButton>
-                                )}
-                                <ActionButton
-                                  size="sm"
-                                  variant="primary"
-                                  disabled={updateMappingMutation.isPending}
-                                  onClick={() => void handleSaveMapping(ws.id, mapping.deviceId)}
-                                >
-                                  <span>{t("common.save")}</span>
-                                </ActionButton>
-                                <ActionButton
-                                  size="sm"
-                                  variant="ghost"
-                                  onClick={() => setEditingMappingKey(null)}
-                                >
-                                  <span>{t("common.cancel")}</span>
-                                </ActionButton>
-                              </div>
-                            ) : (
-                              <ActionButton
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => {
-                                  setEditingMappingKey(rowKey);
-                                  setEditingMappingValue(mapping.physicalRoot);
-                                }}
-                              >
-                                <span>{t("common.edit")}</span>
-                              </ActionButton>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {activeTab === "skills" && (
-          <div className="mx-auto w-full max-w-4xl px-5 py-6 lg:px-6">
-            {globalAssets.length === 0 ? (
-              <EmptyState message={t("sources.noSkills")} />
-            ) : (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {globalAssets.map((pack) => (
-                  <div
-                    key={pack.id}
-                    className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--loom-border)] p-4"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--loom-text-muted)]">
-                        <span>{pack.category}</span>
-                        <StatusDot
-                          tone={pack.status === "synced" ? "success" : "warn"}
-                          label={
-                            pack.status === "synced"
-                              ? pack.version
-                              : locale === "en"
-                                ? "Pending"
-                                : "待同步"
-                          }
-                        />
-                      </div>
-                      <div className="mt-2 font-mono text-[14px] font-medium text-[var(--loom-text)]">
-                        {pack.name}
-                      </div>
-                    </div>
-                    <div className="text-xs text-[var(--loom-text-muted)]">
-                      {locale === "en"
-                        ? `${pack.itemCount} item(s) · ${pack.syncScope}`
-                        : `${pack.itemCount} 项 · ${pack.syncScope}`}
-                    </div>
-                  </div>
-                ))}
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  );
+                })}
               </div>
             )}
+
+            <section className="overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+              <button
+                type="button"
+                aria-expanded={skillsExpanded}
+                onClick={() => setSkillsExpanded((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-[var(--loom-surface-hover)] sm:px-5"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {skillsExpanded ? (
+                    <ChevronDown className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
+                  )}
+                  <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
+                    {t("sources.skillsSectionTitle")}
+                  </span>
+                </div>
+                <span className="shrink-0 rounded-full bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--loom-text-muted)]">
+                  {globalAssets.length}
+                </span>
+              </button>
+
+              {skillsExpanded && (
+                <div className="border-t border-[var(--loom-border)] p-4 sm:p-5">
+                  {globalAssets.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-[var(--loom-text-muted)]">
+                      {t("sources.noSkills")}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {globalAssets.map((pack) => (
+                        <div
+                          key={pack.id}
+                          className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/35 p-4"
+                        >
+                          <div>
+                            <div className="flex items-center justify-between gap-2 text-xs text-[var(--loom-text-muted)]">
+                              <span>{pack.category}</span>
+                              <StatusDot
+                                tone={pack.status === "synced" ? "success" : "warn"}
+                                label={
+                                  pack.status === "synced"
+                                    ? pack.version
+                                    : locale === "en"
+                                      ? "Pending"
+                                      : "待同步"
+                                }
+                              />
+                            </div>
+                            <div className="mt-2 truncate font-mono text-[13.5px] font-medium text-[var(--loom-text)]">
+                              {pack.name}
+                            </div>
+                          </div>
+                          <div className="text-xs text-[var(--loom-text-muted)]">
+                            {locale === "en"
+                              ? `${pack.itemCount} item(s) · ${pack.syncScope}`
+                              : `${pack.itemCount} 项 · ${pack.syncScope}`}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </div>
@@ -1315,10 +1610,12 @@ export function SourcesModule() {
                   {envDiffData.localFingerprint.lockfiles.map((lf) => (
                     <div
                       key={`${lf.ecosystem}-${lf.relativePath}`}
-                      className="flex items-center justify-between px-3.5 py-2.5 text-xs"
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
                     >
-                      <span className="font-mono text-[var(--loom-text)]">{lf.relativePath}</span>
-                      <span className="text-[var(--loom-text-muted)]">
+                      <span className="truncate font-mono text-[var(--loom-text)]">
+                        {lf.relativePath}
+                      </span>
+                      <span className="shrink-0 text-[var(--loom-text-muted)]">
                         {lf.ecosystem} · {formatBytes(lf.bytes)}
                       </span>
                     </div>
@@ -1338,7 +1635,7 @@ export function SourcesModule() {
                   return (
                     <div key={env.id} className="space-y-2.5 px-4 py-3.5">
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
+                        <div className="min-w-0">
                           <div className="flex items-center gap-2.5">
                             <StatusDot tone={meta.tone} />
                             <span className="font-medium text-[var(--loom-text)]">
@@ -1348,7 +1645,7 @@ export function SourcesModule() {
                               {meta.label}
                             </span>
                           </div>
-                          <div className="mt-1 pl-4 font-mono text-xs text-[var(--loom-text-muted)]">
+                          <div className="mt-1 truncate pl-4 font-mono text-xs text-[var(--loom-text-muted)]">
                             {env.commandPreview}
                           </div>
                         </div>
