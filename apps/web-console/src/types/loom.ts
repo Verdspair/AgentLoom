@@ -4,7 +4,7 @@ export type ConsoleModuleId =
   | "sources"
   | "settings";
 
-export type ConnectionMode = "tauri-ipc" | "daemon-http" | "demo-offline";
+export type ConnectionMode = "tauri-ipc" | "daemon-http" | "disconnected" | "demo-offline";
 
 export type SyncStage =
   | "received"

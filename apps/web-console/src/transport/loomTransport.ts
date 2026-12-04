@@ -98,9 +98,10 @@ export class LoomTransport {
     if (options.onModeChange) {
       this.modeListeners.add(options.onModeChange);
     }
-    if (options.forceDemo) {
+    const explicitDemo = Boolean(options.forceDemo) || this.detectDemoQueryParam();
+    if (explicitDemo) {
       this.mode = "demo-offline";
-      this.modeDetail = "本地演示模式（未连接 loom daemon）";
+      this.modeDetail = "本地演示模式";
     } else if (this.detectTauriRuntime()) {
       this.mode = "tauri-ipc";
       this.modeDetail = "Tauri 2 原生 IPC 通道";
@@ -110,12 +111,27 @@ export class LoomTransport {
     }
   }
 
+  private detectDemoQueryParam(): boolean {
+    try {
+      if (typeof window === "undefined" || !window.location?.search) {
+        return false;
+      }
+      return new URLSearchParams(window.location.search).get("demo") === "1";
+    } catch {
+      return false;
+    }
+  }
+
   private detectTauriRuntime(): boolean {
     try {
       return typeof window !== "undefined" && isTauri();
     } catch {
       return false;
     }
+  }
+
+  private preferredLiveMode(): "tauri-ipc" | "daemon-http" {
+    return this.detectTauriRuntime() ? "tauri-ipc" : "daemon-http";
   }
 
   getConnectionMode(): ConnectionMode {
@@ -128,6 +144,10 @@ export class LoomTransport {
 
   isDemoMode(): boolean {
     return this.mode === "demo-offline";
+  }
+
+  isDisconnected(): boolean {
+    return this.mode === "disconnected";
   }
 
   onModeChange(listener: (mode: ConnectionMode, detail: string) => void): () => void {
@@ -149,6 +169,9 @@ export class LoomTransport {
   }
 
   async probeDaemon(): Promise<HealthResponse> {
+    if (this.mode === "demo-offline") {
+      return this.demo.getHealth();
+    }
     if (this.detectTauriRuntime()) {
       try {
         const res = await invoke<HealthResponse>("loom_rpc", {
@@ -157,28 +180,30 @@ export class LoomTransport {
         });
         this.updateMode("tauri-ipc", `已连接本机 loom daemon (${res.daemonVersion}) · Tauri IPC`);
         return res;
-      } catch {
-        this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
-        return this.demo.getHealth();
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.updateMode("disconnected", detail);
+        throw new Error(detail);
       }
     }
 
     try {
-      const res = await this.rawHttpRequest<HealthResponse>("GET", DAEMON_API_PATHS.health, undefined, 2500);
+      const res = await this.rawHttpRequest<HealthResponse>("GET", DAEMON_API_PATHS.health, undefined, 3000);
       this.updateMode("daemon-http", `已连接本机 loom daemon (${res.daemonVersion})`);
       return res;
-    } catch {
-      this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
-      return this.demo.getHealth();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.updateMode("disconnected", detail);
+      throw new Error(detail);
     }
   }
 
   async retryDaemonConnection(): Promise<HealthResponse> {
-    if (this.detectTauriRuntime()) {
-      this.updateMode("tauri-ipc", "正在重新连接 Tauri IPC");
-    } else {
-      this.updateMode("daemon-http", "正在重新连接本机 loom daemon");
-    }
+    const targetMode = this.preferredLiveMode();
+    this.updateMode(
+      targetMode,
+      targetMode === "tauri-ipc" ? "正在重新连接 Tauri IPC" : "正在重新连接本机 loom daemon"
+    );
     return this.probeDaemon();
   }
 
@@ -240,13 +265,18 @@ export class LoomTransport {
       return demoHandler();
     }
 
-    if (this.mode === "tauri-ipc") {
+    const liveMode = this.preferredLiveMode();
+    if (liveMode === "tauri-ipc") {
       try {
-        return await invoke<T>("loom_rpc", {
+        const result = await invoke<T>("loom_rpc", {
           method,
           path,
           body
         });
+        if (this.mode !== "tauri-ipc") {
+          this.updateMode("tauri-ipc", "Tauri 2 原生 IPC 通道");
+        }
+        return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const httpMatch = /^DAEMON_HTTP:(\d+):(.*)$/.exec(message);
@@ -255,8 +285,15 @@ export class LoomTransport {
           const detail = httpMatch[2] || `请求失败 (${status})`;
           throw new DaemonRequestError(detail, status);
         }
-        this.updateMode("demo-offline", "未连接本机服务（当前为演示数据）");
-        return demoHandler();
+        const unreachableMatch = /^DAEMON_UNREACHABLE:(.*)$/.exec(message);
+        if (unreachableMatch) {
+          const detail = unreachableMatch[1] || "本机服务暂不可达";
+          if (path === DAEMON_API_PATHS.health) {
+            this.updateMode("disconnected", detail);
+          }
+          throw new Error(detail);
+        }
+        throw err instanceof Error ? err : new Error(message);
       }
     }
 
@@ -270,15 +307,20 @@ export class LoomTransport {
       if (err instanceof DaemonRequestError) {
         throw err;
       }
-      this.updateMode("demo-offline", "本地演示模式（未连接 loom daemon）");
-      return demoHandler();
+      const detail = err instanceof Error ? err.message : String(err);
+      if (path === DAEMON_API_PATHS.health) {
+        this.updateMode("disconnected", detail);
+      }
+      throw new Error(detail);
     }
   }
 
   subscribeEvents(onFrame: (frame: LoomEventFrame) => void): () => void {
-    const unsubDemo = this.demo.subscribe(onFrame);
-    if (this.mode === "demo-offline" || typeof WebSocket === "undefined") {
-      return unsubDemo;
+    if (this.mode === "demo-offline") {
+      return this.demo.subscribe(onFrame);
+    }
+    if (this.mode === "disconnected" || typeof WebSocket === "undefined") {
+      return () => {};
     }
 
     let closed = false;
@@ -317,7 +359,6 @@ export class LoomTransport {
 
     return () => {
       closed = true;
-      unsubDemo();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
       }

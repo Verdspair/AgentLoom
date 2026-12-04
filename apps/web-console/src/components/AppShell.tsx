@@ -7,6 +7,7 @@ import {
   Sun,
   X
 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useHealthQuery, useOverviewQuery } from "../hooks/useLoomApi";
 import { useI18n, type MessageKey } from "../lib/i18n";
@@ -56,7 +57,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const dismissToast = useConsoleStore((s) => s.dismissToast);
   const pushToast = useConsoleStore((s) => s.pushToast);
 
-  const { data: health, refetch: refetchHealth } = useHealthQuery();
+  const queryClient = useQueryClient();
+  const { data: health } = useHealthQuery();
   const { data: overview } = useOverviewQuery();
 
   const toggleTheme = () => {
@@ -67,19 +69,13 @@ export function AppShell({ children }: { children: ReactNode }) {
     try {
       await loomTransport.retryDaemonConnection();
       setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
-      await refetchHealth();
-      if (loomTransport.isDemoMode()) {
-        pushToast({
-          tone: "info",
-          title: t("shell.demoToastTitle")
-        });
-      } else {
-        pushToast({
-          tone: "success",
-          title: t("shell.reconnectedTitle")
-        });
-      }
+      await queryClient.invalidateQueries({ queryKey: ["loom"] });
+      pushToast({
+        tone: "success",
+        title: t("shell.reconnectedTitle")
+      });
     } catch {
+      setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
       pushToast({
         tone: "danger",
         title: t("shell.reconnectFailedTitle"),
@@ -89,11 +85,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   };
 
   const isDemo = connectionMode === "demo-offline";
+  const isDisconnected = connectionMode === "disconnected";
   const resources = overview?.resources ?? health?.resources;
   const memMB = resources ? Math.round(resources.coreDaemonMiB) : null;
   const openForks = overview?.activeForkCount ?? 0;
   const themeToggleTitle = resolvedDark ? t("shell.switchToLight") : t("shell.switchToDark");
-  const connectionTitle = isDemo ? t("shell.clickReconnect") : t("shell.serviceRunning");
+  const connectionTitle =
+    isDemo || isDisconnected ? t("shell.clickReconnect") : t("shell.serviceRunning");
+  const statusDotClass = isDisconnected
+    ? "bg-[var(--loom-danger)]"
+    : isDemo
+      ? "bg-[var(--loom-text-muted)]"
+      : "bg-[var(--loom-success)]";
+  const statusLabel = isDisconnected
+    ? t("shell.disconnected")
+    : isDemo
+      ? t("shell.demoData")
+      : `${t("shell.connected")}${memMB !== null ? ` · ${memMB} MB` : ""}`;
+  const compactStatusLabel = isDisconnected
+    ? t("shell.disconnected")
+    : isDemo
+      ? t("shell.demoData")
+      : t("shell.connected");
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--loom-bg)] text-[var(--loom-text)] lg:flex-row">
@@ -140,16 +153,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             title={connectionTitle}
             className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md py-0.5 text-xs text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
           >
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                isDemo ? "bg-[var(--loom-text-muted)]" : "bg-[var(--loom-success)]"
-              }`}
-            />
-            <span className="truncate">
-              {isDemo
-                ? t("shell.demoData")
-                : `${t("shell.connected")}${memMB !== null ? ` · ${memMB} MB` : ""}`}
-            </span>
+            <span className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`} />
+            <span className="truncate">{statusLabel}</span>
           </button>
 
           <button
@@ -176,12 +181,8 @@ export function AppShell({ children }: { children: ReactNode }) {
             title={connectionTitle}
             className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--loom-text-secondary)]"
           >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isDemo ? "bg-[var(--loom-text-muted)]" : "bg-[var(--loom-success)]"
-              }`}
-            />
-            <span>{isDemo ? t("shell.demoData") : t("shell.connected")}</span>
+            <span className={`h-2 w-2 rounded-full ${statusDotClass}`} />
+            <span>{compactStatusLabel}</span>
           </button>
           <button
             type="button"
@@ -196,6 +197,21 @@ export function AppShell({ children }: { children: ReactNode }) {
       </header>
 
       <main className="loom-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-[var(--loom-surface)] pb-16 lg:pb-0">
+        {isDisconnected && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-5 py-2.5 text-xs text-[var(--loom-text-secondary)]">
+            <span className="flex items-center gap-2">
+              <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--loom-danger)]" />
+              <span>{t("shell.disconnectedBanner")}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleRetryDaemon()}
+              className="shrink-0 cursor-pointer font-medium text-[var(--loom-accent-text)] hover:underline"
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
         {children}
       </main>
 

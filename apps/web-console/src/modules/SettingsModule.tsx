@@ -124,7 +124,7 @@ export function SettingsModule() {
   const selectedTotalMB = selectedCandidates.reduce((acc, item) => acc + item.sizeMB, 0);
 
   const isMac = runtime.clientOs === "macos";
-  const isDemo = connectionMode === "demo-offline" || loomTransport.isDemoMode();
+  const needsReconnect = connectionMode === "disconnected" || connectionMode === "demo-offline";
   const daemonResources = settings?.resources ?? health?.resources;
   const daemonVersionDisplay = health?.daemonVersion
     ? health.daemonVersion.startsWith("v")
@@ -249,11 +249,7 @@ export function SettingsModule() {
       await loomTransport.retryDaemonConnection();
       setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
       await refetchHealth();
-      if (loomTransport.isDemoMode()) {
-        pushToast({ tone: "info", title: t("shell.demoToastTitle") });
-      } else {
-        pushToast({ tone: "success", title: t("shell.reconnectedTitle") });
-      }
+      pushToast({ tone: "success", title: t("shell.reconnectedTitle") });
     } catch {
       pushToast({
         tone: "danger",
@@ -922,7 +918,7 @@ export function SettingsModule() {
               </div>
             </div>
 
-            {isDemo && (
+            {needsReconnect && (
               <div className="flex justify-end">
                 <ActionButton
                   variant="secondary"

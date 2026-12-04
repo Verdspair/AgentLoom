@@ -14,9 +14,9 @@ use loom_net::diagnostics::diagnose_peer;
 use loom_net::discovery::discover_lan_peers_comprehensive;
 use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
-    CompatibilityLevel, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION,
-    PeerAdapterTemplate, PeerConfig, PeerInfo, PeerSyncStats, default_capabilities,
-    evaluate_compatibility, normalize_url,
+    CompatibilityLevel, LocalPeerIdentity, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL,
+    PROTOCOL_VERSION, PeerAdapterTemplate, PeerClient, PeerConfig, PeerInfo, PeerSyncStats,
+    default_capabilities, evaluate_compatibility, normalize_url,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -325,14 +325,23 @@ pub(super) async fn post_add_peer(
             );
         }
     };
-    let local_device_id = state
-        .runtime
-        .lock()
-        .expect("runtime mutex")
-        .profile
-        .device_id
-        .clone();
-    let probed = state.peer_client.fetch_info(&normalized).await.ok();
+    let (local_device_id, local_identity) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        let (primary_url, _) = resolve_advertised_urls(rt.bind_addr);
+        (
+            rt.profile.device_id.clone(),
+            LocalPeerIdentity {
+                device_id: rt.profile.device_id.clone(),
+                device_name: rt.profile.device_name.clone(),
+                platform: rt.profile.platform.clone(),
+                listen_url: primary_url,
+            },
+        )
+    };
+    let quick_client = PeerClient::with_identity(Duration::from_millis(2500), Some(local_identity));
+    let probe_res = quick_client.fetch_info(&normalized).await;
+    let probe_err = probe_res.as_ref().err().map(|e| e.to_string());
+    let probed = probe_res.ok();
     if let Some((ref info, _)) = probed
         && info.device_id == local_device_id
     {
@@ -387,7 +396,7 @@ pub(super) async fn post_add_peer(
             None,
             None,
             None,
-            None,
+            probe_err,
         ),
     };
     let cfg = PeerConfig {

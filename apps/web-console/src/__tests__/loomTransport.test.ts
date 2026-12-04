@@ -97,7 +97,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     expect(DAEMON_API_PATHS.eventsWs).toBe("/api/v1/events/ws");
   });
 
-  it("switches honestly to demo-offline mode when daemon health check fails", async () => {
+  it("marks disconnected instead of silently injecting fake demo data when daemon health check fails", async () => {
     const failingFetch: typeof fetch = async () => {
       throw new Error("ECONNREFUSED");
     };
@@ -106,26 +106,40 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
       fetchFn: failingFetch
     });
 
+    await expect(transport.probeDaemon()).rejects.toThrow("ECONNREFUSED");
+    expect(transport.getConnectionMode()).toBe("disconnected");
+    expect(transport.isDisconnected()).toBe(true);
+    expect(transport.isDemoMode()).toBe(false);
+  });
+
+  it("uses demo-offline only when explicitly requested via forceDemo", async () => {
+    const transport = new LoomTransport({ forceDemo: true });
     const health = await transport.probeDaemon();
     expect(transport.getConnectionMode()).toBe("demo-offline");
     expect(transport.isDemoMode()).toBe(true);
     expect(health.daemonVersion).toContain("demo");
   });
 
-  it("propagates daemon HTTP 4xx errors without falling back to demo-offline", async () => {
-    const errorFetch: typeof fetch = async () =>
-      new Response(JSON.stringify({ error: "cannot add this local device as its own peer" }), {
+  it("propagates daemon HTTP 4xx and peer timeout errors without falling back to demo-offline", async () => {
+    const errorFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/peers")) {
+        throw new Error("request timed out");
+      }
+      return new Response(JSON.stringify({ error: "cannot add this local device as its own peer" }), {
         status: 400,
         headers: { "Content-Type": "application/json" }
       });
+    };
     const transport = new LoomTransport({
       baseUrl: "http://127.0.0.1:18790",
       fetchFn: errorFetch
     });
 
     await expect(transport.addPeer("http://192.0.2.10:18790")).rejects.toThrow(
-      "cannot add this local device as its own peer"
+      "request timed out"
     );
+    expect(transport.getConnectionMode()).toBe("daemon-http");
     expect(transport.isDemoMode()).toBe(false);
   });
 });

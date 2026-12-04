@@ -84,14 +84,22 @@ export function useDaemonLifecycle() {
       }
     };
 
-    void loomTransport.probeDaemon().then(() => {
-      if (!active) {
-        return;
-      }
-      setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
-      void queryClient.invalidateQueries({ queryKey: ["loom"] });
-      unsubEvents = loomTransport.subscribeEvents(handleFrame);
-    });
+    void loomTransport
+      .probeDaemon()
+      .then(() => {
+        if (!active) {
+          return;
+        }
+        setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
+        void queryClient.invalidateQueries({ queryKey: ["loom"] });
+        unsubEvents = loomTransport.subscribeEvents(handleFrame);
+      })
+      .catch(() => {
+        if (!active) {
+          return;
+        }
+        setConnectionState(loomTransport.getConnectionMode(), loomTransport.getModeDetail());
+      });
 
     return () => {
       active = false;

@@ -67,7 +67,7 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   localePreference: readStoredLocale(),
   resolvedDark: false,
   globalQuery: "",
-  connectionMode: "demo-offline",
+  connectionMode: "daemon-http",
   connectionDetail: "正在连接本机服务",
   recentEvents: [],
   toasts: [],
