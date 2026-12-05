@@ -21,7 +21,7 @@
 
 ## Key Features
 
-- **Decentralized LAN P2P Sync & Multi-Layer Discovery**: Equal peer nodes discover each other automatically via parallel **mDNS (`_agentloom._tcp.local.`) + bounded active LAN/upstream `/24` HTTP probing (`TCP 18790`)**, working reliably even across double-NAT home routers or multicast-filtered Wi-Fi. Single-direction connections perform bidirectional push and pull, inbound peers are mutually displayed online via identity headers, and 3+ nodes converge via idempotent multi-hop gossip (`outbox` + `inbox`).
+- **Decentralized LAN P2P Sync & Multi-Layer Discovery**: Equal peer nodes discover each other automatically via parallel **UDP LAN Broadcast (`UDP 18791`) + mDNS (`_agentloom._tcp.local.`) + bounded active LAN/upstream `/24` HTTP probing (`TCP 18790`)**, working reliably across `/24`–`/16` subnets, double-NAT home routers, and multicast-filtered Wi-Fi. Single-direction connections perform bidirectional push and pull, inbound peers are mutually displayed online via identity headers, offline peers auto-roam across DHCP IP changes by `deviceId`, and 3+ nodes converge via idempotent multi-hop gossip (`outbox` + `inbox`).
 - **Cross-Version Compatibility**: Peers negotiate protocol ranges via `/api/v1/peer/info` and request headers (`X-AgentLoom-Protocol`, `X-AgentLoom-Version`) with tolerant JSON deserialization.
 - **Zero-Preset Declarative Adapters**: Connect any open-source or closed-source agent using validated Adapter YAML v1 definitions, bounded read-only directory inspection (`loom inspect`), local MCP (`loom mcp --mode adapter`), or one-click sanitized template reuse from connected peers (`/api/v1/peer/adapter-templates`).
 - **Universal Handoff Layer (UHL v1.0) & Full-Text Search**: Normalizes extracted logs and SQLite allowlist slices into deterministic JCS-hashed records indexed in local `catalog.sqlite` (FTS5), exportable as Markdown/JSON, local MCP resources (`loom mcp --mode handoff`), or optional OpenAI-compatible refinement.
@@ -39,7 +39,7 @@ flowchart LR
   end
 
   subgraph DeviceB["Device B / Mobile Browser"]
-    DA <-->|"mDNS (UDP 5353) + LAN HTTP/JSON (TCP 18790)"| DB["loom daemon (:18790)"]
+    DA <-->|"UDP Broadcast (18791) + mDNS (5353) + HTTP/JSON (18790)"| DB["loom daemon (:18790)"]
     DB --> UI_B["Desktop Shell / Mobile Browser"]
   end
 ```
@@ -53,7 +53,7 @@ flowchart LR
 | `crates/loom-net` | Direct HTTP/JSON `PeerClient`, cross-version compatibility negotiation, interface-aware LAN/overlay IPv4 detection (`lan_ip`), 3-layer LAN discovery (UDP broadcast `18791` + mDNS + bounded active subnet probe), DHCP peer roaming, and hostname/IP diagnostics. |
 | `crates/loom-bin` | Single multi-mode `loom` binary (`daemon`, `inspect`, `adapter`, `mcp`, `sync`, `env`) with optional compile-time `embed-webui` asset embedding. |
 | `apps/web-console` | Flattened bilingual (`zh-CN`/`en`) 4-nav console (`会话` / `设备` / `同步内容` / `设置`, max 1 sub-view, client-native adaptation) built with React 19, TypeScript, Vite 6, Tailwind v4, CodeMirror 6, `@xyflow/react`, ECharts, and offline `qrcode` SVG. |
-| `apps/desktop-mobile` | Tauri 2 shell bundling `loom` via official `externalBin` sidecar, system tray, and native folder picker (`tauri-plugin-dialog`). |
+| `apps/desktop-mobile` | Tauri 2 shell bundling `loom` via official `externalBin` sidecar, locale-aware system tray, native close/Dock behaviors, and OS folder picker (`tauri-plugin-dialog`). |
 | `scripts/` | `repo_check.py` (zero-comment & privacy gate) and `stage_sidecar.py` (cross-platform `embed-webui` sidecar staging). |
 
 ## Quick Start
@@ -80,7 +80,7 @@ Open the printed LAN URL (default `http://127.0.0.1:18790` or `http://<LAN-IP>:1
 pnpm tauri:build
 ```
 
-This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform installer (`.app` / `.dmg` on macOS, bilingual NSIS `-setup.exe` on Windows with Desktop + Start Menu shortcuts and automatic LAN-only `TCP 18790` / `UDP 18791` firewall setup, and `.deb` / `.AppImage` on Linux).
+This builds `apps/web-console/dist`, compiles `loom` with `--features embed-webui`, stages it as the Tauri sidecar, and produces the native platform installer (`.app` / `.dmg` on macOS, bilingual NSIS `-setup.exe` on Windows with Desktop + Start Menu shortcuts and automatic program-bound LAN-only `TCP 18790` / `UDP 18791` / `UDP 5353` firewall setup, and `.deb` / `.AppImage` on Linux).
 
 ### CLI Reference
 
@@ -117,7 +117,7 @@ AgentLoom communicates over **UDP LAN Broadcast (`UDP 18791`)**, **mDNS (`UDP 53
 | Platform | In-App Auth | First-Run OS Permission |
 |---|---|---|
 | macOS | None | Allow Local Network access when prompted by macOS |
-| Windows | None | Allow private LAN inbound `TCP 18790` in Windows Defender Firewall |
+| Windows | None | Program-bound LAN-only `TCP 18790` / `UDP 18791` / `UDP 5353` rules configured automatically by NSIS installer |
 | Linux | None | Allow LAN `TCP 18790` if `ufw` / `firewalld` is enabled |
 | Mobile Browser | None | None (connect to the same Wi-Fi and scan the QR code) |
 
