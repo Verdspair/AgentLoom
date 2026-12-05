@@ -9,13 +9,14 @@ use loom_adapter::{
     ApplyRequest, Candidate, Finding, FindingKind, PolicyCaps, RootBinding, RootKind, ScanLimits,
     Scope, SignalCode, inspect_directory, parse_adapter_yaml,
 };
-use loom_core::engine::DryRunLayerOptions;
+use loom_core::engine::{AdapterSyncScope, DryRunLayerOptions};
 use loom_core::uhl::format_utc_millis;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::AppState;
+use crate::local_preview::{discover_local_apps, preview_app_scope};
 use crate::state_io::normalize_user_path;
 
 fn derive_slug_from_dir(dir: &Path) -> String {
@@ -116,19 +117,48 @@ pub(super) async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
         .active_adapters()
         .values()
         .map(|entry| {
-            let source_count = parse_adapter_yaml(&entry.config_yaml)
+            let parsed = parse_adapter_yaml(&entry.config_yaml).ok();
+            let source_count = parsed
+                .as_ref()
                 .map(|p| p.document.sources.len())
                 .unwrap_or(1);
+            let data_dir = parsed
+                .as_ref()
+                .and_then(|p| {
+                    p.document
+                        .roots
+                        .keys()
+                        .find_map(|root_id| rt.engine.root_binding(root_id))
+                })
+                .or_else(|| rt.engine.root_binding("agentdata"))
+                .map(|b| b.local_directory.to_string_lossy().to_string());
+            let scope = rt
+                .engine
+                .adapter_scope(&entry.adapter_id)
+                .cloned()
+                .unwrap_or_else(|| AdapterSyncScope::all_for(&entry.adapter_id));
+            let display_name = scope
+                .display_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| entry.adapter_id.clone());
             json!({
                 "id": entry.adapter_id,
-                "displayName": entry.adapter_id,
+                "displayName": display_name,
                 "revision": entry.revision,
                 "blocks": ["TextLogBlock", "UhlHandoffBlock"],
                 "sourceCount": source_count,
                 "state": "active",
                 "fingerprint": entry.revision,
                 "updatedAt": format_utc_millis(entry.activated_at),
-                "configYaml": entry.config_yaml
+                "configYaml": entry.config_yaml,
+                "dataDir": data_dir,
+                "syncScope": {
+                    "mode": scope.mode,
+                    "includeWorkspaces": scope.include_workspaces,
+                    "includeSessions": scope.include_sessions,
+                    "includeStandalone": scope.include_standalone
+                }
             })
         })
         .collect();
@@ -147,9 +177,36 @@ pub(super) async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct SyncScopeInput {
+    #[serde(default = "default_scope_mode_input")]
+    mode: String,
+    #[serde(default)]
+    include_workspaces: Vec<String>,
+    #[serde(default)]
+    include_sessions: Vec<String>,
+    #[serde(default = "default_true_input")]
+    include_standalone: bool,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+fn default_scope_mode_input() -> String {
+    "all".to_string()
+}
+
+fn default_true_input() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct SaveAdapterPayload {
     config_yaml: String,
     agent_data_dir: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    sync_scope: Option<SyncScopeInput>,
 }
 
 pub(super) async fn post_adapters_save(
@@ -185,17 +242,51 @@ pub(super) async fn post_adapters_save(
         }
     }
     match rt.engine.activate_adapter_yaml(&body.config_yaml) {
-        Ok(entry) => (
-            StatusCode::OK,
-            Json(json!({
-                "operationId": format!("save-{}", Uuid::new_v4()),
-                "adapterId": entry.adapter_id,
-                "revision": entry.revision,
-                "previousRevision": null,
-                "state": "active",
-                "replayed": false
-            })),
-        ),
+        Ok(entry) => {
+            let next_display = body
+                .display_name
+                .or_else(|| {
+                    body.sync_scope
+                        .as_ref()
+                        .and_then(|s| s.display_name.clone())
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(scope_in) = body.sync_scope {
+                let mode = if scope_in.mode == "selected" {
+                    "selected".to_string()
+                } else {
+                    "all".to_string()
+                };
+                let _ = rt.engine.set_adapter_scope(AdapterSyncScope {
+                    adapter_id: entry.adapter_id.clone(),
+                    display_name: next_display,
+                    mode,
+                    include_workspaces: scope_in.include_workspaces,
+                    include_sessions: scope_in.include_sessions,
+                    include_standalone: scope_in.include_standalone,
+                });
+            } else if let Some(dn) = next_display {
+                let mut existing = rt
+                    .engine
+                    .adapter_scope(&entry.adapter_id)
+                    .cloned()
+                    .unwrap_or_else(|| AdapterSyncScope::all_for(&entry.adapter_id));
+                existing.display_name = Some(dn);
+                let _ = rt.engine.set_adapter_scope(existing);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "operationId": format!("save-{}", Uuid::new_v4()),
+                    "adapterId": entry.adapter_id,
+                    "revision": entry.revision,
+                    "previousRevision": null,
+                    "state": "active",
+                    "replayed": false
+                })),
+            )
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": err.to_string()})),
@@ -203,10 +294,73 @@ pub(super) async fn post_adapters_save(
     }
 }
 
+pub(super) async fn post_adapters_discover_apps() -> Json<Value> {
+    let apps = tokio::task::spawn_blocking(discover_local_apps)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "apps": apps }))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InspectPayload {
     directory_path: String,
+}
+
+pub(super) async fn post_adapters_preview_scope(
+    Json(body): Json<InspectPayload>,
+) -> impl IntoResponse {
+    let raw = body.directory_path;
+    match tokio::task::spawn_blocking(move || preview_app_scope(&raw)).await {
+        Ok(Ok(preview)) => (StatusCode::OK, Json(json!(preview))),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("preview task failed: {err}") })),
+        ),
+    }
+}
+
+pub(super) async fn put_adapter_scope(
+    State(state): State<AppState>,
+    AxumPath(adapter_id): AxumPath<String>,
+    Json(body): Json<SyncScopeInput>,
+) -> impl IntoResponse {
+    let mut rt = state.runtime.lock().expect("runtime mutex");
+    if !rt.engine.active_adapters().contains_key(&adapter_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "adapter not found" })),
+        );
+    }
+    let existing_name = rt
+        .engine
+        .adapter_scope(&adapter_id)
+        .and_then(|s| s.display_name.clone());
+    let next_name = body
+        .display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(existing_name);
+    let scope = AdapterSyncScope {
+        adapter_id: adapter_id.clone(),
+        display_name: next_name,
+        mode: if body.mode == "selected" {
+            "selected".to_string()
+        } else {
+            "all".to_string()
+        },
+        include_workspaces: body.include_workspaces,
+        include_sessions: body.include_sessions,
+        include_standalone: body.include_standalone,
+    };
+    match rt.engine.set_adapter_scope(scope.clone()) {
+        Ok(()) => (StatusCode::OK, Json(json!(scope))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
 }
 
 pub(super) async fn post_adapters_inspect(

@@ -47,7 +47,20 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
       previewText: "preview"
     });
     await transport.getAdapters();
-    await transport.saveAdapter("version: 1", "/Users/alice/.demo-agent");
+    await transport.discoverLocalApps();
+    await transport.previewAppScope("/Users/alice/.demo-agent");
+    await transport.saveAdapter("version: 1", "/Users/alice/.demo-agent", "Demo Agent", {
+      mode: "selected",
+      includeWorkspaces: ["demo-app"],
+      includeSessions: [],
+      includeStandalone: false
+    });
+    await transport.updateAdapterScope("demo-cli", {
+      mode: "all",
+      includeWorkspaces: [],
+      includeSessions: [],
+      includeStandalone: true
+    });
     await transport.inspectAdapterDir("/Users/alice/.demo-agent");
     await transport.validateAdapter("version: 1", null);
     await transport.dryRunAdapter("version: 1", null);
@@ -77,7 +90,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(32);
+    expect(calls).toHaveLength(35);
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();

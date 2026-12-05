@@ -233,6 +233,14 @@ export interface AdapterIssue {
   sourceId?: string;
 }
 
+export interface AdapterSyncScope {
+  mode: "all" | "selected";
+  includeWorkspaces: string[];
+  includeSessions: string[];
+  includeStandalone: boolean;
+  displayName?: string;
+}
+
 export interface AdapterSummary {
   id: string;
   displayName: string;
@@ -243,6 +251,54 @@ export interface AdapterSummary {
   fingerprint: string;
   updatedAt: string;
   configYaml: string;
+  dataDir?: string | null;
+  syncScope?: AdapterSyncScope;
+}
+
+export interface DiscoveredLocalApp {
+  appId: string;
+  displayName: string;
+  dataDir: string;
+  workspaceCount: number;
+  sessionCount: number;
+  standaloneCount: number;
+  latestUpdatedAt: string;
+  sampleWorkspaces: string[];
+}
+
+export interface DiscoverLocalAppsResponse {
+  apps: DiscoveredLocalApp[];
+}
+
+export interface PreviewSessionItem {
+  sessionId: string;
+  title: string;
+  workspaceId: string;
+  workspaceName: string;
+  isStandalone: boolean;
+  turnCount: number;
+  updatedAt: string;
+}
+
+export interface PreviewWorkspaceGroup {
+  workspaceId: string;
+  workspaceName: string;
+  workspacePath?: string | null;
+  sessionCount: number;
+  latestUpdatedAt: string;
+  sessions: PreviewSessionItem[];
+}
+
+export interface AppScopePreviewResponse {
+  dataDir: string;
+  suggestedAdapterId: string;
+  suggestedDisplayName: string;
+  suggestedYaml: string;
+  totalSessions: number;
+  workspaces: PreviewWorkspaceGroup[];
+  standaloneSessions: PreviewSessionItem[];
+  deniedCategories: string[];
+  partial: boolean;
 }
 
 export interface AdaptersResponse {

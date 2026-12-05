@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
+  AdapterSyncScope,
   LoomEventFrame,
   MaterializeSessionRequest,
   RefineSessionRequest,
@@ -239,19 +240,54 @@ export function useAdaptersQuery() {
   });
 }
 
+export function useDiscoverLocalAppsMutation() {
+  return useMutation({
+    mutationFn: () => loomTransport.discoverLocalApps()
+  });
+}
+
+export function usePreviewAppScopeMutation() {
+  return useMutation({
+    mutationFn: (directoryPath: string) => loomTransport.previewAppScope(directoryPath)
+  });
+}
+
+export function useUpdateAdapterScopeMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      adapterId,
+      scope
+    }: {
+      adapterId: string;
+      scope: AdapterSyncScope;
+    }) => loomTransport.updateAdapterScope(adapterId, scope),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+    }
+  });
+}
+
 export function useSaveAdapterMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({
       configYaml,
-      agentDataDir
+      agentDataDir,
+      displayName,
+      syncScope
     }: {
       configYaml: string;
       agentDataDir?: string;
-    }) => loomTransport.saveAdapter(configYaml, agentDataDir),
+      displayName?: string;
+      syncScope?: AdapterSyncScope;
+    }) => loomTransport.saveAdapter(configYaml, agentDataDir, displayName, syncScope),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
     }
   });
 }

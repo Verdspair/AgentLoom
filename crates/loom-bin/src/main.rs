@@ -1,6 +1,7 @@
 mod cli;
 mod daemon;
 mod embedded_webui;
+mod local_preview;
 mod mcp;
 mod state_io;
 

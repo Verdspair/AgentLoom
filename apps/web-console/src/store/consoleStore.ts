@@ -43,6 +43,7 @@ interface ConsoleState {
   selectedConflictId: string | null;
   devicesView: DevicesView;
   sourcesInitialTab: SourcesTab;
+  sourcesOpenWizard: boolean;
   settingsInitialTab: SettingsTab;
   setActiveModule: (moduleId: ConsoleModuleId) => void;
   setThemePreference: (pref: "system" | "dark" | "light") => void;
@@ -56,6 +57,8 @@ interface ConsoleState {
   openConflictInSessions: (conflictId: string | null) => void;
   openDevicesView: (view?: DevicesView) => void;
   openSourcesTab: (tab: SourcesTab) => void;
+  openAddSessionWizard: () => void;
+  consumeSourcesOpenWizard: () => void;
   openSettingsTab: (tab: SettingsTab) => void;
 }
 
@@ -72,6 +75,7 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   selectedConflictId: null,
   devicesView: "list",
   sourcesInitialTab: "agents",
+  sourcesOpenWizard: false,
   settingsInitialTab: "general",
   setActiveModule: (activeModule) => set({ activeModule }),
   setThemePreference: (themePreference) => set({ themePreference }),
@@ -120,8 +124,16 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   openSourcesTab: (tab) =>
     set({
       sourcesInitialTab: tab,
+      sourcesOpenWizard: false,
       activeModule: "sources"
     }),
+  openAddSessionWizard: () =>
+    set({
+      sourcesInitialTab: "agents",
+      sourcesOpenWizard: true,
+      activeModule: "sources"
+    }),
+  consumeSourcesOpenWizard: () => set({ sourcesOpenWizard: false }),
   openSettingsTab: (tab) =>
     set({
       settingsInitialTab: tab,

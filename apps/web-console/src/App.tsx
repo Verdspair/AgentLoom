@@ -64,7 +64,7 @@ class ConsoleErrorBoundary extends Component<
             this.setState({ hasError: false, detail: "" });
             window.location.reload();
           }}
-          className="cursor-pointer rounded-lg bg-[var(--loom-accent)] px-4 py-2 text-xs font-medium text-[var(--loom-accent-fg)]"
+          className="cursor-pointer rounded-lg bg-[var(--loom-accent)] px-4 py-2 text-xs font-medium text-[var(--loom-bg)]"
         >
           {isEn ? "Reload" : "重新加载"}
         </button>

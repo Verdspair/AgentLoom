@@ -17,6 +17,7 @@ use crate::engine::LoomEngine;
 use crate::env_coord::{EnvCoordinator, WorkspaceEnvFingerprint, WorkspaceSyncMode};
 use crate::error::{CoreError, Result};
 use crate::event_bus::LoomEventKind;
+use crate::session_meta::{SessionFileMeta, inspect_jsonl_session_file};
 use crate::store::{CaptureQuality, CheckpointManifest, sha256_prefixed};
 use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
 
@@ -81,9 +82,11 @@ impl SyncPipeline {
             .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("active adapter {adapter_id} not found")))?;
         let parsed = parse_adapter_yaml(&entry.config_yaml)?;
+        let sync_scope = engine.adapter_scope(adapter_id).cloned();
         let limits = ScanLimits::default();
         let mut cursors = load_cursors(engine.data_dir())?;
         let mut all_records: Vec<LogicalRecord> = Vec::new();
+        let mut session_meta_map: BTreeMap<String, SessionFileMeta> = BTreeMap::new();
         let mut asset_count: usize = 0;
 
         for (source_id, spec) in &parsed.document.sources {
@@ -95,11 +98,18 @@ impl SyncPipeline {
                     let matched_files =
                         find_matching_files(&binding.local_directory, &text_spec.glob, &limits)?;
                     for (rel_segments, abs_path) in matched_files {
+                        let file_meta = inspect_jsonl_session_file(&abs_path);
+                        if let Some(ref fm) = file_meta
+                            && let Some(ref scope) = sync_scope
+                            && !scope.allows(&fm.workspace_id, &fm.session_id, fm.is_standalone)
+                        {
+                            continue;
+                        }
                         let cursor_key =
                             format!("{adapter_id}:{source_id}:{}", rel_segments.join("/"));
                         let path_ref = PathRef::new(text_spec.root_id.clone(), rel_segments)?;
                         let prev_cursor = cursors.get(&cursor_key);
-                        if let Ok((capture, next_cursor)) = TextLogBlock::collect(
+                        if let Ok((mut capture, next_cursor)) = TextLogBlock::collect(
                             &abs_path,
                             &path_ref,
                             source_id,
@@ -108,6 +118,12 @@ impl SyncPipeline {
                             prev_cursor,
                         ) {
                             cursors.insert(cursor_key, next_cursor);
+                            if let Some(fm) = file_meta {
+                                for rec in &mut capture.records {
+                                    rec.session_id = fm.session_id.clone();
+                                }
+                                session_meta_map.insert(fm.session_id.clone(), fm);
+                            }
                             all_records.extend(capture.records);
                         }
                     }
@@ -167,13 +183,6 @@ impl SyncPipeline {
         }
 
         let now = Utc::now();
-        let seed_bytes = serde_jcs::to_vec(&all_records)
-            .map_err(|err| CoreError::InvalidInput(err.to_string()))?;
-        let batch_hash = sha256_prefixed(&seed_bytes);
-        let short_hash = &batch_hash[7..19];
-        let checkpoint_ref = format!("cp_{}_{}", now.format("%Y%m%d%H%M%S"), short_hash);
-        let bundle_id = format!("{workspace_id}__{adapter_id}__{checkpoint_ref}");
-
         let mut by_session: BTreeMap<String, Vec<LogicalRecord>> = BTreeMap::new();
         for rec in &all_records {
             by_session
@@ -182,158 +191,229 @@ impl SyncPipeline {
                 .push(rec.clone());
         }
 
-        let mut uhl_records = Vec::new();
-        let mut frontier = Vec::new();
-        let mut required_refs = Vec::new();
+        let mut by_workspace: BTreeMap<String, Vec<(String, Vec<LogicalRecord>)>> = BTreeMap::new();
+        for (session_id, recs) in by_session {
+            let file_meta = session_meta_map.get(&session_id);
+            let is_standalone = file_meta.map(|m| m.is_standalone).unwrap_or(false);
+            let effective_ws = file_meta
+                .filter(|m| !m.is_standalone && !m.workspace_id.is_empty())
+                .map(|m| sanitize_ref(&m.workspace_id))
+                .unwrap_or_else(|| workspace_id.to_string());
+            if let Some(ref scope) = sync_scope
+                && !scope.allows(&effective_ws, &session_id, is_standalone)
+            {
+                continue;
+            }
+            by_workspace
+                .entry(effective_ws)
+                .or_default()
+                .push((session_id, recs));
+        }
 
-        for (session_id, recs) in &by_session {
-            let raw_session_bytes =
-                serde_jcs::to_vec(recs).map_err(|err| CoreError::InvalidInput(err.to_string()))?;
-            let obj_digest = engine.store.put_object(&raw_session_bytes)?;
-            required_refs.push(obj_digest);
-            let last_rec = recs.last().expect("non-empty session");
-            let goal_text: String = recs
-                .first()
-                .map(|r| r.text.chars().take(240).collect())
-                .unwrap_or_else(|| "Captured session progress".into());
-            let decisions: Vec<Value> = recs
-                .iter()
-                .rev()
-                .take(5)
-                .map(|r| {
-                    let snippet: String = r.text.chars().take(200).collect();
-                    json!({
-                        "text": format!("[{}] {}", r.role.as_deref().unwrap_or("unknown"), snippet),
+        if by_workspace.is_empty() && asset_count == 0 {
+            return Ok(CaptureSummary {
+                workspace_id: workspace_id.to_string(),
+                adapter_id: adapter_id.to_string(),
+                checkpoint_ref: String::new(),
+                captured_records: 0,
+                uhl_record_count: 0,
+                outbox_bundle_id: None,
+            });
+        }
+        if by_workspace.is_empty() {
+            by_workspace.insert(workspace_id.to_string(), Vec::new());
+        }
+
+        let mut last_checkpoint_ref = String::new();
+        let mut last_bundle_id: Option<String> = None;
+        let mut total_captured_records = 0usize;
+        let mut total_uhl_records = 0usize;
+
+        for (ws_key, ws_sessions) in by_workspace {
+            let ws_records_count: usize = ws_sessions.iter().map(|(_, r)| r.len()).sum();
+            total_captured_records += ws_records_count;
+            let seed_bytes = serde_jcs::to_vec(&(&ws_key, &ws_sessions))
+                .map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+            let batch_hash = sha256_prefixed(&seed_bytes);
+            let short_hash = &batch_hash[7..19];
+            let checkpoint_ref = format!("cp_{}_{}", now.format("%Y%m%d%H%M%S"), short_hash);
+            let bundle_id = format!("{ws_key}__{adapter_id}__{checkpoint_ref}");
+
+            let mut uhl_records = Vec::new();
+            let mut frontier = Vec::new();
+            let mut required_refs = Vec::new();
+
+            for (session_id, recs) in &ws_sessions {
+                let file_meta = session_meta_map.get(session_id);
+                let raw_session_bytes = serde_jcs::to_vec(recs)
+                    .map_err(|err| CoreError::InvalidInput(err.to_string()))?;
+                let obj_digest = engine.store.put_object(&raw_session_bytes)?;
+                required_refs.push(obj_digest);
+                let last_rec = recs.last().expect("non-empty session");
+                let goal_text: String = file_meta
+                    .map(|m| m.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        recs.first()
+                            .map(|r| r.text.chars().take(240).collect())
+                            .unwrap_or_else(|| "Captured session progress".into())
+                    });
+                let decisions: Vec<Value> = if let Some(fm) = file_meta
+                    && !fm.highlights.is_empty()
+                {
+                    fm.highlights
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, line)| {
+                            json!({
+                                "text": line,
+                                "provenance": {
+                                    "sourceRef": format!("hl_{idx}_{}", &last_rec.content_digest[7..15]),
+                                    "origin": "observed",
+                                    "completeness": "complete"
+                                }
+                            })
+                        })
+                        .collect()
+                } else {
+                    recs.iter()
+                        .rev()
+                        .take(5)
+                        .map(|r| {
+                            let snippet: String = r.text.chars().take(200).collect();
+                            json!({
+                                "text": format!("[{}] {}", r.role.as_deref().unwrap_or("unknown"), snippet),
+                                "provenance": {
+                                    "sourceRef": format!("rec_{}", &r.content_digest[7..19]),
+                                    "origin": "observed",
+                                    "completeness": "complete"
+                                }
+                            })
+                        })
+                        .collect()
+                };
+
+                let digest_rec = seal_uhl_record(json!({
+                    "kind": "SessionDigest",
+                    "version": "1.0",
+                    "workspaceId": ws_key,
+                    "checkpointRef": checkpoint_ref,
+                    "derivation": {
+                        "recipeId": "agentloom.core.uhl",
+                        "recipeVersion": "1.0.0",
+                        "policyRef": format!("pol_{adapter_id}")
+                    },
+                    "completeness": "complete",
+                    "provenance": [{
+                        "sourceRef": format!("adapter_{adapter_id}"),
+                        "origin": "observed",
+                        "completeness": "complete"
+                    }],
+                    "sessionRef": sanitize_ref(session_id),
+                    "branchHeads": [{
+                        "branchRef": format!("dev_{}", sanitize_ref(device_id)),
+                        "eventRef": sanitize_ref(&last_rec.record_id),
                         "provenance": {
-                            "sourceRef": format!("rec_{}", &r.content_digest[7..19]),
+                            "sourceRef": format!("adapter_{adapter_id}"),
                             "origin": "observed",
                             "completeness": "complete"
                         }
-                    })
-                })
-                .collect();
+                    }],
+                    "goal": {
+                        "text": goal_text,
+                        "provenance": {
+                            "sourceRef": format!("adapter_{adapter_id}"),
+                            "origin": "observed",
+                            "completeness": "complete"
+                        }
+                    },
+                    "decisions": decisions,
+                    "taskRefs": [],
+                    "evidence": [],
+                    "unresolved": [],
+                    "privacyLabels": ["workspace"]
+                }))?;
+                frontier.push(
+                    digest_rec
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                uhl_records.push(digest_rec);
+            }
 
-            let digest_rec = seal_uhl_record(json!({
-                "kind": "SessionDigest",
-                "version": "1.0",
-                "workspaceId": workspace_id,
-                "checkpointRef": checkpoint_ref,
-                "derivation": {
-                    "recipeId": "agentloom.core.uhl",
-                    "recipeVersion": "1.0.0",
-                    "policyRef": format!("pol_{adapter_id}")
+            let env_fingerprint = if sync_mode != WorkspaceSyncMode::HistoryOnly {
+                workspace_dir
+                    .and_then(|dir| EnvCoordinator::fingerprint_workspace(&ws_key, dir).ok())
+            } else {
+                None
+            };
+
+            let manifest = CheckpointManifest {
+                checkpoint_ref: checkpoint_ref.clone(),
+                workspace_id: ws_key.clone(),
+                parent_checkpoints: vec![],
+                branch_id: format!("dev-{}", sanitize_ref(device_id)),
+                capture_quality: CaptureQuality::Observed,
+                session_frontier: frontier,
+                required_refs,
+                optional_refs: vec![],
+                env_fingerprint_ref: env_fingerprint.as_ref().map(|e| e.combined_digest.clone()),
+                created_at: now,
+            };
+            engine.store.put_manifest(&manifest)?;
+
+            let uhl_batch = UhlBatch {
+                workspace_id: ws_key.clone(),
+                checkpoint_ref: checkpoint_ref.clone(),
+                records: uhl_records,
+            };
+            engine.catalog.publish_uhl_batch(
+                &uhl_batch,
+                &BatchPublishMeta {
+                    adapter_id: adapter_id.to_string(),
+                    device_id: device_id.to_string(),
+                    published_at: now,
                 },
-                "completeness": "complete",
-                "provenance": [{
-                    "sourceRef": format!("adapter_{adapter_id}"),
-                    "origin": "observed",
-                    "completeness": "complete"
-                }],
-                "sessionRef": sanitize_ref(session_id),
-                "branchHeads": [{
-                    "branchRef": format!("dev_{}", sanitize_ref(device_id)),
-                    "eventRef": sanitize_ref(&last_rec.record_id),
-                    "provenance": {
-                        "sourceRef": format!("adapter_{adapter_id}"),
-                        "origin": "observed",
-                        "completeness": "complete"
-                    }
-                }],
-                "goal": {
-                    "text": goal_text,
-                    "provenance": {
-                        "sourceRef": format!("adapter_{adapter_id}"),
-                        "origin": "observed",
-                        "completeness": "complete"
-                    }
-                },
-                "decisions": decisions,
-                "taskRefs": [],
-                "evidence": [],
-                "unresolved": [],
-                "privacyLabels": ["workspace"]
-            }))?;
-            frontier.push(
-                digest_rec
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            );
-            uhl_records.push(digest_rec);
-        }
+            )?;
 
-        let env_fingerprint = if sync_mode != WorkspaceSyncMode::HistoryOnly {
-            workspace_dir
-                .and_then(|dir| EnvCoordinator::fingerprint_workspace(workspace_id, dir).ok())
-        } else {
-            None
-        };
-
-        let manifest = CheckpointManifest {
-            checkpoint_ref: checkpoint_ref.clone(),
-            workspace_id: workspace_id.to_string(),
-            parent_checkpoints: vec![],
-            branch_id: format!("dev-{}", sanitize_ref(device_id)),
-            capture_quality: CaptureQuality::Observed,
-            session_frontier: frontier,
-            required_refs,
-            optional_refs: vec![],
-            env_fingerprint_ref: env_fingerprint.as_ref().map(|e| e.combined_digest.clone()),
-            created_at: now,
-        };
-        engine.store.put_manifest(&manifest)?;
-
-        let uhl_batch = UhlBatch {
-            workspace_id: workspace_id.to_string(),
-            checkpoint_ref: checkpoint_ref.clone(),
-            records: uhl_records,
-        };
-        engine.catalog.publish_uhl_batch(
-            &uhl_batch,
-            &BatchPublishMeta {
+            let uhl_count = uhl_batch.records.len();
+            total_uhl_records += uhl_count;
+            let bundle = SyncBundle {
+                version: 1,
+                bundle_id: bundle_id.clone(),
+                workspace_id: ws_key.clone(),
+                checkpoint_ref: checkpoint_ref.clone(),
                 adapter_id: adapter_id.to_string(),
-                device_id: device_id.to_string(),
+                origin_device: device_id.to_string(),
                 published_at: now,
-            },
-        )?;
-
-        let uhl_count = uhl_batch.records.len();
-        let bundle = SyncBundle {
-            version: 1,
-            bundle_id: bundle_id.clone(),
-            workspace_id: workspace_id.to_string(),
-            checkpoint_ref: checkpoint_ref.clone(),
-            adapter_id: adapter_id.to_string(),
-            origin_device: device_id.to_string(),
-            published_at: now,
-            manifest,
-            uhl_batch,
-            env_fingerprint,
-        };
-        let bundle_bytes = serde_json::to_vec(&bundle)?;
-        engine
-            .store
-            .write_outbox_bundle(&bundle_id, &bundle_bytes)?;
-        engine.event_bus.publish(
-            LoomEventKind::CheckpointPublished,
-            Some(workspace_id.to_string()),
-            Some(adapter_id.to_string()),
-            format!(
-                "captured {} records -> {}",
-                all_records.len(),
-                checkpoint_ref
-            ),
-            false,
-        );
+                manifest,
+                uhl_batch,
+                env_fingerprint,
+            };
+            let bundle_bytes = serde_json::to_vec(&bundle)?;
+            engine
+                .store
+                .write_outbox_bundle(&bundle_id, &bundle_bytes)?;
+            engine.event_bus.publish(
+                LoomEventKind::CheckpointPublished,
+                Some(ws_key.clone()),
+                Some(adapter_id.to_string()),
+                format!("captured {ws_records_count} records -> {checkpoint_ref}"),
+                false,
+            );
+            last_checkpoint_ref = checkpoint_ref;
+            last_bundle_id = Some(bundle_id);
+        }
 
         Ok(CaptureSummary {
             workspace_id: workspace_id.to_string(),
             adapter_id: adapter_id.to_string(),
-            checkpoint_ref,
-            captured_records: all_records.len(),
-            uhl_record_count: uhl_count,
-            outbox_bundle_id: Some(bundle_id),
+            checkpoint_ref: last_checkpoint_ref,
+            captured_records: total_captured_records,
+            uhl_record_count: total_uhl_records,
+            outbox_bundle_id: last_bundle_id,
         })
     }
 
@@ -642,5 +722,99 @@ mod tests {
             SyncPipeline::ingest_bundle_bytes(&mut engine_c, &legacy_bytes).unwrap();
         assert!(ingested_legacy.is_some());
         assert_eq!(ingested_legacy.unwrap().version, SYNC_BUNDLE_VERSION);
+    }
+
+    #[test]
+    fn selective_adapter_scope_filters_unchecked_workspaces_and_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let agent_dir = tmp.path().join("my-tool");
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("sessions/a.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"s-keep\",\"cwd\":\"/Users/alice/projects/KeepApp\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Keep this workspace\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("sessions/b.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"s-skip\",\"cwd\":\"/Users/alice/projects/PrivateApp\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Do not sync private app\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            agent_dir.join("sessions/c.jsonl"),
+            "{\"session_id\":\"s-solo\",\"role\":\"user\",\"text\":\"Solo checked session\"}\n",
+        )
+        .unwrap();
+
+        let mut engine = LoomEngine::open(&data_dir).unwrap();
+        engine.bind_root(
+            "data-my-tool",
+            loom_adapter::RootBinding {
+                kind: loom_adapter::RootKind::AgentData,
+                local_directory: agent_dir,
+            },
+        );
+        let yaml = r#"
+version: 1
+kind: Adapter
+id: my-tool
+roots:
+  data-my-tool: agentData
+sources:
+  session-log:
+    kind: textLog
+    encoding: utf8-lines
+    rootId: data-my-tool
+    glob:
+      - '**'
+      - '*.jsonl'
+"#;
+        engine.activate_adapter_yaml(yaml).unwrap();
+        engine
+            .set_adapter_scope(crate::engine::AdapterSyncScope {
+                adapter_id: "my-tool".into(),
+                display_name: Some("My Tool".into()),
+                mode: "selected".into(),
+                include_workspaces: vec!["keepapp".into()],
+                include_sessions: vec!["s-solo".into()],
+                include_standalone: false,
+            })
+            .unwrap();
+
+        let summary = SyncPipeline::capture_adapter(
+            &mut engine,
+            "default-workspace",
+            "my-tool",
+            "dev-mac",
+            WorkspaceSyncMode::HistoryOnly,
+            None,
+        )
+        .unwrap();
+        assert_eq!(summary.uhl_record_count, 2);
+
+        let hits = engine.catalog.search("", None, None, 20).unwrap();
+        let ws_ids: BTreeSet<String> = hits.iter().map(|h| h.workspace_id.clone()).collect();
+        assert!(ws_ids.contains("keepapp"));
+        assert!(ws_ids.contains("default-workspace"));
+        assert!(!ws_ids.contains("privateapp"));
+        assert!(
+            hits.iter()
+                .any(|h| h.summary.contains("Keep this workspace"))
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.summary.contains("Solo checked session"))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|h| h.summary.contains("Do not sync private app"))
+        );
     }
 }

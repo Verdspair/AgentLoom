@@ -406,7 +406,19 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
             get(peers::get_peers_adapter_templates),
         )
         .route("/api/v1/adapters", get(adapters::get_adapters))
+        .route(
+            "/api/v1/adapters/discover-apps",
+            post(adapters::post_adapters_discover_apps),
+        )
+        .route(
+            "/api/v1/adapters/preview-scope",
+            post(adapters::post_adapters_preview_scope),
+        )
         .route("/api/v1/adapters/save", post(adapters::post_adapters_save))
+        .route(
+            "/api/v1/adapters/{id}/scope",
+            put(adapters::put_adapter_scope),
+        )
         .route(
             "/api/v1/adapters/inspect",
             post(adapters::post_adapters_inspect),

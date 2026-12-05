@@ -1,8 +1,11 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  AdapterSyncScope,
   AdaptersResponse,
+  AppScopePreviewResponse,
   ConflictsResponse,
   ConnectionMode,
+  DiscoverLocalAppsResponse,
   DiscoverPeersResponse,
   DryRunResponse,
   EnvPrepareResponse,
@@ -62,7 +65,10 @@ export const DAEMON_API_PATHS = {
   peersDiscover: "/api/v1/peers/discover",
   peersAdapterTemplates: "/api/v1/peers/adapter-templates",
   adapters: "/api/v1/adapters",
+  adaptersDiscoverApps: "/api/v1/adapters/discover-apps",
+  adaptersPreviewScope: "/api/v1/adapters/preview-scope",
   adaptersSave: "/api/v1/adapters/save",
+  adapterScope: (id: string) => `/api/v1/adapters/${encodeURIComponent(id)}/scope`,
   adaptersInspect: "/api/v1/adapters/inspect",
   adaptersValidate: "/api/v1/adapters/validate",
   adaptersDryRun: "/api/v1/adapters/dry-run",
@@ -499,14 +505,48 @@ export class LoomTransport {
     );
   }
 
-  saveAdapter(configYaml: string, agentDataDir?: string): Promise<SaveAdapterResponse> {
+  discoverLocalApps(): Promise<DiscoverLocalAppsResponse> {
+    return this.requestWithFallback("POST", DAEMON_API_PATHS.adaptersDiscoverApps, {}, () =>
+      this.demo.discoverLocalApps()
+    );
+  }
+
+  previewAppScope(directoryPath: string): Promise<AppScopePreviewResponse> {
     return this.requestWithFallback(
       "POST",
-      DAEMON_API_PATHS.adaptersSave,
-      agentDataDir && agentDataDir.trim().length > 0
-        ? { configYaml, agentDataDir: agentDataDir.trim() }
-        : { configYaml },
-      () => this.demo.saveAdapter(configYaml, agentDataDir)
+      DAEMON_API_PATHS.adaptersPreviewScope,
+      { directoryPath },
+      () => this.demo.previewAppScope(directoryPath)
+    );
+  }
+
+  updateAdapterScope(
+    adapterId: string,
+    scope: AdapterSyncScope
+  ): Promise<AdapterSyncScope & { adapterId: string }> {
+    return this.requestWithFallback("PUT", DAEMON_API_PATHS.adapterScope(adapterId), scope, () =>
+      this.demo.updateAdapterScope(adapterId, scope)
+    );
+  }
+
+  saveAdapter(
+    configYaml: string,
+    agentDataDir?: string,
+    displayName?: string,
+    syncScope?: AdapterSyncScope
+  ): Promise<SaveAdapterResponse> {
+    const payload: Record<string, unknown> = { configYaml };
+    if (agentDataDir && agentDataDir.trim().length > 0) {
+      payload.agentDataDir = agentDataDir.trim();
+    }
+    if (displayName && displayName.trim().length > 0) {
+      payload.displayName = displayName.trim();
+    }
+    if (syncScope) {
+      payload.syncScope = syncScope;
+    }
+    return this.requestWithFallback("POST", DAEMON_API_PATHS.adaptersSave, payload, () =>
+      this.demo.saveAdapter(configYaml, agentDataDir, displayName, syncScope)
     );
   }
 

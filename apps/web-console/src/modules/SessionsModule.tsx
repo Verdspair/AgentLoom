@@ -14,6 +14,7 @@ import {
   Link2,
   MessageSquare,
   MoreHorizontal,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -185,7 +186,7 @@ export function SessionsModule() {
   const selectedConflictId = useConsoleStore((s) => s.selectedConflictId);
   const openConflictInSessions = useConsoleStore((s) => s.openConflictInSessions);
   const openDevicesView = useConsoleStore((s) => s.openDevicesView);
-  const openSourcesTab = useConsoleStore((s) => s.openSourcesTab);
+  const openAddSessionWizard = useConsoleStore((s) => s.openAddSessionWizard);
   const openSettingsTab = useConsoleStore((s) => s.openSettingsTab);
   const pushToast = useConsoleStore((s) => s.pushToast);
 
@@ -1457,6 +1458,15 @@ export function SessionsModule() {
             </button>
 
             <ActionButton
+              variant="secondary"
+              size="sm"
+              onClick={() => openAddSessionWizard()}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t("sources.addSessionBtn")}</span>
+            </ActionButton>
+
+            <ActionButton
               variant="primary"
               size="sm"
               disabled={syncNowMutation.isPending}
@@ -1646,7 +1656,7 @@ export function SessionsModule() {
                           <ActionButton
                             size="sm"
                             variant="primary"
-                            onClick={() => openSourcesTab("agents")}
+                            onClick={() => openAddSessionWizard()}
                           >
                             <span>{t("sessions.stepAddAgentBtn")}</span>
                           </ActionButton>

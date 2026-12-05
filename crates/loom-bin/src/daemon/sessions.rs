@@ -52,6 +52,12 @@ fn resolve_workspace_display_name(rt: &DaemonRuntime, workspace_id: &str) -> (bo
 fn format_session_hit(rt: &DaemonRuntime, h: &loom_core::catalog::SearchHit) -> Value {
     let (is_standalone, workspace_name) = resolve_workspace_display_name(rt, &h.workspace_id);
     let device_name = resolve_device_display_name(rt, &h.device_id);
+    let agent_label = rt
+        .engine
+        .adapter_scope(&h.adapter_id)
+        .and_then(|s| s.display_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| h.adapter_id.clone());
     let updated_at = h
         .published_at
         .clone()
@@ -66,7 +72,7 @@ fn format_session_hit(rt: &DaemonRuntime, h: &loom_core::catalog::SearchHit) -> 
         "deviceId": h.device_id,
         "deviceName": device_name,
         "adapterId": h.adapter_id,
-        "agentLabel": h.adapter_id,
+        "agentLabel": agent_label,
         "branch": if is_standalone { "" } else { "main" },
         "syncStage": "authorized_closure_ready",
         "quality": "observed",

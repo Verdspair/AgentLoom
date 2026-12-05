@@ -21,6 +21,52 @@ use crate::event_bus::{EventBus, LoomEventKind};
 use crate::rollback::{DEFAULT_RETAIN_SNAPSHOTS, RollbackVault};
 use crate::store::AuthorityStore;
 
+fn default_sync_scope_mode() -> String {
+    "all".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterSyncScope {
+    pub adapter_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_sync_scope_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub include_workspaces: Vec<String>,
+    #[serde(default)]
+    pub include_sessions: Vec<String>,
+    #[serde(default)]
+    pub include_standalone: bool,
+}
+
+impl AdapterSyncScope {
+    pub fn all_for(adapter_id: impl Into<String>) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            display_name: None,
+            mode: "all".to_string(),
+            include_workspaces: Vec::new(),
+            include_sessions: Vec::new(),
+            include_standalone: true,
+        }
+    }
+
+    pub fn allows(&self, workspace_id: &str, session_id: &str, is_standalone: bool) -> bool {
+        if self.mode != "selected" {
+            return true;
+        }
+        if self.include_sessions.iter().any(|s| s == session_id) {
+            return true;
+        }
+        if is_standalone {
+            return self.include_standalone;
+        }
+        self.include_workspaces.iter().any(|w| w == workspace_id)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveAdapterEntry {
@@ -70,6 +116,7 @@ pub struct LoomEngine {
     pub rollback: RollbackVault,
     pub apply: ApplyCoordinator,
     active_adapters: BTreeMap<String, ActiveAdapterEntry>,
+    adapter_scopes: BTreeMap<String, AdapterSyncScope>,
     root_bindings: BTreeMap<String, RootBinding>,
     inspections: BTreeMap<String, InspectionPermit>,
     plans: BTreeMap<String, StoredPlan>,
@@ -94,6 +141,7 @@ impl LoomEngine {
             rollback,
             apply,
             active_adapters: BTreeMap::new(),
+            adapter_scopes: BTreeMap::new(),
             root_bindings: BTreeMap::new(),
             inspections: BTreeMap::new(),
             plans: BTreeMap::new(),
@@ -101,6 +149,7 @@ impl LoomEngine {
             applied_ops: BTreeMap::new(),
         };
         engine.load_persisted_adapters()?;
+        engine.load_persisted_scopes()?;
         engine.load_persisted_roots()?;
         Ok(engine)
     }
@@ -120,6 +169,27 @@ impl LoomEngine {
 
     pub fn active_adapters(&self) -> &BTreeMap<String, ActiveAdapterEntry> {
         &self.active_adapters
+    }
+
+    pub fn adapter_scopes(&self) -> &BTreeMap<String, AdapterSyncScope> {
+        &self.adapter_scopes
+    }
+
+    pub fn adapter_scope(&self, adapter_id: &str) -> Option<&AdapterSyncScope> {
+        self.adapter_scopes.get(adapter_id)
+    }
+
+    pub fn set_adapter_scope(&mut self, scope: AdapterSyncScope) -> Result<()> {
+        self.adapter_scopes.insert(scope.adapter_id.clone(), scope);
+        self.persist_scopes()?;
+        self.event_bus.publish(
+            LoomEventKind::ConfigChanged,
+            None,
+            None,
+            "adapter scope updated",
+            false,
+        );
+        Ok(())
     }
 
     pub fn pending_drafts(&self) -> Vec<PendingDraft> {
@@ -373,6 +443,9 @@ impl LoomEngine {
 
     pub fn remove_adapter(&mut self, adapter_id: &str) -> Result<bool> {
         let existed = self.active_adapters.remove(adapter_id).is_some();
+        if self.adapter_scopes.remove(adapter_id).is_some() {
+            let _ = self.persist_scopes();
+        }
         if existed {
             self.persist_adapters()?;
         }
@@ -394,6 +467,25 @@ impl LoomEngine {
         let path = self.data_dir.join("active-adapters.json");
         if path.exists() {
             self.active_adapters = serde_json::from_slice(&fs::read(path)?)?;
+        }
+        Ok(())
+    }
+
+    fn persist_scopes(&self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.adapter_scopes)?;
+        let path = self.data_dir.join("adapter-scopes.json");
+        let tmp = self
+            .data_dir
+            .join(format!(".scopes.tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn load_persisted_scopes(&mut self) -> Result<()> {
+        let path = self.data_dir.join("adapter-scopes.json");
+        if path.exists() {
+            self.adapter_scopes = serde_json::from_slice(&fs::read(path)?)?;
         }
         Ok(())
     }

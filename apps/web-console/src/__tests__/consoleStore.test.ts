@@ -19,6 +19,14 @@ describe("consoleStore flattened 4-nav state", () => {
     useConsoleStore.getState().openSourcesTab("projects");
     expect(useConsoleStore.getState().activeModule).toBe("sources");
     expect(useConsoleStore.getState().sourcesInitialTab).toBe("projects");
+    expect(useConsoleStore.getState().sourcesOpenWizard).toBe(false);
+
+    useConsoleStore.getState().openAddSessionWizard();
+    expect(useConsoleStore.getState().activeModule).toBe("sources");
+    expect(useConsoleStore.getState().sourcesInitialTab).toBe("agents");
+    expect(useConsoleStore.getState().sourcesOpenWizard).toBe(true);
+    useConsoleStore.getState().consumeSourcesOpenWizard();
+    expect(useConsoleStore.getState().sourcesOpenWizard).toBe(false);
 
     useConsoleStore.getState().openDevicesView("topology");
     expect(useConsoleStore.getState().activeModule).toBe("devices");

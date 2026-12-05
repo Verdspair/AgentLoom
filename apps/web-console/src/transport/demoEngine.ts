@@ -4,8 +4,11 @@ import {
 } from "../lib/yamlBridge";
 import type {
   AdapterSummary,
+  AdapterSyncScope,
   AdaptersResponse,
+  AppScopePreviewResponse,
   ConflictsResponse,
+  DiscoverLocalAppsResponse,
   DiscoverPeersResponse,
   DryRunResponse,
   EnvPrepareResponse,
@@ -560,7 +563,105 @@ export class DemoLoomEngine {
     };
   }
 
-  saveAdapter(configYaml: string, _agentDataDir?: string): SaveAdapterResponse {
+  discoverLocalApps(): DiscoverLocalAppsResponse {
+    return {
+      apps: [
+        {
+          appId: "demo-cli",
+          displayName: "CodeAgent-A",
+          dataDir: "/Users/alice/.demo-cli/sessions",
+          workspaceCount: 2,
+          sessionCount: 3,
+          standaloneCount: 1,
+          latestUpdatedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+          sampleWorkspaces: ["demo-app", "pinecone-docs"]
+        },
+        {
+          appId: "demo-ide",
+          displayName: "IdeAgent-B",
+          dataDir: "/Users/alice/.demo-ide/sessions",
+          workspaceCount: 1,
+          sessionCount: 2,
+          standaloneCount: 0,
+          latestUpdatedAt: new Date(Date.now() - 18 * 60_000).toISOString(),
+          sampleWorkspaces: ["demo-app"]
+        }
+      ]
+    };
+  }
+
+  previewAppScope(directoryPath: string): AppScopePreviewResponse {
+    const cleaned = directoryPath.trim() || "/Users/alice/.demo-cli/sessions";
+    const isIde = cleaned.toLowerCase().includes("ide");
+    return {
+      dataDir: cleaned,
+      suggestedAdapterId: isIde ? "demo-ide" : "demo-cli",
+      suggestedDisplayName: isIde ? "IdeAgent-B" : "CodeAgent-A",
+      suggestedYaml:
+        this.state.adapters.adapters[0]?.configYaml ??
+        "version: 1\nkind: Adapter\nid: demo-cli\nroots:\n  data-demo-cli: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: data-demo-cli\n    glob:\n      - '**'\n      - '*.jsonl'\n",
+      totalSessions: isIde ? 2 : 3,
+      workspaces: [
+        {
+          workspaceId: "demo-app",
+          workspaceName: "demo-app",
+          workspacePath: "/Users/alice/projects/demo-app",
+          sessionCount: isIde ? 2 : 1,
+          latestUpdatedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+          sessions: [
+            {
+              sessionId: "sess_demo_01",
+              title: "拆分 API 路由边界并补充单元测试",
+              workspaceId: "demo-app",
+              workspaceName: "demo-app",
+              isStandalone: false,
+              turnCount: 14,
+              updatedAt: new Date(Date.now() - 2 * 60_000).toISOString()
+            }
+          ]
+        }
+      ],
+      standaloneSessions: isIde
+        ? []
+        : [
+            {
+              sessionId: "sess_demo_standalone",
+              title: "排查局域网端口与防火墙策略",
+              workspaceId: "default-workspace",
+              workspaceName: "",
+              isStandalone: true,
+              turnCount: 6,
+              updatedAt: new Date(Date.now() - 9 * 60_000).toISOString()
+            }
+          ],
+      deniedCategories: ["platform_login"],
+      partial: false
+    };
+  }
+
+  updateAdapterScope(
+    adapterId: string,
+    scope: AdapterSyncScope
+  ): AdapterSyncScope & { adapterId: string } {
+    this.state.adapters.adapters = this.state.adapters.adapters.map((a) =>
+      a.id === adapterId
+        ? {
+            ...a,
+            displayName: scope.displayName?.trim() || a.displayName,
+            syncScope: scope
+          }
+        : a
+    );
+    this.emit("adapter.drafts", "ADAPTER_SCOPE_UPDATED");
+    return { adapterId, ...scope };
+  }
+
+  saveAdapter(
+    configYaml: string,
+    agentDataDir?: string,
+    displayName?: string,
+    syncScope?: AdapterSyncScope
+  ): SaveAdapterResponse {
     const check = validateAdapterYamlLocal(configYaml);
     if (!check.valid || !check.adapterId) {
       const firstMsg = check.issues[0]?.message ?? "Adapter 配置校验未通过";
@@ -572,14 +673,21 @@ export class DemoLoomEngine {
     const blocks = deriveBlocksFromYaml(configYaml);
     const summary: AdapterSummary = {
       id: adapterId,
-      displayName: adapterId,
+      displayName: displayName?.trim() || prev?.displayName || adapterId,
       revision,
       blocks: blocks.length > 0 ? blocks : ["TextLogBlock", "UhlHandoffBlock"],
       sourceCount: 1,
       state: "active",
       fingerprint: syntheticDigest(configYaml),
       updatedAt: new Date().toISOString(),
-      configYaml
+      configYaml,
+      dataDir: agentDataDir?.trim() || prev?.dataDir || null,
+      syncScope: syncScope ?? prev?.syncScope ?? {
+        mode: "all",
+        includeWorkspaces: [],
+        includeSessions: [],
+        includeStandalone: true
+      }
     };
     this.state.adapters.adapters = [
       summary,
