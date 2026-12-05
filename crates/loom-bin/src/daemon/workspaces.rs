@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -12,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::AppState;
-use crate::state_io::{current_platform_label, write_json_atomic};
+use crate::state_io::{current_platform_label, normalize_user_path, write_json_atomic};
 
 pub(super) async fn get_workspaces(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
@@ -63,7 +61,7 @@ pub(super) async fn put_workspace_mapping(
 ) -> Json<Value> {
     {
         let mut rt = state.runtime.lock().expect("runtime mutex");
-        let path = PathBuf::from(&body.physical_root);
+        let path = normalize_user_path(&body.physical_root);
         rt.engine.bind_root(
             &workspace_id,
             RootBinding {

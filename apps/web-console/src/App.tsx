@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { Suspense, lazy, useEffect } from "react";
+import { Component, Suspense, lazy, useEffect, type ErrorInfo, type ReactNode } from "react";
 import { AppShell } from "./components/AppShell";
 import { useDaemonLifecycle } from "./hooks/useLoomApi";
-import { useI18n } from "./lib/i18n";
+import { resolveLocale, useI18n } from "./lib/i18n";
 import { SessionsModule } from "./modules/SessionsModule";
 import { useConsoleStore } from "./store/consoleStore";
 
@@ -25,6 +25,53 @@ const queryClient = new QueryClient({
     }
   }
 });
+
+class ConsoleErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; detail: string }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, detail: "" };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, detail: error?.message ?? "" };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {}
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+    const pref = useConsoleStore.getState().localePreference;
+    const locale = resolveLocale(pref);
+    const isEn = locale === "en";
+    return (
+      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--loom-bg)] px-6 text-center text-[var(--loom-text)]">
+        <div className="text-base font-semibold">
+          {isEn ? "Something went wrong on this view" : "当前页面遇到异常"}
+        </div>
+        {this.state.detail && (
+          <div className="max-w-md rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3.5 py-2 font-mono text-xs text-[var(--loom-text-muted)]">
+            {this.state.detail}
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            this.setState({ hasError: false, detail: "" });
+            window.location.reload();
+          }}
+          className="cursor-pointer rounded-lg bg-[var(--loom-accent)] px-4 py-2 text-xs font-medium text-[var(--loom-accent-fg)]"
+        >
+          {isEn ? "Reload" : "重新加载"}
+        </button>
+      </div>
+    );
+  }
+}
 
 function ThemeSynchronizer() {
   const themePreference = useConsoleStore((s) => s.themePreference);
@@ -89,11 +136,13 @@ function ConsoleViewport() {
 
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <ThemeSynchronizer />
-      <LocaleSynchronizer />
-      <ConsoleViewport />
-    </QueryClientProvider>
+    <ConsoleErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <ThemeSynchronizer />
+        <LocaleSynchronizer />
+        <ConsoleViewport />
+      </QueryClientProvider>
+    </ConsoleErrorBoundary>
   );
 }
 

@@ -812,13 +812,13 @@ export function SessionsModule() {
                 )}
               </div>
 
-              {handoffData && handoffData.jsonPayload.highlights.length > 0 && (
+              {handoffData && (handoffData.jsonPayload?.highlights ?? []).length > 0 && (
                 <div>
                   <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sessions.highlights")}
                   </h3>
                   <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                    {handoffData.jsonPayload.highlights.map((item) => (
+                    {(handoffData.jsonPayload?.highlights ?? []).map((item) => (
                       <li key={item} className="flex items-start gap-2.5">
                         <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-border-strong)]" />
                         <span>{item}</span>
@@ -828,13 +828,13 @@ export function SessionsModule() {
                 </div>
               )}
 
-              {handoffData && handoffData.jsonPayload.openTasks.length > 0 && (
+              {handoffData && (handoffData.jsonPayload?.openTasks ?? []).length > 0 && (
                 <div>
                   <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sessions.openTasks")}
                   </h3>
                   <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                    {handoffData.jsonPayload.openTasks.map((task) => (
+                    {(handoffData.jsonPayload?.openTasks ?? []).map((task) => (
                       <li key={task} className="flex items-start gap-2.5">
                         <span className="mt-1.5 h-3.5 w-3.5 shrink-0 rounded border border-[var(--loom-border-strong)]" />
                         <span>{task}</span>

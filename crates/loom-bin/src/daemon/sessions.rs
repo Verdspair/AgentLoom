@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -12,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{AppState, measure_resources, resolve_primary_workspace};
-use crate::state_io::write_json_atomic;
+use crate::state_io::{normalize_user_path, write_json_atomic};
 
 pub(super) async fn get_overview(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
@@ -259,7 +257,7 @@ pub(super) async fn post_session_materialize(
 ) -> impl IntoResponse {
     let mut rt = state.runtime.lock().expect("runtime mutex");
     let target_dir = match body.target_dir.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => PathBuf::from(raw.trim()),
+        Some(raw) => normalize_user_path(&raw),
         None => {
             let (_, ws_dir) = resolve_primary_workspace(&rt);
             ws_dir

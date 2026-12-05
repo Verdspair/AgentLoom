@@ -262,7 +262,7 @@ export interface InspectFinding {
   capabilities: Array<"inspect" | "capture" | "uhl" | "stage" | "native">;
   signals: Array<{ code: string; count?: number }>;
   fingerprint?: string;
-  safeSelectors: string[];
+  safeSelectors?: string[] | null;
   recommendedBlock: OrthogonalBlockId;
 }
 

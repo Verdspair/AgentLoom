@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
@@ -6,8 +6,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::Utc;
 use loom_adapter::{
-    ApplyRequest, Candidate, PolicyCaps, RootBinding, RootKind, ScanLimits, Scope,
-    parse_adapter_yaml,
+    ApplyRequest, Candidate, Finding, FindingKind, PolicyCaps, RootBinding, RootKind, ScanLimits,
+    Scope, SignalCode, inspect_directory, parse_adapter_yaml,
 };
 use loom_core::engine::DryRunLayerOptions;
 use loom_core::uhl::format_utc_millis;
@@ -16,6 +16,98 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::AppState;
+use crate::state_io::normalize_user_path;
+
+fn derive_slug_from_dir(dir: &Path) -> String {
+    let raw = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("custom-agent")
+        .trim_start_matches('.');
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_lowercase() {
+        format!(
+            "tool-{}",
+            if trimmed.is_empty() {
+                "custom"
+            } else {
+                &trimmed
+            }
+        )
+    } else {
+        trimmed
+    }
+}
+
+fn describe_finding_selectors(finding: &Finding) -> Vec<String> {
+    if let Some(ref existing) = finding.safe_selectors
+        && !existing.is_empty()
+    {
+        return existing.clone();
+    }
+    let mut items = Vec::new();
+    for sig in &finding.signals {
+        let label = match (sig.code, sig.count) {
+            (SignalCode::CompleteRecords, Some(n)) => format!("textLog · {n} records sampled"),
+            (SignalCode::CompleteRecords, None) => "textLog".to_string(),
+            (SignalCode::OrdinaryTable, Some(n)) => format!("sqlite · {n} tables"),
+            (SignalCode::OrdinaryTable, None) => "sqlite".to_string(),
+            (SignalCode::SafeColumns, Some(n)) => format!("{n} safe columns"),
+            (SignalCode::SafeColumns, None) => "safe columns".to_string(),
+            (SignalCode::LocalWorktree, _) => "local git worktree".to_string(),
+            (SignalCode::ReadLimited, _) => "partial scan (size/time limit)".to_string(),
+            (SignalCode::FormatUnknown, _) => "unrecognized format".to_string(),
+        };
+        items.push(label);
+    }
+    if items.is_empty() {
+        items.push(match finding.kind {
+            FindingKind::TextLog => "textLog".to_string(),
+            FindingKind::SqliteSlice => "sqliteSlice".to_string(),
+            FindingKind::WorkspaceAssets => "workspaceAssets".to_string(),
+            FindingKind::Unknown => "unknown".to_string(),
+        });
+    }
+    items
+}
+
+fn build_suggested_yaml(dir: &Path, findings: &[Finding]) -> String {
+    let adapter_id = derive_slug_from_dir(dir);
+    let root_id = format!("data-{adapter_id}");
+    let root_id = if root_id.len() > 64 {
+        root_id[..64].trim_end_matches('-').to_string()
+    } else {
+        root_id
+    };
+    let has_text = findings.iter().any(|f| f.kind == FindingKind::TextLog);
+    let has_workspace = findings
+        .iter()
+        .any(|f| f.kind == FindingKind::WorkspaceAssets);
+    if has_text || !has_workspace {
+        format!(
+            "version: 1\nkind: Adapter\nid: {adapter_id}\nroots:\n  {root_id}: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: {root_id}\n    glob:\n      - '**'\n      - '*.jsonl'\noptions:\n  retain:\n    rollbackSnapshots: 10\n  handoffEnabled: true\n"
+        )
+    } else {
+        format!(
+            "version: 1\nkind: Adapter\nid: {adapter_id}\nroots:\n  {root_id}: workspace\nsources:\n  workspace-files:\n    kind: workspaceAssets\n    rootId: {root_id}\n    base:\n      rootId: {root_id}\n      segments: []\n    include:\n      - '**'\n      - '*.md'\noptions:\n  retain:\n    rollbackSnapshots: 10\n  handoffEnabled: true\n"
+        )
+    }
+}
 
 pub(super) async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
@@ -65,14 +157,32 @@ pub(super) async fn post_adapters_save(
     Json(body): Json<SaveAdapterPayload>,
 ) -> impl IntoResponse {
     let mut rt = state.runtime.lock().expect("runtime mutex");
-    if let Some(dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
-        rt.engine.bind_root(
-            "agentdata",
-            RootBinding {
-                kind: RootKind::AgentData,
-                local_directory: PathBuf::from(dir),
-            },
-        );
+    if let Some(raw_dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
+        let dir = normalize_user_path(&raw_dir);
+        let mut bound_any = false;
+        if let Ok(parsed) = parse_adapter_yaml(&body.config_yaml) {
+            for (root_id, root_kind) in &parsed.document.roots {
+                if *root_kind == RootKind::AgentData || *root_kind == RootKind::Workspace {
+                    rt.engine.bind_root(
+                        root_id.clone(),
+                        RootBinding {
+                            kind: *root_kind,
+                            local_directory: dir.clone(),
+                        },
+                    );
+                    bound_any = true;
+                }
+            }
+        }
+        if !bound_any {
+            rt.engine.bind_root(
+                "agentdata",
+                RootBinding {
+                    kind: RootKind::AgentData,
+                    local_directory: dir,
+                },
+            );
+        }
     }
     match rt.engine.activate_adapter_yaml(&body.config_yaml) {
         Ok(entry) => (
@@ -103,39 +213,65 @@ pub(super) async fn post_adapters_inspect(
     State(state): State<AppState>,
     Json(body): Json<InspectPayload>,
 ) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    let dev_id = rt.profile.device_id.clone();
-    let dir = PathBuf::from(&body.directory_path);
-    rt.engine.bind_root(
-        "agentdata",
-        RootBinding {
-            kind: RootKind::AgentData,
-            local_directory: dir.clone(),
-        },
-    );
-    let env = rt.engine.inspect_dir(
-        &dir,
-        Scope {
-            workspace_id: "default-workspace".into(),
-            device_id: dev_id,
-        },
-        &ScanLimits::default(),
-    );
-    let Some(res) = env.result else {
+    let raw_trimmed = body.directory_path.trim();
+    if raw_trimmed.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "inspection failed", "issues": env.issues})),
+            Json(json!({"error": "directory path cannot be empty", "issues": []})),
         );
+    }
+    let dir = normalize_user_path(raw_trimmed);
+    let scan_dir = dir.clone();
+    let inspect_outcome =
+        tokio::task::spawn_blocking(move || inspect_directory(&scan_dir, &ScanLimits::default()))
+            .await;
+
+    let res = match inspect_outcome {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": err.to_string(),
+                    "issues": [err.issue()]
+                })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("inspection task failed: {err}"), "issues": []})),
+            );
+        }
     };
+
+    let suggested_yaml = build_suggested_yaml(&dir, &res.findings);
+    let derived_root_id = format!("data-{}", derive_slug_from_dir(&dir));
+    let derived_root_id = if derived_root_id.len() > 64 {
+        derived_root_id[..64].trim_end_matches('-').to_string()
+    } else {
+        derived_root_id
+    };
+    {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        rt.engine.bind_root(
+            derived_root_id,
+            RootBinding {
+                kind: RootKind::AgentData,
+                local_directory: dir,
+            },
+        );
+    }
+
     let findings: Vec<Value> = res
         .findings
         .iter()
         .map(|f| {
-            let rec_block = match format!("{:?}", f.kind).as_str() {
-                "SqliteSlice" => "SqliteSliceBlock",
-                "WorkspaceAssets" => "WorkspaceAssetBlock",
-                "TextLog" => "TextLogBlock",
-                _ => "UhlHandoffBlock",
+            let rec_block = match f.kind {
+                FindingKind::SqliteSlice => "SqliteSliceBlock",
+                FindingKind::WorkspaceAssets => "WorkspaceAssetBlock",
+                FindingKind::TextLog => "TextLogBlock",
+                FindingKind::Unknown => "UhlHandoffBlock",
             };
             json!({
                 "findingId": f.finding_id,
@@ -144,7 +280,7 @@ pub(super) async fn post_adapters_inspect(
                 "capabilities": f.capabilities,
                 "signals": f.signals,
                 "fingerprint": f.fingerprint,
-                "safeSelectors": f.safe_selectors,
+                "safeSelectors": describe_finding_selectors(f),
                 "recommendedBlock": rec_block
             })
         })
@@ -160,7 +296,6 @@ pub(super) async fn post_adapters_inspect(
             })
         })
         .collect();
-    let suggested_yaml = "version: 1\nkind: Adapter\nid: custom-agent\nroots:\n  agentdata: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agentdata\n    glob: ['*.jsonl']\n";
     (
         StatusCode::OK,
         Json(json!({

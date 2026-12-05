@@ -41,7 +41,7 @@ import {
 } from "../hooks/useLoomApi";
 import { detectClientRuntime } from "../lib/clientEnv";
 import { formatBytes, formatRelativeIso } from "../lib/format";
-import { localizeSyncScope, useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
+import { localizeDaemonMessage, localizeSyncScope, useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
 import { getAgentSetupPrompt } from "../lib/prompts";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { DEFAULT_MANUAL_ADAPTER_YAML, SAMPLE_EXTERNAL_RECIPE_YAML } from "../lib/prompts";
@@ -211,17 +211,25 @@ export function SourcesModule() {
   };
 
   const handleRunInspect = async () => {
+    const trimmed = inspectPath.trim();
+    if (!trimmed) {
+      pushToast({
+        tone: "warn",
+        title: locale === "en" ? "Select or enter a folder first" : "请先选择或输入目录路径"
+      });
+      return;
+    }
     try {
-      const res = await inspectMutation.mutateAsync(inspectPath.trim());
+      const res = await inspectMutation.mutateAsync(trimmed);
       setInspectResult(res);
-      setSelectedFindings(res.findings.map((f) => f.findingId));
+      setSelectedFindings((res.findings ?? []).map((f) => f.findingId));
     } catch (err) {
       pushToast({
         tone: "danger",
         title: locale === "en" ? "Scan failed" : "扫描失败",
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "en"
               ? "Verify the directory path is valid"
               : "请确认目录路径有效"
@@ -670,6 +678,12 @@ export function SourcesModule() {
                     type="text"
                     value={inspectPath}
                     onChange={(e) => setInspectPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !inspectMutation.isPending) {
+                        e.preventDefault();
+                        void handleRunInspect();
+                      }
+                    }}
                     placeholder={t("sources.inspectPlaceholder")}
                     className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
                   />
@@ -703,46 +717,59 @@ export function SourcesModule() {
 
                 {inspectResult && (
                   <div className="space-y-4">
-                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
-                      {inspectResult.findings.map((finding) => {
-                        const checked = selectedFindings.includes(finding.findingId);
-                        return (
-                          <label
-                            key={finding.findingId}
-                            className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--loom-surface-subtle)]/60"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                if (e.target.checked) {
-                                  setSelectedFindings([...selectedFindings, finding.findingId]);
-                                } else {
-                                  setSelectedFindings(
-                                    selectedFindings.filter((id) => id !== finding.findingId)
-                                  );
-                                }
-                              }}
-                              className="mt-1 accent-[var(--loom-accent)]"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[13.5px] font-medium text-[var(--loom-text)]">
-                                {findingKindLabel(finding.kind, locale)}
-                              </div>
-                              <div className="mt-1 space-y-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
-                                {finding.safeSelectors.map((sel) => (
-                                  <div key={sel} className="truncate">
-                                    {sel}
+                    {(inspectResult.findings ?? []).length === 0 ? (
+                      <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 px-4 py-4 text-[13px] text-[var(--loom-text-secondary)]">
+                        {locale === "en"
+                          ? "No recognizable session logs or databases were found in this folder. Try picking a more specific subfolder, or switch to Let AI Configure."
+                          : "暂未在该目录发现可识别的会话日志或数据库文件，可尝试选择更具体的子目录，或改用「让 AI 帮配」。"}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                        {(inspectResult.findings ?? []).map((finding) => {
+                          const checked = selectedFindings.includes(finding.findingId);
+                          const selectors = Array.isArray(finding.safeSelectors)
+                            ? finding.safeSelectors
+                            : [];
+                          return (
+                            <label
+                              key={finding.findingId}
+                              className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--loom-surface-subtle)]/60"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedFindings([...selectedFindings, finding.findingId]);
+                                  } else {
+                                    setSelectedFindings(
+                                      selectedFindings.filter((id) => id !== finding.findingId)
+                                    );
+                                  }
+                                }}
+                                className="mt-1 accent-[var(--loom-accent)]"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[13.5px] font-medium text-[var(--loom-text)]">
+                                  {findingKindLabel(finding.kind, locale)}
+                                </div>
+                                {selectors.length > 0 && (
+                                  <div className="mt-1 space-y-0.5 font-mono text-xs text-[var(--loom-text-muted)]">
+                                    {selectors.map((sel) => (
+                                      <div key={sel} className="truncate">
+                                        {sel}
+                                      </div>
+                                    ))}
                                   </div>
-                                ))}
+                                )}
                               </div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                    {inspectResult.deniedCategories.length > 0 && (
+                    {(inspectResult.deniedCategories ?? []).length > 0 && (
                       <div className="flex items-center gap-1.5 text-xs text-[var(--loom-text-muted)]">
                         <span>
                           {locale === "en"

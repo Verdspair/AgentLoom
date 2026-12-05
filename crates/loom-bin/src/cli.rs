@@ -15,7 +15,11 @@ use loom_net::diagnostics::diagnose_peer;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::state_io::normalize_user_path;
+
 pub fn run_inspect(dir: &Path, data_dir: Option<&Path>) -> i32 {
+    let normalized_dir = normalize_user_path(&dir.to_string_lossy());
+    let dir = normalized_dir.as_path();
     let env = if let Some(state_dir) = data_dir {
         match LoomEngine::open(state_dir) {
             Ok(mut engine) => engine.inspect_dir(
@@ -239,7 +243,7 @@ pub fn run_sync_materialize(
         &mut engine,
         MaterializeRequest {
             session_id: session_id.to_string(),
-            target_dir: target_dir.to_path_buf(),
+            target_dir: normalize_user_path(&target_dir.to_string_lossy()),
             filename: filename.map(ToString::to_string),
             path_rewrites: rewrites,
             barrier: WriteBarrierStatus::VerifiedStopped,

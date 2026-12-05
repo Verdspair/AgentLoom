@@ -320,7 +320,7 @@ fn open_without_links(path: &Path) -> std::io::Result<File> {
 #[cfg(windows)]
 fn open_without_links(path: &Path) -> std::io::Result<File> {
     use std::ffi::{OsString, c_void};
-    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
 
     #[repr(C)]
     #[derive(Default)]
@@ -372,14 +372,14 @@ fn open_without_links(path: &Path) -> std::io::Result<File> {
     {
         return Err(denied());
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0x00200000)
-        .open(path)?;
+    let file = fs::OpenOptions::new().read(true).open(path)?;
     let handle = file.as_raw_handle();
     let mut file_info = FileInfo::default();
     let info_ok = unsafe { file_information(handle, &mut file_info) };
-    if info_ok == 0 || file_info.links != 1 || file_info.attributes & 0x400 != 0 {
+    if info_ok == 0
+        || file_info.links != 1
+        || file.metadata().map(|m| m.is_symlink()).unwrap_or(true)
+    {
         return Err(denied());
     }
     let mut actual = vec![0_u16; 32768];

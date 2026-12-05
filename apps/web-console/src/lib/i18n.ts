@@ -715,6 +715,27 @@ export function localizeDaemonMessage(raw: string, locale: ResolvedLocale): stri
     if (lower.includes("invalid url") || lower.includes("invalid peer url")) {
       return "设备地址格式不正确，例如 http://192.0.2.10:18790";
     }
+    if (lower.includes("directory path cannot be empty")) {
+      return "请先选择或输入目录路径";
+    }
+    if (lower.includes("root is not accessible")) {
+      return "无法访问该目录，请检查路径是否存在或当前账户是否有读取权限";
+    }
+    if (lower.includes("root is not an ordinary directory")) {
+      return "所选路径不是普通文件夹（例如选中了文件或符号链接），请选择真实数据目录";
+    }
+    if (lower.includes("sensitive-name rule")) {
+      return "该目录名称命中敏感凭据保护规则，为保护隐私已自动跳过";
+    }
+    if (lower.includes("root changed during resolution")) {
+      return "目录在解析过程中发生变化，请重试";
+    }
+    if (lower.includes("time limit")) {
+      return "扫描超时，建议选择更具体的子目录";
+    }
+    if (lower.includes("inspection failed")) {
+      return "目录扫描失败，请确认路径存在且可读";
+    }
     return trimmed;
   }
 

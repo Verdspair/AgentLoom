@@ -109,16 +109,7 @@ impl<'de> Deserialize<'de> for FilePathRef {
 }
 
 pub(crate) fn reparse_or_symlink(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & REPARSE_POINT != 0 || metadata.is_symlink()
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.is_symlink()
-    }
+    metadata.is_symlink()
 }
 
 pub(crate) fn local_component_allowed(segment: &str) -> bool {

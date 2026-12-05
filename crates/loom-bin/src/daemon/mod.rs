@@ -1233,4 +1233,122 @@ mod tests {
         sa.abort();
         sb.abort();
     }
+
+    #[tokio::test]
+    async fn inspect_handles_quoted_paths_non_null_selectors_and_distinct_adapter_roots() {
+        let dir_daemon = tempfile::tempdir().unwrap();
+        let dir_tool_a = tempfile::tempdir().unwrap();
+        let dir_tool_b = tempfile::tempdir().unwrap();
+        let sub_a = dir_tool_a.path().join(".alpha-tool");
+        let sub_b = dir_tool_b.path().join(".beta-tool");
+        std::fs::create_dir_all(sub_a.join("sessions")).unwrap();
+        std::fs::create_dir_all(sub_b.join("sessions")).unwrap();
+        std::fs::write(
+            sub_a.join("sessions/s1.jsonl"),
+            "{\"record_id\":\"r1\",\"session_id\":\"s1\",\"role\":\"user\",\"message\":{\"text\":\"hello a\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sub_b.join("sessions/s2.jsonl"),
+            "{\"record_id\":\"r2\",\"session_id\":\"s2\",\"role\":\"user\",\"message\":{\"text\":\"hello b\"}}\n",
+        )
+        .unwrap();
+
+        let state = AppState::open(&DaemonConfig {
+            data_dir: dir_daemon.path().to_path_buf(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "inspect-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone(), false, None);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let quoted = format!("\"{}\"", sub_a.display());
+        let resp = client
+            .post(format!("{base}/api/v1/adapters/inspect"))
+            .json(&json!({"directoryPath": quoted}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let payload: Value = resp.json().await.unwrap();
+        let findings = payload["findings"].as_array().unwrap();
+        assert!(!findings.is_empty());
+        for finding in findings {
+            assert!(finding["safeSelectors"].is_array());
+            assert!(!finding["safeSelectors"].as_array().unwrap().is_empty());
+        }
+        let yaml_a = payload["suggestedYaml"].as_str().unwrap().to_string();
+        assert!(yaml_a.contains("id: alpha-tool"));
+        assert!(yaml_a.contains("data-alpha-tool: agentData"));
+
+        let save_a = client
+            .post(format!("{base}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml_a,
+                "agentDataDir": quoted
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_a.status(), reqwest::StatusCode::OK);
+
+        let resp_b = client
+            .post(format!("{base}/api/v1/adapters/inspect"))
+            .json(&json!({"directoryPath": sub_b.to_string_lossy()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), reqwest::StatusCode::OK);
+        let payload_b: Value = resp_b.json().await.unwrap();
+        let yaml_b = payload_b["suggestedYaml"].as_str().unwrap().to_string();
+        let save_b = client
+            .post(format!("{base}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml_b,
+                "agentDataDir": sub_b.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_b.status(), reqwest::StatusCode::OK);
+
+        let bad_resp = client
+            .post(format!("{base}/api/v1/adapters/inspect"))
+            .json(&json!({"directoryPath": ""}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_payload: Value = bad_resp.json().await.unwrap();
+        assert_eq!(bad_payload["error"], "directory path cannot be empty");
+
+        let rt = state.runtime.lock().unwrap();
+        assert_eq!(
+            rt.engine
+                .root_binding("data-alpha-tool")
+                .unwrap()
+                .local_directory,
+            sub_a
+        );
+        assert_eq!(
+            rt.engine
+                .root_binding("data-beta-tool")
+                .unwrap()
+                .local_directory,
+            sub_b
+        );
+        server.abort();
+    }
 }
