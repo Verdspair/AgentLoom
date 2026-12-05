@@ -559,7 +559,9 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
         }
     }
 
-    let mut container_roots = vec![home.join(".local").join("share"), home.join(".config")];
+    let mut container_roots = Vec::new();
+    container_roots.push(home.join(".local").join("share"));
+    container_roots.push(home.join(".config"));
     #[cfg(target_os = "macos")]
     {
         container_roots.push(home.join("Library").join("Application Support"));
