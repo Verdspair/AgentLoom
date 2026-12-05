@@ -525,7 +525,7 @@ export function SettingsModule() {
                           <span>·</span>
                           <span>{formatBytes(snap.sizeBytes)}</span>
                           <span>·</span>
-                          <span>{formatRelativeIso(snap.createdAt)}</span>
+                          <span>{formatRelativeIso(snap.createdAt, locale)}</span>
                         </div>
                       </div>
 

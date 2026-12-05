@@ -101,13 +101,13 @@ export class LoomTransport {
     const explicitDemo = Boolean(options.forceDemo) || this.detectDemoQueryParam();
     if (explicitDemo) {
       this.mode = "demo-offline";
-      this.modeDetail = "本地演示模式";
+      this.modeDetail = "demo-offline";
     } else if (this.detectTauriRuntime()) {
       this.mode = "tauri-ipc";
-      this.modeDetail = "Tauri 2 原生 IPC 通道";
+      this.modeDetail = "tauri-ipc";
     } else {
       this.mode = "daemon-http";
-      this.modeDetail = "尝试连接本机 loom daemon";
+      this.modeDetail = "daemon-http";
     }
   }
 
@@ -178,7 +178,7 @@ export class LoomTransport {
           method: "GET",
           path: DAEMON_API_PATHS.health
         });
-        this.updateMode("tauri-ipc", `已连接本机 loom daemon (${res.daemonVersion}) · Tauri IPC`);
+        this.updateMode("tauri-ipc", `tauri-ipc (${res.daemonVersion})`);
         return res;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
@@ -189,7 +189,7 @@ export class LoomTransport {
 
     try {
       const res = await this.rawHttpRequest<HealthResponse>("GET", DAEMON_API_PATHS.health, undefined, 3000);
-      this.updateMode("daemon-http", `已连接本机 loom daemon (${res.daemonVersion})`);
+      this.updateMode("daemon-http", `daemon-http (${res.daemonVersion})`);
       return res;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -202,7 +202,7 @@ export class LoomTransport {
     const targetMode = this.preferredLiveMode();
     this.updateMode(
       targetMode,
-      targetMode === "tauri-ipc" ? "正在重新连接 Tauri IPC" : "正在重新连接本机 loom daemon"
+      targetMode
     );
     return this.probeDaemon();
   }
@@ -238,14 +238,14 @@ export class LoomTransport {
         if (contentType.includes("application/json")) {
           const payload = (await response.json().catch(() => null)) as { error?: string } | null;
           throw new DaemonRequestError(
-            payload?.error || `Daemon 请求失败 (${response.status})`,
+            payload?.error || `Service request failed (${response.status})`,
             response.status
           );
         }
-        throw new Error(`Daemon 请求失败 (${response.status})`);
+        throw new Error(`Service request failed (${response.status})`);
       }
       if (!contentType.includes("application/json")) {
-        throw new Error("非 JSON 响应，目标服务不是有效的 loom daemon");
+        throw new Error("Target did not return a valid AgentLoom JSON response");
       }
       return (await response.json()) as T;
     } finally {
@@ -274,7 +274,7 @@ export class LoomTransport {
           body
         });
         if (this.mode !== "tauri-ipc") {
-          this.updateMode("tauri-ipc", "Tauri 2 原生 IPC 通道");
+          this.updateMode("tauri-ipc", "tauri-ipc");
         }
         return result;
       } catch (err) {
@@ -282,12 +282,12 @@ export class LoomTransport {
         const httpMatch = /^DAEMON_HTTP:(\d+):(.*)$/.exec(message);
         if (httpMatch) {
           const status = Number(httpMatch[1]);
-          const detail = httpMatch[2] || `请求失败 (${status})`;
+          const detail = httpMatch[2] || `Request failed (${status})`;
           throw new DaemonRequestError(detail, status);
         }
         const unreachableMatch = /^DAEMON_UNREACHABLE:(.*)$/.exec(message);
         if (unreachableMatch) {
-          const detail = unreachableMatch[1] || "本机服务暂不可达";
+          const detail = unreachableMatch[1] || "Local service unreachable";
           if (path === DAEMON_API_PATHS.health) {
             this.updateMode("disconnected", detail);
           }
@@ -300,7 +300,7 @@ export class LoomTransport {
     try {
       const result = await this.rawHttpRequest<T>(method, path, body);
       if (this.mode !== "daemon-http") {
-        this.updateMode("daemon-http", "已连接本机 loom daemon");
+        this.updateMode("daemon-http", "daemon-http");
       }
       return result;
     } catch (err) {

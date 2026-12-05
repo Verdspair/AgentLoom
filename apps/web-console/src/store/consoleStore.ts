@@ -66,7 +66,7 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   resolvedDark: false,
   globalQuery: "",
   connectionMode: "daemon-http",
-  connectionDetail: "正在连接本机服务",
+  connectionDetail: "",
   recentEvents: [],
   toasts: [],
   selectedConflictId: null,

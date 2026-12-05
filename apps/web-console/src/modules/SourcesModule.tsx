@@ -41,7 +41,8 @@ import {
 } from "../hooks/useLoomApi";
 import { detectClientRuntime } from "../lib/clientEnv";
 import { formatBytes, formatRelativeIso } from "../lib/format";
-import { useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
+import { localizeSyncScope, useI18n, type MessageKey, type ResolvedLocale } from "../lib/i18n";
+import { getAgentSetupPrompt } from "../lib/prompts";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { DEFAULT_MANUAL_ADAPTER_YAML, SAMPLE_EXTERNAL_RECIPE_YAML } from "../lib/prompts";
 import {
@@ -117,27 +118,7 @@ function envStatusMeta(
 }
 
 function formatRelativeTime(iso: string, locale: ResolvedLocale): string {
-  if (locale === "zh-CN") {
-    return formatRelativeIso(iso);
-  }
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) {
-    return iso;
-  }
-  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
-  if (diffSec < 60) {
-    return `${diffSec}s ago`;
-  }
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) {
-    return `${diffMin}m ago`;
-  }
-  const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24) {
-    return `${diffHours}h ago`;
-  }
-  const diffDays = Math.floor(diffHours / 24);
-  return `${diffDays}d ago`;
+  return formatRelativeIso(iso, locale);
 }
 
 export function SourcesModule() {
@@ -200,24 +181,13 @@ export function SourcesModule() {
   const workspaces = workspacesData?.workspaces ?? [];
   const globalAssets = workspacesData?.globalAssets ?? [];
 
-  const aiCollabPrompt =
-    locale === "en"
-      ? [
-          "Please configure an AgentLoom adapter (YAML) for my local AI tool data directory.",
-          "Run `loom inspect <dir>` (or use `loom mcp`) to inspect the directory structure and fields first. Keep only session logs or chat tables, and skip credentials, cookies, tokens, and active -wal/-shm files.",
-          "Apply it with `loom adapter apply`, or output the ready-to-use YAML so I can paste and save it in AgentLoom."
-        ].join("\n")
-      : [
-          "请帮我为本机 AI 工具数据目录生成并配置 AgentLoom 同步规则（YAML）。",
-          "先执行 `loom inspect <目录>`（或通过 `loom mcp`）查看目录结构与字段，只保留会话日志或聊天表，跳过登录凭据、Cookie、Token 及活跃的 -wal/-shm 文件。",
-          "完成后可直接通过 `loom adapter apply` 应用，或直接输出可用 YAML，我会在 AgentLoom 中粘贴保存。"
-        ].join("\n");
+  const aiCollabPrompt = getAgentSetupPrompt(locale);
 
   const handleYamlEdit = (nextYaml: string) => {
     setEditorYaml(nextYaml);
     setValidateRes(null);
     setEditorDryRun(null);
-    const extracted = extractFormFromYaml(nextYaml);
+    const extracted = extractFormFromYaml(nextYaml, locale);
     setYamlParseWarning(extracted.parseError);
     if (!extracted.parseError) {
       setFormState(extracted.model);
@@ -1570,8 +1540,8 @@ export function SourcesModule() {
                           </div>
                           <div className="text-xs text-[var(--loom-text-muted)]">
                             {locale === "en"
-                              ? `${pack.itemCount} item(s) · ${pack.syncScope}`
-                              : `${pack.itemCount} 项 · ${pack.syncScope}`}
+                              ? `${pack.itemCount} item(s) · ${localizeSyncScope(pack.syncScope, locale)}`
+                              : `${pack.itemCount} 项 · ${localizeSyncScope(pack.syncScope, locale)}`}
                           </div>
                         </div>
                       ))}

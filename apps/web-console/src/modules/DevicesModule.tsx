@@ -33,7 +33,7 @@ import {
   useSyncNowMutation
 } from "../hooks/useLoomApi";
 import { detectClientRuntime } from "../lib/clientEnv";
-import { useI18n } from "../lib/i18n";
+import { localizeDaemonMessage, localizeDiagnosticStep, useI18n } from "../lib/i18n";
 import { TERMUX_START_DAEMON_COMMAND } from "../lib/prompts";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
@@ -81,6 +81,7 @@ function DiagnosticStepsInline({
   hideLabel: string;
   onHide: () => void;
 }) {
+  const { locale } = useI18n();
   return (
     <div className="space-y-3 border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 px-4 py-3.5">
       <div className="flex items-center justify-between gap-2">
@@ -96,7 +97,8 @@ function DiagnosticStepsInline({
         <p className="text-xs text-[var(--loom-text-muted)]">{emptyLabel}</p>
       ) : (
         <div className="space-y-2.5">
-          {steps.map((step) => {
+          {steps.map((rawStep) => {
+            const step = localizeDiagnosticStep(rawStep, locale);
             const isOk = step.status === "ok";
             return (
               <div key={`${step.step}-${step.layerName}`} className="space-y-1">
@@ -221,7 +223,7 @@ export function DevicesModule() {
         title: t("sessions.connectFailed"),
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请检查地址格式"
               : "Check the address format"
@@ -299,7 +301,7 @@ export function DevicesModule() {
         title: locale === "zh-CN" ? "检测失败" : "Check failed",
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请检查地址格式"
               : "Check the address format"
@@ -329,7 +331,7 @@ export function DevicesModule() {
         title: locale === "zh-CN" ? "检测失败" : "Check failed",
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请检查地址格式"
               : "Check the address format"

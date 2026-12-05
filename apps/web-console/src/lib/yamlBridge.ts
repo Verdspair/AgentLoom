@@ -89,7 +89,12 @@ function asStringArray(value: unknown): string[] {
   return value.filter((item): item is string => typeof item === "string");
 }
 
-export function extractFormFromYaml(yamlText: string): {
+export type BridgeLocale = "zh-CN" | "en";
+
+export function extractFormFromYaml(
+  yamlText: string,
+  locale: BridgeLocale = "zh-CN"
+): {
   model: AdapterFormModel;
   parseError: string | null;
 } {
@@ -98,14 +103,14 @@ export function extractFormFromYaml(yamlText: string): {
   if (doc.errors.length > 0) {
     return {
       model: fallback,
-      parseError: doc.errors[0]?.message ?? "YAML 语法解析失败"
+      parseError: doc.errors[0]?.message ?? (locale === "en" ? "YAML syntax error" : "YAML 语法解析失败")
     };
   }
   const raw = doc.toJSON();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return {
       model: fallback,
-      parseError: "顶层文档必须是 YAML 对象"
+      parseError: locale === "en" ? "Top-level document must be a YAML object" : "顶层文档必须是 YAML 对象"
     };
   }
   const obj = raw as Record<string, unknown>;
@@ -370,7 +375,10 @@ export function deriveBlocksFromYaml(yamlText: string): OrthogonalBlockId[] {
   return Array.from(blocks);
 }
 
-export function validateAdapterYamlLocal(yamlText: string): {
+export function validateAdapterYamlLocal(
+  yamlText: string,
+  locale: BridgeLocale = "zh-CN"
+): {
   valid: boolean;
   adapterId: string | null;
   issues: AdapterIssue[];
@@ -380,7 +388,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
     return {
       valid: false,
       adapterId: null,
-      issues: [{ code: "BAD_INPUT", severity: "error", message: "Adapter YAML 不能为空" }]
+      issues: [{ code: "BAD_INPUT", severity: "error", message: locale === "en" ? "Adapter YAML cannot be empty" : "配置内容不能为空" }]
     };
   }
 
@@ -390,7 +398,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       issues.push({
         code: "UNSUPPORTED_FORMAT",
         severity: "error",
-        message: `YAML 解析失败：${err.message}`
+        message: locale === "en" ? `YAML parse error: ${err.message}` : `YAML 解析失败：${err.message}`
       });
     }
     return { valid: false, adapterId: null, issues };
@@ -401,7 +409,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
     return {
       valid: false,
       adapterId: null,
-      issues: [{ code: "SCHEMA", severity: "error", message: "顶层节点必须为映射对象" }]
+      issues: [{ code: "SCHEMA", severity: "error", message: locale === "en" ? "Top-level document must be a YAML mapping" : "顶层节点必须为映射对象" }]
     };
   }
 
@@ -413,7 +421,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
         code: "SCHEMA",
         severity: "error",
         pointer: `/${key}`,
-        message: `未知顶层字段 "${key}"，Adapter YAML v1 拒绝未知字段`
+        message: locale === "en" ? `Unknown top-level field "${key}"` : `未知顶层字段「${key}」`
       });
     }
   }
@@ -423,7 +431,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       code: "UNSUPPORTED_VERSION",
       severity: "error",
       pointer: "/version",
-      message: "version 必须固定为整数 1"
+      message: locale === "en" ? "version must be integer 1" : "version 必须固定为整数 1"
     });
   }
 
@@ -432,7 +440,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       code: "SCHEMA",
       severity: "error",
       pointer: "/kind",
-      message: 'kind 必须为 "Adapter"'
+      message: locale === "en" ? 'kind must be "Adapter"' : 'kind 必须为 "Adapter"'
     });
   }
 
@@ -442,7 +450,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       code: "SCHEMA",
       severity: "error",
       pointer: "/id",
-      message: "id 必须匹配 slug 规范（小写字母开头，仅含小写字母、数字与连字符）"
+      message: locale === "en" ? "id must be a lowercase slug (letters, digits, hyphens)" : "名称标识必须以小写字母开头，仅含小写字母、数字和连字符"
     });
   }
 
@@ -456,7 +464,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       code: "SCHEMA",
       severity: "error",
       pointer: "/roots",
-      message: "roots 至少需要声明一个逻辑根"
+      message: locale === "en" ? "roots must declare at least one logical root" : "roots 至少需要声明一个根目录"
     });
   } else {
     for (const [rootId, role] of Object.entries(roots)) {
@@ -465,7 +473,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           code: "SCHEMA",
           severity: "error",
           pointer: `/roots/${rootId}`,
-          message: `逻辑根 ID "${rootId}" 不符合 slug 规范`
+          message: locale === "en" ? `Logical root ID "${rootId}" is not a valid slug` : `根目录标识「${rootId}」不符合命名规范`
         });
       }
       if (role !== "agentData" && role !== "workspace" && role !== "globalAssets") {
@@ -473,7 +481,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           code: "SCHEMA",
           severity: "error",
           pointer: `/roots/${rootId}`,
-          message: "逻辑根用途仅支持 agentData / workspace / globalAssets"
+          message: locale === "en" ? "Root purpose must be agentData, workspace, or globalAssets" : "根目录用途仅支持 agentData / workspace / globalAssets"
         });
       } else {
         declaredRoots.set(rootId, role);
@@ -490,7 +498,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
       code: "SCHEMA",
       severity: "error",
       pointer: "/sources",
-      message: "sources 至少需要声明一个采集来源"
+      message: locale === "en" ? "sources must declare at least one source" : "sources 至少需要声明一个数据来源"
     });
   } else {
     for (const [sourceId, sourceRaw] of Object.entries(sources)) {
@@ -500,7 +508,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           severity: "error",
           pointer: `/sources/${sourceId}`,
           sourceId,
-          message: `来源别名 "${sourceId}" 不符合 slug 规范`
+          message: locale === "en" ? `Source alias "${sourceId}" is not a valid slug` : `来源别名「${sourceId}」不符合命名规范`
         });
       }
       if (!sourceRaw || typeof sourceRaw !== "object" || Array.isArray(sourceRaw)) {
@@ -509,7 +517,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           severity: "error",
           pointer: `/sources/${sourceId}`,
           sourceId,
-          message: "source 必须为映射对象"
+          message: locale === "en" ? "source entry must be a mapping object" : "来源配置必须为映射对象"
         });
         continue;
       }
@@ -522,7 +530,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/rootId`,
             sourceId,
-            message: "textLog 必须绑定用途为 agentData 的已声明逻辑根"
+            message: locale === "en" ? "textLog must bind a declared agentData root" : "textLog 必须绑定用途为 agentData 的根目录"
           });
         }
         const glob = asStringArray(src.glob);
@@ -532,7 +540,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/glob`,
             sourceId,
-            message: "textLog 必须提供非空 glob 段数组"
+            message: locale === "en" ? "textLog must provide non-empty glob segments" : "textLog 必须提供非空匹配路径"
           });
         }
         for (const seg of glob) {
@@ -542,7 +550,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/glob`,
               sourceId,
-              message: "glob 包含非法路径段（拒绝 ..、斜线或冒号）"
+              message: locale === "en" ? "glob contains invalid path segments (no .., slashes, or colons)" : "匹配路径包含非法片段（禁止 ..、斜线或冒号）"
             });
           }
           if (REDLINE_SECRET_RE.test(seg)) {
@@ -551,7 +559,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/glob`,
               sourceId,
-              message: "触发安全硬拦截：拒绝匹配平台登录态、Cookie 或凭据文件"
+              message: locale === "en" ? "Blocked by safety rule: login state, cookies, or credential files are forbidden" : "触发安全拦截：禁止匹配登录态、Cookie 或凭据文件"
             });
           }
         }
@@ -566,7 +574,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/fields`,
               sourceId,
-              message: "jsonl 模式必须映射 sessionId 与 text 的 RFC 6901 JSON Pointer"
+              message: locale === "en" ? "jsonl encoding requires JSON Pointer mappings for sessionId and text" : "jsonl 格式必须配置 sessionId 与 text 字段路径"
             });
           } else {
             for (const [fieldKey, ptr] of Object.entries(fields)) {
@@ -576,7 +584,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
                   severity: "error",
                   pointer: `/sources/${sourceId}/fields/${fieldKey}`,
                   sourceId,
-                  message: `字段 ${fieldKey} 必须是合法 JSON Pointer（以 / 开头）`
+                  message: locale === "en" ? `Field ${fieldKey} must be a valid JSON Pointer starting with /` : `字段 ${fieldKey} 必须是以 / 开头的合法路径`
                 });
               } else if (REDLINE_SECRET_RE.test(ptr)) {
                 issues.push({
@@ -584,7 +592,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
                   severity: "error",
                   pointer: `/sources/${sourceId}/fields/${fieldKey}`,
                   sourceId,
-                  message: "触发安全硬拦截：禁止采集凭据或登录态字段"
+                  message: locale === "en" ? "Blocked by safety rule: credential or auth fields cannot be collected" : "触发安全拦截：禁止采集凭据或登录态字段"
                 });
               }
             }
@@ -595,7 +603,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/encoding`,
             sourceId,
-            message: "textLog.encoding 仅支持 jsonl 或 utf8-lines"
+            message: locale === "en" ? "textLog.encoding must be jsonl or utf8-lines" : "textLog.encoding 仅支持 jsonl 或 utf8-lines"
           });
         }
       } else if (src.kind === "sqliteSlice") {
@@ -610,7 +618,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/path/rootId`,
             sourceId,
-            message: "sqliteSlice 必须绑定用途为 agentData 的已声明逻辑根"
+            message: locale === "en" ? "sqliteSlice must bind a declared agentData root" : "sqliteSlice 必须绑定用途为 agentData 的根目录"
           });
         }
         const segs = pathObj ? asStringArray(pathObj.segments) : [];
@@ -620,7 +628,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/path/segments`,
             sourceId,
-            message: "sqliteSlice.path.segments 必须指向精确文件"
+            message: locale === "en" ? "sqliteSlice.path.segments must point to an exact file" : "sqliteSlice.path.segments 必须指向具体文件"
           });
         }
         for (const seg of segs) {
@@ -630,7 +638,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/path/segments`,
               sourceId,
-              message: "禁止非法路径段或直接读取实时 WAL/SHM 文件"
+              message: locale === "en" ? "Invalid path segment or direct live -wal/-shm access is forbidden" : "禁止非法路径或直接读取活跃的 -wal/-shm 文件"
             });
           }
         }
@@ -641,7 +649,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/tables`,
             sourceId,
-            message: "sqliteSlice 至少需要声明一个白名单表"
+            message: locale === "en" ? "sqliteSlice must declare at least one allowlisted table" : "sqliteSlice 至少需要声明一个数据表"
           });
         }
         for (const tblRaw of tables) {
@@ -656,7 +664,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/tables`,
               sourceId,
-              message: "SQLite 表名不合法"
+              message: locale === "en" ? "Invalid SQLite table name" : "SQLite 表名不合法"
             });
           } else if (REDLINE_SECRET_RE.test(name)) {
             issues.push({
@@ -664,7 +672,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
               severity: "error",
               pointer: `/sources/${sourceId}/tables`,
               sourceId,
-              message: "触发安全硬拦截：拒绝读取疑似凭据或登录态数据表"
+              message: locale === "en" ? "Blocked by safety rule: credential or auth tables are forbidden" : "触发安全拦截：禁止读取疑似凭据或登录态数据表"
             });
           }
           const cols =
@@ -678,7 +686,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
                 severity: "error",
                 pointer: `/sources/${sourceId}/tables`,
                 sourceId,
-                message: "触发安全硬拦截：拒绝读取疑似凭据或登录态列"
+                message: locale === "en" ? "Blocked by safety rule: credential or auth columns are forbidden" : "触发安全拦截：禁止读取疑似凭据或登录态列"
               });
             }
           }
@@ -696,7 +704,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/base/rootId`,
             sourceId,
-            message: "workspaceAssets 必须绑定 workspace 或 globalAssets 逻辑根"
+            message: locale === "en" ? "workspaceAssets must bind a workspace or globalAssets root" : "workspaceAssets 必须绑定 workspace 或 globalAssets 根目录"
           });
         }
         if (src.gitWip === true && role !== "workspace") {
@@ -705,7 +713,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
             severity: "error",
             pointer: `/sources/${sourceId}/gitWip`,
             sourceId,
-            message: "gitWip 仅允许在 workspace 逻辑根下启用"
+            message: locale === "en" ? "gitWip can only be enabled on a workspace root" : "gitWip 仅允许在 workspace 根目录下启用"
           });
         }
       } else {
@@ -714,7 +722,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           severity: "error",
           pointer: `/sources/${sourceId}/kind`,
           sourceId,
-          message: "source.kind 仅支持 textLog / sqliteSlice / workspaceAssets"
+          message: locale === "en" ? "source.kind must be textLog, sqliteSlice, or workspaceAssets" : "source.kind 仅支持 textLog / sqliteSlice / workspaceAssets"
         });
       }
     }
@@ -733,7 +741,7 @@ export function validateAdapterYamlLocal(yamlText: string): {
           code: "SCHEMA",
           severity: "error",
           pointer: "/options/retain/rollbackSnapshots",
-          message: "retain.rollbackSnapshots 必须为 1–1000 之间的整数"
+          message: locale === "en" ? "retain.rollbackSnapshots must be an integer between 1 and 1000" : "retain.rollbackSnapshots 必须为 1–1000 之间的整数"
         });
       }
     }

@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { detectClientOs, detectClientRuntime } from "../lib/clientEnv";
-import { MESSAGES, resolveLocale, translate, type MessageKey } from "../lib/i18n";
+import { formatRelativeIso } from "../lib/format";
+import {
+  MESSAGES,
+  localizeDaemonMessage,
+  localizeDiagnosticStep,
+  localizeSyncScope,
+  resolveLocale,
+  translate,
+  type MessageKey
+} from "../lib/i18n";
+import { getAgentSetupPrompt } from "../lib/prompts";
+import { validateAdapterYamlLocal } from "../lib/yamlBridge";
 
 describe("i18n catalog, locale resolution, and client runtime detection", () => {
   it("keeps zh-CN and en message keys identical with non-empty values and matching placeholders", () => {
@@ -128,5 +139,53 @@ describe("i18n catalog, locale resolution, and client runtime detection", () => 
     });
 
     expect(detectClientOs("CustomUnknownAgent/1.0", "")).toBe("unknown");
+  });
+
+  it("localizes relative timestamps, diagnostic steps, daemon errors, prompts, and YAML validation in both zh-CN and en", () => {
+    const fiveMinsAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    expect(formatRelativeIso(fiveMinsAgo, "zh-CN")).toBe("5 分钟前");
+    expect(formatRelativeIso(fiveMinsAgo, "en")).toBe("5m ago");
+
+    const zhStep = localizeDiagnosticStep(
+      {
+        step: 2,
+        layerName: "TCP Reachability",
+        status: "blocked",
+        detail: "Failed to reach 192.0.2.10:18790: connection timed out",
+        suggestion:
+          "Check that AgentLoom is running and firewall allows TCP 18790 on LAN. On public/campus Wi-Fi with AP client isolation, use a personal hotspot or Tailscale/ZeroTier overlay address."
+      },
+      "zh-CN"
+    );
+    expect(zhStep.layerName).toBe("局域网连通性检测");
+    expect(zhStep.detail).toContain("连接超时");
+    expect(zhStep.suggestion).toContain("防火墙放行局域网 18790 端口");
+
+    const enStep = localizeDiagnosticStep(
+      {
+        step: 1,
+        layerName: "地址与 FakeIP 检查",
+        status: "ok",
+        detail: "Direct numeric LAN address 192.0.2.10",
+        suggestion: null
+      },
+      "en"
+    );
+    expect(enStep.layerName).toBe("Address & FakeIP Check");
+
+    expect(localizeDaemonMessage("cannot add this local device as its own peer", "zh-CN")).toBe(
+      "不能将当前设备添加为对端设备"
+    );
+    expect(localizeSyncScope("global", "zh-CN")).toBe("全局");
+    expect(localizeSyncScope("global", "en")).toBe("Global");
+
+    expect(getAgentSetupPrompt("en")).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(getAgentSetupPrompt("zh-CN")).toContain("AgentLoom");
+
+    const enVal = validateAdapterYamlLocal("", "en");
+    expect(enVal.valid).toBe(false);
+    expect(enVal.issues[0].message).not.toMatch(/[\u4e00-\u9fff]/);
+    const zhVal = validateAdapterYamlLocal("", "zh-CN");
+    expect(zhVal.issues[0].message).toContain("不能为空");
   });
 });

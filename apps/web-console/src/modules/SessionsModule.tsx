@@ -46,7 +46,7 @@ import {
 } from "../hooks/useLoomApi";
 import { detectClientRuntime } from "../lib/clientEnv";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { localizeDaemonMessage, useI18n } from "../lib/i18n";
 import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
@@ -555,7 +555,7 @@ export function SessionsModule() {
       pushToast({
         tone: "danger",
         title: t("sessions.connectFailed"),
-        detail: err instanceof Error ? err.message : t("sessions.connectFailedDetail")
+        detail: err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("sessions.connectFailedDetail")
       });
     }
   };
@@ -681,7 +681,7 @@ export function SessionsModule() {
             <span>{t("sessions.turns", { count: session.turnCount })}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span className="text-[var(--loom-text-muted)]">
-              {formatRelativeIso(session.updatedAt)}
+              {formatRelativeIso(session.updatedAt, locale)}
             </span>
           </div>
         </div>
@@ -1212,7 +1212,7 @@ export function SessionsModule() {
                                 </span>
                               </div>
                               <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
-                                {formatRelativeIso(session.updatedAt)}
+                                {formatRelativeIso(session.updatedAt, locale)}
                               </span>
                             </div>
                             <div className="mt-1 flex items-center gap-1.5 truncate pl-4 text-xs text-[var(--loom-text-muted)]">
@@ -1482,7 +1482,7 @@ export function SessionsModule() {
                                   ? `Turn ${turn.turnNumber}`
                                   : `第 ${turn.turnNumber} 轮`}
                               </span>
-                              <span>{formatRelativeIso(turn.observedAt)}</span>
+                              <span>{formatRelativeIso(turn.observedAt, locale)}</span>
                             </div>
                             <p className="text-[13px] text-[var(--loom-text)]">
                               {turn.promptSummary}

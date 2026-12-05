@@ -1,3 +1,5 @@
+export type RelativeTimeLocale = "zh-CN" | "en";
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`;
@@ -29,25 +31,28 @@ export function shortDigest(digest: string, keep = 10): string {
   return `${prefix}${body.slice(0, keep)}...`;
 }
 
-export function formatRelativeIso(iso: string): string {
+export function formatRelativeIso(iso: string, locale: RelativeTimeLocale = "zh-CN"): string {
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) {
     return iso;
   }
   const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 15) {
+    return locale === "en" ? "just now" : "刚刚";
+  }
   if (diffSec < 60) {
-    return `${diffSec} 秒前`;
+    return locale === "en" ? `${diffSec}s ago` : `${diffSec} 秒前`;
   }
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {
-    return `${diffMin} 分钟前`;
+    return locale === "en" ? `${diffMin}m ago` : `${diffMin} 分钟前`;
   }
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) {
-    return `${diffHours} 小时前`;
+    return locale === "en" ? `${diffHours}h ago` : `${diffHours} 小时前`;
   }
   const diffDays = Math.floor(diffHours / 24);
-  return `${diffDays} 天前`;
+  return locale === "en" ? `${diffDays}d ago` : `${diffDays} 天前`;
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {

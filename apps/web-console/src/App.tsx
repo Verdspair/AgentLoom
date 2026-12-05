@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Suspense, lazy, useEffect } from "react";
 import { AppShell } from "./components/AppShell";
 import { useDaemonLifecycle } from "./hooks/useLoomApi";
@@ -50,6 +51,12 @@ function LocaleSynchronizer() {
 
   useEffect(() => {
     document.documentElement.lang = locale;
+    try {
+      if (typeof window !== "undefined" && isTauri()) {
+        void invoke("sync_tray_locale", { locale }).catch(() => {});
+      }
+    } catch {
+    }
   }, [locale]);
 
   return null;

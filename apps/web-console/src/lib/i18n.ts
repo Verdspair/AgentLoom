@@ -65,13 +65,13 @@ export const MESSAGES = {
     "sessions.onlineCount": "{count} 台在线",
     "sessions.searchPlaceholder": "搜索会话...",
     "sessions.filterAllDevices": "全部设备",
-    "sessions.filterAllAgents": "全部 Agent",
+    "sessions.filterAllAgents": "全部 AI 工具",
     "sessions.filterDeviceAria": "筛选设备",
-    "sessions.filterAgentAria": "筛选 Agent",
+    "sessions.filterAgentAria": "筛选 AI 工具",
     "sessions.clearFilters": "清除筛选",
     "sessions.noMatches": "没有匹配的会话",
     "sessions.emptyTitle": "还没有同步的会话",
-    "sessions.stepAddAgent": "添加要同步的 Agent",
+    "sessions.stepAddAgent": "添加要同步的 AI 工具",
     "sessions.stepAddAgentBtn": "去添加",
     "sessions.stepConnectPeer": "连接局域网里的另一台设备",
     "sessions.stepConnectPeerBtn": "去连接",
@@ -92,10 +92,10 @@ export const MESSAGES = {
     "sessions.copyResourceUri": "复制资源地址",
     "sessions.copyAll": "复制全部",
     "sessions.copiedClipboard": "已复制到剪贴板",
-    "sessions.materializeTitle": "写回本地 JSONL",
+    "sessions.materializeTitle": "写回本地文件",
     "sessions.materializeTargetDir": "目标目录",
     "sessions.materializeTargetDirTip": "留空时默认写入工作区 .agentloom/handoffs 目录；写回前会自动保留快照，可随时恢复。",
-    "sessions.materializeTargetPlaceholder": "选择或输入本地 Agent 会话目录或项目目录",
+    "sessions.materializeTargetPlaceholder": "选择或输入本地会话目录或项目目录",
     "sessions.materializeFilename": "文件名（可选）",
     "sessions.materializeFilenamePlaceholder": "agentloom-handoff.jsonl",
     "sessions.materializeFromPrefix": "来源路径前缀（可选）",
@@ -172,9 +172,9 @@ export const MESSAGES = {
     "sources.customizeProject": "自定义路径与环境",
     "sources.collapseProject": "收起详情",
     "sources.skillsSectionTitle": "本机技能与命令快照（只读）",
-    "sources.addAgent": "添加 Agent",
+    "sources.addAgent": "添加 AI 工具",
     "sources.backToList": "返回列表",
-    "sources.emptyAgents": "还没有添加 Agent",
+    "sources.emptyAgents": "还没有添加 AI 工具",
     "sources.sourceCountMeta": "{count} 个数据来源 · 更新于 {time}",
     "sources.sharedTitle": "从已连设备一键复用规则（{count}）",
     "sources.sharedMeta": "来自 {peer} · {count} 个数据来源",
@@ -183,9 +183,9 @@ export const MESSAGES = {
     "sources.reusedToastTitle": "已导入 {id} 规则",
     "sources.reusedToastDetail": "选择本机对应目录即可保存启用",
     "sources.modeAuto": "自动识别",
-    "sources.modeAi": "让 Agent 帮配",
-    "sources.modeYaml": "YAML",
-    "sources.inspectPlaceholder": "选择或输入 Agent 数据目录路径",
+    "sources.modeAi": "让 AI 帮配",
+    "sources.modeYaml": "手动配置",
+    "sources.inspectPlaceholder": "选择或输入 AI 工具的数据目录",
     "sources.scan": "扫描",
     "sources.scanning": "扫描中...",
     "sources.saveSelected": "保存选中项",
@@ -193,7 +193,7 @@ export const MESSAGES = {
     "sources.copyPrompt": "复制提示词",
     "sources.copiedPrompt": "已复制提示词",
     "sources.editorDirPlaceholder": "数据目录（可选，留空沿用已有配置）",
-    "sources.viewYaml": "YAML 代码",
+    "sources.viewYaml": "YAML",
     "sources.viewForm": "表单",
     "sources.validate": "校验",
     "sources.dryRun": "预演",
@@ -266,7 +266,7 @@ export const MESSAGES = {
     "settings.estimatedFree": "预计释放",
     "settings.enableModel": "启用摘要模型",
     "settings.enableModelTip": "默认关闭并直接使用本地规则摘要；开启后可在会话详情中手动触发 OpenAI 兼容模型提炼，每次发送前都会先预览确认。",
-    "settings.baseUrl": "接口地址 (Base URL)",
+    "settings.baseUrl": "接口地址",
     "settings.baseUrlTip": "支持本机 Ollama / vLLM（http://127.0.0.1:...）或任意 HTTPS 的 OpenAI 兼容接口。",
     "settings.modelName": "模型名称",
     "settings.modelAlias": "显示名称",
@@ -281,7 +281,7 @@ export const MESSAGES = {
     "settings.daemonResources": "后台服务占用",
     "settings.daemonResourcesTip": "后台 loom 同步服务当前的实时内存与 CPU 占用。",
     "settings.daemonVersion": "服务版本",
-    "settings.deviceId": "本机设备 ID",
+    "settings.deviceId": "本机设备标识",
     "settings.deviceIdTip": "首次启动自动生成的本地持久标识，用于在局域网多台设备间去重与识别。",
     "settings.reconnectService": "重新连接本机服务",
     "settings.savedSuccess": "已保存设置",
@@ -472,7 +472,7 @@ export const MESSAGES = {
     "sources.reusedToastDetail": "Choose your local directory to save and activate",
     "sources.modeAuto": "Auto Detect",
     "sources.modeAi": "AI Assisted",
-    "sources.modeYaml": "YAML",
+    "sources.modeYaml": "Manual / YAML",
     "sources.inspectPlaceholder": "Choose or enter agent data directory",
     "sources.scan": "Scan",
     "sources.scanning": "Scanning...",
@@ -619,4 +619,124 @@ export function useI18n() {
   const t = (key: MessageKey, vars?: Record<string, string | number>) =>
     translate(locale, key, vars);
   return { locale, localePreference, setLocalePreference, t };
+}
+
+export interface LocalizableDiagnosticStep {
+  step: number;
+  layerName: string;
+  status: string;
+  detail: string;
+  suggestion?: string | null;
+}
+
+export function localizeDiagnosticStep(
+  item: LocalizableDiagnosticStep,
+  locale: ResolvedLocale
+): LocalizableDiagnosticStep {
+  if (locale === "en") {
+    const enLayerMap: Record<string, string> = {
+      "地址与 FakeIP 检查": "Address & FakeIP Check",
+      "地址与域名解析": "Address & DNS Resolution",
+      "TCP 连通性检测": "TCP Reachability"
+    };
+    return {
+      ...item,
+      layerName: enLayerMap[item.layerName] ?? item.layerName
+    };
+  }
+
+  const zhLayerMap: Record<string, string> = {
+    "Address & FakeIP Check": "地址与代理检测",
+    "Address & DNS Resolution": "地址与域名解析",
+    "TCP Reachability": "局域网连通性检测"
+  };
+
+  let detail = item.detail;
+  let m: RegExpExecArray | null;
+  if ((m = /^Direct numeric LAN address (.+)$/.exec(detail))) {
+    detail = `已识别为直连局域网地址 ${m[1]}`;
+  } else if ((m = /^Mesh VPN \/ overlay address (.+) \(e\.g\. Tailscale\/CGNAT\)$/.exec(detail))) {
+    detail = `已识别为组网覆盖地址 ${m[1]}（如 Tailscale）`;
+  } else if ((m = /^Resolved '(.+)' -> (.+)$/.exec(detail))) {
+    detail = `已将「${m[1]}」解析为 ${m[2]}`;
+  } else if ((m = /^Address (.+) falls inside 198\.18\.0\.0\/15 FakeIP range$/.exec(detail))) {
+    detail = `地址 ${m[1]} 落入 198.18.0.0/15 代理虚拟网段（FakeIP），已被代理接管`;
+  } else if ((m = /^Connected to (.+) in (\d+) ms$/.exec(detail))) {
+    detail = `已连上 ${m[1]}，响应耗时 ${m[2]} ms`;
+  } else if ((m = /^Failed to reach (.+?): (.+)$/.exec(detail))) {
+    const rawReason = m[2].toLowerCase();
+    const zhReason = rawReason.includes("timed out")
+      ? "连接超时"
+      : rawReason.includes("refused")
+        ? "连接被拒绝（对方服务可能未启动）"
+        : rawReason.includes("unreachable")
+          ? "网络不可达"
+          : m[2];
+    detail = `无法连通 ${m[1]}：${zhReason}`;
+  } else if ((m = /^Could not parse or resolve '(.+)'$/.exec(detail))) {
+    detail = `无法识别或解析地址「${m[1]}」`;
+  }
+
+  let suggestion = item.suggestion;
+  if (suggestion) {
+    if (suggestion.includes("fake-ip-filter")) {
+      suggestion = "请在代理软件的 FakeIP 排除列表中放行局域网地址，或直接改填对方的局域网 IP。";
+    } else if (suggestion.includes("firewall allows TCP 18790")) {
+      suggestion = "请确认对方已打开 AgentLoom 且防火墙放行局域网 18790 端口；若在公共或校园网（开启了终端隔离），可改连个人热点或 Tailscale / ZeroTier 组网地址。";
+    } else if (suggestion.includes("Copy the peer's Local Address")) {
+      suggestion = "请从对方「设备」页直接复制本机地址（如 IP:18790），或检查局域网域名解析。";
+    }
+  }
+
+  return {
+    ...item,
+    layerName: zhLayerMap[item.layerName] ?? item.layerName,
+    detail,
+    suggestion
+  };
+}
+
+export function localizeDaemonMessage(raw: string, locale: ResolvedLocale): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (locale === "zh-CN") {
+    if (lower.includes("cannot add this local device as its own peer")) {
+      return "不能将当前设备添加为对端设备";
+    }
+    if (lower.includes("timed out") || lower.includes("timeout")) {
+      return "连接超时，请确认对方设备在线且防火墙已放行局域网 18790 端口";
+    }
+    if (lower.includes("connection refused") || lower.includes("econnrefused")) {
+      return "连接被拒绝，请确认 AgentLoom 服务正在运行";
+    }
+    if (lower.includes("invalid url") || lower.includes("invalid peer url")) {
+      return "设备地址格式不正确，例如 http://192.0.2.10:18790";
+    }
+    return trimmed;
+  }
+
+  if (trimmed.includes("本机服务暂不可达")) {
+    return "Local service is currently unreachable";
+  }
+  if (trimmed.includes("非 JSON 响应")) {
+    return "Target did not return a valid AgentLoom JSON response";
+  }
+  if (trimmed.includes("请求失败")) {
+    return trimmed.replace("Daemon 请求失败", "Service request failed").replace("请求失败", "Request failed");
+  }
+  return trimmed;
+}
+
+export function localizeSyncScope(scope: string, locale: ResolvedLocale): string {
+  const lower = scope.trim().toLowerCase();
+  if (lower === "global") {
+    return locale === "en" ? "Global" : "全局";
+  }
+  if (lower === "workspace") {
+    return locale === "en" ? "Workspace" : "当前项目";
+  }
+  return scope;
 }

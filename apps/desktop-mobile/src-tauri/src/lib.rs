@@ -83,6 +83,65 @@ enum SidecarHandle {
 }
 
 #[cfg(desktop)]
+struct TrayMenuItems {
+    open_item: tauri::menu::MenuItem<tauri::Wry>,
+    sync_item: tauri::menu::MenuItem<tauri::Wry>,
+    quit_item: tauri::menu::MenuItem<tauri::Wry>,
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct TrayMenuState {
+    items: Mutex<Option<TrayMenuItems>>,
+}
+
+#[cfg(desktop)]
+fn detect_initial_is_zh() -> bool {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let lower = val.to_ascii_lowercase();
+            if lower.starts_with("zh") {
+                return true;
+            }
+            if !lower.is_empty() && !lower.starts_with("c") && !lower.starts_with("posix") {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(desktop)]
+fn tray_labels(is_zh: bool) -> (&'static str, &'static str, &'static str) {
+    if is_zh {
+        ("打开 AgentLoom", "立即同步", "退出")
+    } else {
+        ("Open AgentLoom", "Sync Now", "Quit")
+    }
+}
+
+#[tauri::command]
+fn sync_tray_locale(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let is_zh = locale.to_ascii_lowercase().starts_with("zh");
+        let (open_lbl, sync_lbl, quit_lbl) = tray_labels(is_zh);
+        if let Some(state) = app.try_state::<TrayMenuState>()
+            && let Ok(guard) = state.items.lock()
+            && let Some(ref items) = *guard
+        {
+            let _ = items.open_item.set_text(open_lbl);
+            let _ = items.sync_item.set_text(sync_lbl);
+            let _ = items.quit_item.set_text(quit_lbl);
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = (&app, &locale);
+    Ok(())
+}
+
+#[cfg(desktop)]
 #[derive(Default)]
 struct ManagedSidecar {
     child: Mutex<Option<SidecarHandle>>,
@@ -357,10 +416,18 @@ fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open_item = MenuItem::with_id(app, "open_console", "AgentLoom", true, None::<&str>)?;
-    let sync_item = MenuItem::with_id(app, "sync_now", "Sync / 立即同步", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit_app", "Quit / 退出", true, None::<&str>)?;
+    let (open_lbl, sync_lbl, quit_lbl) = tray_labels(detect_initial_is_zh());
+    let open_item = MenuItem::with_id(app, "open_console", open_lbl, true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, "sync_now", sync_lbl, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit_app", quit_lbl, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_item, &sync_item, &quit_item])?;
+    if let Ok(mut guard) = app.state::<TrayMenuState>().items.lock() {
+        *guard = Some(TrayMenuItems {
+            open_item: open_item.clone(),
+            sync_item: sync_item.clone(),
+            quit_item: quit_item.clone(),
+        });
+    }
 
     let mut tray = TrayIconBuilder::new().menu(&menu);
     if let Some(icon) = app.default_window_icon().cloned() {
@@ -406,7 +473,11 @@ fn setup_desktop_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 pub fn run() {
     let builder = tauri::Builder::default()
         .manage(DaemonEndpointState::default())
-        .invoke_handler(tauri::generate_handler![loom_rpc, set_daemon_base_url]);
+        .invoke_handler(tauri::generate_handler![
+            loom_rpc,
+            set_daemon_base_url,
+            sync_tray_locale
+        ]);
 
     #[cfg(desktop)]
     let builder = builder
@@ -414,6 +485,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ManagedSidecar::default())
         .manage(WindowBehaviorState::default())
+        .manage(TrayMenuState::default())
         .on_window_event(|window, event| {
             use tauri::Manager;
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
