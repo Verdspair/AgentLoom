@@ -559,18 +559,16 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
         }
     }
 
-    let mut container_roots = Vec::new();
-    container_roots.push(home.join(".local").join("share"));
-    container_roots.push(home.join(".config"));
-    #[cfg(target_os = "macos")]
-    {
-        container_roots.push(home.join("Library").join("Application Support"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        container_roots.push(home.join("AppData").join("Roaming"));
-        container_roots.push(home.join("AppData").join("Local"));
-    }
+    let container_roots = vec![
+        home.join(".local").join("share"),
+        home.join(".config"),
+        #[cfg(target_os = "macos")]
+        home.join("Library").join("Application Support"),
+        #[cfg(target_os = "windows")]
+        home.join("AppData").join("Roaming"),
+        #[cfg(target_os = "windows")]
+        home.join("AppData").join("Local"),
+    ];
 
     for parent in container_roots {
         let Ok(entries) = fs::read_dir(&parent) else {
