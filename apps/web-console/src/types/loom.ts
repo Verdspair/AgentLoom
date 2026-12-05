@@ -137,6 +137,7 @@ export interface SessionRecord {
   title: string;
   workspaceId: string;
   workspaceName: string;
+  isStandalone?: boolean;
   deviceId: string;
   deviceName: string;
   adapterId: string;

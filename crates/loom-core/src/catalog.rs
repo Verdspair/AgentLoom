@@ -18,6 +18,8 @@ pub struct SearchHit {
     pub adapter_id: String,
     pub device_id: String,
     pub summary: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,11 +317,13 @@ impl CatalogIndex {
         let mut hits = Vec::new();
         if trimmed.is_empty() {
             let mut stmt = self.conn.prepare(
-                "SELECT record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary
-                 FROM uhl_records
-                 WHERE (?1 IS NULL OR workspace_id = ?1)
-                   AND (?2 IS NULL OR adapter_id = ?2)
-                 ORDER BY checkpoint_ref DESC, record_id ASC
+                "SELECT r.record_id, r.kind, r.workspace_id, r.checkpoint_ref, r.adapter_id, r.device_id, r.summary, b.published_at
+                 FROM uhl_records r
+                 LEFT JOIN uhl_batches b
+                   ON r.workspace_id = b.workspace_id AND r.checkpoint_ref = b.checkpoint_ref
+                 WHERE (?1 IS NULL OR r.workspace_id = ?1)
+                   AND (?2 IS NULL OR r.adapter_id = ?2)
+                 ORDER BY COALESCE(b.published_at, '') DESC, r.checkpoint_ref DESC, r.record_id ASC
                  LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![workspace_filter, adapter_filter, limit], |row| {
@@ -331,6 +335,7 @@ impl CatalogIndex {
                     adapter_id: row.get(4)?,
                     device_id: row.get(5)?,
                     summary: row.get(6)?,
+                    published_at: row.get(7)?,
                 })
             })?;
             for r in rows {
@@ -341,11 +346,13 @@ impl CatalogIndex {
 
         let safe_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
         let mut stmt = self.conn.prepare(
-            "SELECT record_id, kind, workspace_id, checkpoint_ref, adapter_id, device_id, summary
-             FROM sessions_fts
+            "SELECT f.record_id, f.kind, f.workspace_id, f.checkpoint_ref, f.adapter_id, f.device_id, f.summary, b.published_at
+             FROM sessions_fts f
+             LEFT JOIN uhl_batches b
+               ON f.workspace_id = b.workspace_id AND f.checkpoint_ref = b.checkpoint_ref
              WHERE sessions_fts MATCH ?1
-               AND (?2 IS NULL OR workspace_id = ?2)
-               AND (?3 IS NULL OR adapter_id = ?3)
+               AND (?2 IS NULL OR f.workspace_id = ?2)
+               AND (?3 IS NULL OR f.adapter_id = ?3)
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
@@ -359,6 +366,7 @@ impl CatalogIndex {
                     adapter_id: row.get(4)?,
                     device_id: row.get(5)?,
                     summary: row.get(6)?,
+                    published_at: row.get(7)?,
                 })
             },
         )?;

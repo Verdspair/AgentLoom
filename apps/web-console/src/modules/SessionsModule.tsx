@@ -3,11 +3,16 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
+  Cpu,
   Download,
+  Folder,
   FolderOpen,
   GitFork,
   Link2,
+  MessageSquare,
   MoreHorizontal,
   RefreshCw,
   RotateCcw,
@@ -59,9 +64,58 @@ import type {
 } from "../types/loom";
 
 type SessionsView = "list" | "timeline";
+type SessionGroupMode = "app" | "workspace" | "time";
 type DetailTab = "summary" | "full";
 type DayBucket = "today" | "yesterday" | "earlier";
 type ConflictDiffMode = "turns" | "file" | "config";
+
+interface WorkspaceGroupNode {
+  key: string;
+  workspaceId: string;
+  name: string;
+  sessions: SessionRecord[];
+  latestTs: number;
+  isStandalone: boolean;
+}
+
+interface AppGroupNode {
+  key: string;
+  adapterId: string;
+  label: string;
+  totalCount: number;
+  latestTs: number;
+  workspaces: WorkspaceGroupNode[];
+  standaloneKey: string | null;
+  standaloneSessions: SessionRecord[];
+}
+
+const STANDALONE_WORKSPACE_IDS = new Set([
+  "default-workspace",
+  "standalone",
+  "unassigned",
+  "unknown",
+  "none"
+]);
+
+function isStandaloneWorkspace(workspaceId: string, workspaceName: string): boolean {
+  const normalizedId = workspaceId.trim().toLowerCase();
+  if (!normalizedId || STANDALONE_WORKSPACE_IDS.has(normalizedId)) {
+    return true;
+  }
+  return workspaceName.trim().length === 0;
+}
+
+function isStandaloneSession(session: SessionRecord): boolean {
+  if (session.isStandalone === true) {
+    return true;
+  }
+  return isStandaloneWorkspace(session.workspaceId, session.workspaceName);
+}
+
+function parseSessionTimestamp(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
 
 function getSessionDayBucket(iso: string): DayBucket {
   const parsed = Date.parse(iso);
@@ -139,6 +193,8 @@ export function SessionsModule() {
   const canPickDir = clientRuntime.supportsNativeFolderPicker && canPickNativeDirectory();
 
   const [viewMode, setViewMode] = useState<SessionsView>("list");
+  const [groupMode, setGroupMode] = useState<SessionGroupMode>("app");
+  const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
   const [deviceFilter, setDeviceFilter] = useState("all");
   const [adapterFilter, setAdapterFilter] = useState("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -173,6 +229,9 @@ export function SessionsModule() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const sessionRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  const effectiveAdapterFilter = groupMode === "app" ? "all" : adapterFilter;
 
   const { data: health } = useHealthQuery();
   const { data: overview } = useOverviewQuery();
@@ -183,7 +242,7 @@ export function SessionsModule() {
   const { data: workspacesData } = useWorkspacesQuery();
   const { data: filteredSessions } = useSessionsQuery({
     deviceId: deviceFilter,
-    adapterId: adapterFilter,
+    adapterId: effectiveAdapterFilter,
     query: globalQuery
   });
 
@@ -202,23 +261,313 @@ export function SessionsModule() {
   const adapterCount = adaptersData?.adapters.length ?? 0;
   const peerCount = peersData?.peers.length ?? 0;
 
+  const searchActive = globalQuery.trim().length > 0;
   const hasActiveFilter =
-    globalQuery.trim().length > 0 || deviceFilter !== "all" || adapterFilter !== "all";
+    searchActive || deviceFilter !== "all" || effectiveAdapterFilter !== "all";
+
+  const deviceOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of allSessions) {
+      map.set(s.deviceId, s.deviceName);
+    }
+    return Array.from(map.entries());
+  }, [allSessions]);
+
+  const adapterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of allSessions) {
+      map.set(s.adapterId, s.agentLabel);
+    }
+    return Array.from(map.entries());
+  }, [allSessions]);
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setMobileDetailOpen(false);
-        setViewMode("list");
-        setTimeout(() => {
-          searchInputRef.current?.focus();
-        }, 0);
+    if (deviceOptions.length <= 1 && deviceFilter !== "all") {
+      setDeviceFilter("all");
+    }
+  }, [deviceFilter, deviceOptions.length]);
+
+  useEffect(() => {
+    if ((adapterOptions.length <= 1 || groupMode === "app") && adapterFilter !== "all") {
+      setAdapterFilter("all");
+    }
+  }, [adapterFilter, adapterOptions.length, groupMode]);
+
+  const appTree = useMemo<AppGroupNode[]>(() => {
+    const appMap = new Map<
+      string,
+      {
+        key: string;
+        adapterId: string;
+        label: string;
+        totalCount: number;
+        latestTs: number;
+        workspaceMap: Map<string, WorkspaceGroupNode>;
+        standaloneSessions: SessionRecord[];
       }
+    >();
+
+    for (const session of visibleSessions) {
+      const adapterId = session.adapterId.trim() || session.agentLabel.trim() || "unknown";
+      const label = session.agentLabel.trim() || adapterId;
+      const appKey = `app:${adapterId}`;
+      const ts = parseSessionTimestamp(session.updatedAt);
+
+      let appBucket = appMap.get(adapterId);
+      if (!appBucket) {
+        appBucket = {
+          key: appKey,
+          adapterId,
+          label,
+          totalCount: 0,
+          latestTs: ts,
+          workspaceMap: new Map(),
+          standaloneSessions: []
+        };
+        appMap.set(adapterId, appBucket);
+      }
+
+      appBucket.totalCount += 1;
+      if (ts > appBucket.latestTs) {
+        appBucket.latestTs = ts;
+      }
+
+      if (isStandaloneSession(session)) {
+        appBucket.standaloneSessions.push(session);
+      } else {
+        const wsId = session.workspaceId.trim() || session.workspaceName.trim();
+        const wsName = session.workspaceName.trim() || wsId;
+        const wsKey = `${appKey}:ws:${wsId}`;
+        let wsBucket = appBucket.workspaceMap.get(wsId);
+        if (!wsBucket) {
+          wsBucket = {
+            key: wsKey,
+            workspaceId: wsId,
+            name: wsName,
+            sessions: [],
+            latestTs: ts,
+            isStandalone: false
+          };
+          appBucket.workspaceMap.set(wsId, wsBucket);
+        }
+        wsBucket.sessions.push(session);
+        if (ts > wsBucket.latestTs) {
+          wsBucket.latestTs = ts;
+        }
+      }
+    }
+
+    const apps: AppGroupNode[] = Array.from(appMap.values()).map((bucket) => {
+      const workspaces = Array.from(bucket.workspaceMap.values())
+        .map((ws) => ({
+          ...ws,
+          sessions: [...ws.sessions].sort(
+            (a, b) => parseSessionTimestamp(b.updatedAt) - parseSessionTimestamp(a.updatedAt)
+          )
+        }))
+        .sort((a, b) => b.latestTs - a.latestTs || a.name.localeCompare(b.name));
+
+      const standaloneSessions = [...bucket.standaloneSessions].sort(
+        (a, b) => parseSessionTimestamp(b.updatedAt) - parseSessionTimestamp(a.updatedAt)
+      );
+
+      return {
+        key: bucket.key,
+        adapterId: bucket.adapterId,
+        label: bucket.label,
+        totalCount: bucket.totalCount,
+        latestTs: bucket.latestTs,
+        workspaces,
+        standaloneKey: standaloneSessions.length > 0 ? `${bucket.key}:standalone` : null,
+        standaloneSessions
+      };
+    });
+
+    apps.sort((a, b) => b.latestTs - a.latestTs || a.label.localeCompare(b.label));
+    return apps;
+  }, [visibleSessions]);
+
+  const workspaceGroups = useMemo<WorkspaceGroupNode[]>(() => {
+    const wsMap = new Map<string, WorkspaceGroupNode>();
+    const standaloneSessions: SessionRecord[] = [];
+    let standaloneLatestTs = 0;
+
+    for (const session of visibleSessions) {
+      const ts = parseSessionTimestamp(session.updatedAt);
+      if (isStandaloneSession(session)) {
+        standaloneSessions.push(session);
+        if (ts > standaloneLatestTs) {
+          standaloneLatestTs = ts;
+        }
+        continue;
+      }
+      const wsId = session.workspaceId.trim() || session.workspaceName.trim();
+      const wsName = session.workspaceName.trim() || wsId;
+      let wsBucket = wsMap.get(wsId);
+      if (!wsBucket) {
+        wsBucket = {
+          key: `ws:${wsId}`,
+          workspaceId: wsId,
+          name: wsName,
+          sessions: [],
+          latestTs: ts,
+          isStandalone: false
+        };
+        wsMap.set(wsId, wsBucket);
+      }
+      wsBucket.sessions.push(session);
+      if (ts > wsBucket.latestTs) {
+        wsBucket.latestTs = ts;
+      }
+    }
+
+    const groups = Array.from(wsMap.values())
+      .map((ws) => ({
+        ...ws,
+        sessions: [...ws.sessions].sort(
+          (a, b) => parseSessionTimestamp(b.updatedAt) - parseSessionTimestamp(a.updatedAt)
+        )
+      }))
+      .sort((a, b) => b.latestTs - a.latestTs || a.name.localeCompare(b.name));
+
+    if (standaloneSessions.length > 0) {
+      groups.push({
+        key: "ws:standalone",
+        workspaceId: "standalone",
+        name: t("sessions.standaloneGroup"),
+        sessions: [...standaloneSessions].sort(
+          (a, b) => parseSessionTimestamp(b.updatedAt) - parseSessionTimestamp(a.updatedAt)
+        ),
+        latestTs: standaloneLatestTs,
+        isStandalone: true
+      });
+    }
+
+    return groups;
+  }, [t, visibleSessions]);
+
+  const timeGroups = useMemo(() => {
+    const buckets: Record<DayBucket, SessionRecord[]> = {
+      today: [],
+      yesterday: [],
+      earlier: []
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    const sorted = [...visibleSessions].sort(
+      (a, b) => parseSessionTimestamp(b.updatedAt) - parseSessionTimestamp(a.updatedAt)
+    );
+    for (const session of sorted) {
+      buckets[getSessionDayBucket(session.updatedAt)].push(session);
+    }
+    const groups: Array<{ key: DayBucket; label: string; items: SessionRecord[] }> = [];
+    if (buckets.today.length > 0) {
+      groups.push({ key: "today", label: t("sessions.groupToday"), items: buckets.today });
+    }
+    if (buckets.yesterday.length > 0) {
+      groups.push({
+        key: "yesterday",
+        label: t("sessions.groupYesterday"),
+        items: buckets.yesterday
+      });
+    }
+    if (buckets.earlier.length > 0) {
+      groups.push({ key: "earlier", label: t("sessions.groupEarlier"), items: buckets.earlier });
+    }
+    return groups;
+  }, [t, visibleSessions]);
+
+  const { activeCollapsibleKeys, topLevelCollapsibleKeys } = useMemo(() => {
+    if (groupMode === "app") {
+      const allKeys: string[] = [];
+      const topKeys: string[] = [];
+      for (const app of appTree) {
+        topKeys.push(app.key);
+        allKeys.push(app.key);
+        for (const ws of app.workspaces) {
+          allKeys.push(ws.key);
+        }
+        if (app.standaloneKey) {
+          allKeys.push(app.standaloneKey);
+        }
+      }
+      return { activeCollapsibleKeys: allKeys, topLevelCollapsibleKeys: topKeys };
+    }
+    if (groupMode === "workspace") {
+      const keys = workspaceGroups.map((group) => group.key);
+      return { activeCollapsibleKeys: keys, topLevelCollapsibleKeys: keys };
+    }
+    return { activeCollapsibleKeys: [] as string[], topLevelCollapsibleKeys: [] as string[] };
+  }, [appTree, groupMode, workspaceGroups]);
+
+  const hasAnyCollapsed =
+    !searchActive && activeCollapsibleKeys.some((key) => collapsedKeys.has(key));
+
+  const isGroupExpanded = (key: string) => searchActive || !collapsedKeys.has(key);
+
+  const toggleGroupCollapse = (key: string) => {
+    if (searchActive) {
+      return;
+    }
+    setCollapsedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleExpandAll = () => {
+    if (searchActive || activeCollapsibleKeys.length === 0) {
+      return;
+    }
+    setCollapsedKeys((prev) => {
+      const next = new Set(prev);
+      if (hasAnyCollapsed) {
+        for (const key of activeCollapsibleKeys) {
+          next.delete(key);
+        }
+      } else {
+        for (const key of topLevelCollapsibleKeys) {
+          next.add(key);
+        }
+      }
+      return next;
+    });
+  };
+
+  const displayedSessions = useMemo<SessionRecord[]>(() => {
+    const flat: SessionRecord[] = [];
+    if (groupMode === "app") {
+      for (const app of appTree) {
+        if (!searchActive && collapsedKeys.has(app.key)) {
+          continue;
+        }
+        for (const ws of app.workspaces) {
+          if (searchActive || !collapsedKeys.has(ws.key)) {
+            flat.push(...ws.sessions);
+          }
+        }
+        if (app.standaloneKey && (searchActive || !collapsedKeys.has(app.standaloneKey))) {
+          flat.push(...app.standaloneSessions);
+        }
+      }
+      return flat;
+    }
+    if (groupMode === "workspace") {
+      for (const group of workspaceGroups) {
+        if (searchActive || !collapsedKeys.has(group.key)) {
+          flat.push(...group.sessions);
+        }
+      }
+      return flat;
+    }
+    for (const group of timeGroups) {
+      flat.push(...group.items);
+    }
+    return flat;
+  }, [appTree, collapsedKeys, groupMode, searchActive, timeGroups, workspaceGroups]);
 
   useEffect(() => {
     if (!moreMenuOpen) {
@@ -265,10 +614,10 @@ export function SessionsModule() {
           ? allSessions.some((item) => item.id === selectedId)
           : false;
       if (!inAllWithoutFilter) {
-        setSelectedId(visibleSessions[0].id);
+        setSelectedId(displayedSessions[0]?.id ?? visibleSessions[0].id);
       }
     }
-  }, [allSessions, hasActiveFilter, selectedId, visibleSessions]);
+  }, [allSessions, displayedSessions, hasActiveFilter, selectedId, visibleSessions]);
 
   useEffect(() => {
     setMoreMenuOpen(false);
@@ -293,64 +642,103 @@ export function SessionsModule() {
         }
       }
     }
-    return visibleSessions[0] ?? null;
-  }, [allSessions, hasActiveFilter, selectedId, visibleSessions]);
+    return displayedSessions[0] ?? visibleSessions[0] ?? null;
+  }, [allSessions, displayedSessions, hasActiveFilter, selectedId, visibleSessions]);
 
   const { data: handoffData } = useSessionHandoffQuery(selectedSession?.id ?? null);
 
-  const deviceOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of allSessions) {
-      map.set(s.deviceId, s.deviceName);
-    }
-    return Array.from(map.entries());
-  }, [allSessions]);
-
-  const adapterOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const s of allSessions) {
-      map.set(s.adapterId, s.agentLabel);
-    }
-    return Array.from(map.entries());
-  }, [allSessions]);
-
   useEffect(() => {
-    if (deviceOptions.length <= 1 && deviceFilter !== "all") {
-      setDeviceFilter("all");
-    }
-  }, [deviceFilter, deviceOptions.length]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setMobileDetailOpen(false);
+        setViewMode("list");
+        setTimeout(() => {
+          searchInputRef.current?.focus();
+        }, 0);
+        return;
+      }
 
-  useEffect(() => {
-    if (adapterOptions.length <= 1 && adapterFilter !== "all") {
-      setAdapterFilter("all");
-    }
-  }, [adapterFilter, adapterOptions.length]);
+      if (clientRuntime.isMobileClient) {
+        return;
+      }
 
-  const groupedSessions = useMemo(() => {
-    const buckets: Record<DayBucket, SessionRecord[]> = {
-      today: [],
-      yesterday: [],
-      earlier: []
+      const anyModalOpen =
+        conflictsModalOpen || materializeOpen || refineOpen || rollbackOpen;
+      if (viewMode !== "list" || anyModalOpen) {
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+      const tagName = target?.tagName.toLowerCase();
+      const isFormField =
+        tagName === "input" ||
+        tagName === "textarea" ||
+        tagName === "select" ||
+        Boolean(target?.isContentEditable);
+
+      if (event.key === "Escape") {
+        if (target === searchInputRef.current) {
+          if (globalQuery.length > 0) {
+            event.preventDefault();
+            setGlobalQuery("");
+          }
+          return;
+        }
+        if (!isFormField && !moreMenuOpen && mobileDetailOpen) {
+          event.preventDefault();
+          setMobileDetailOpen(false);
+        }
+        return;
+      }
+
+      if (
+        isFormField ||
+        moreMenuOpen ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        displayedSessions.length === 0
+      ) {
+        return;
+      }
+
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const currentIndex = selectedSession
+          ? displayedSessions.findIndex((item) => item.id === selectedSession.id)
+          : -1;
+        const nextIndex =
+          event.key === "ArrowDown"
+            ? currentIndex < 0
+              ? 0
+              : Math.min(displayedSessions.length - 1, currentIndex + 1)
+            : currentIndex < 0
+              ? displayedSessions.length - 1
+              : Math.max(0, currentIndex - 1);
+        const nextSession = displayedSessions[nextIndex];
+        if (nextSession) {
+          setSelectedId(nextSession.id);
+          sessionRowRefs.current.get(nextSession.id)?.scrollIntoView({ block: "nearest" });
+        }
+      }
     };
-    for (const session of visibleSessions) {
-      buckets[getSessionDayBucket(session.updatedAt)].push(session);
-    }
-    const groups: Array<{ key: DayBucket; label: string; items: SessionRecord[] }> = [];
-    if (buckets.today.length > 0) {
-      groups.push({ key: "today", label: t("sessions.groupToday"), items: buckets.today });
-    }
-    if (buckets.yesterday.length > 0) {
-      groups.push({
-        key: "yesterday",
-        label: t("sessions.groupYesterday"),
-        items: buckets.yesterday
-      });
-    }
-    if (buckets.earlier.length > 0) {
-      groups.push({ key: "earlier", label: t("sessions.groupEarlier"), items: buckets.earlier });
-    }
-    return groups;
-  }, [t, visibleSessions]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    clientRuntime.isMobileClient,
+    conflictsModalOpen,
+    displayedSessions,
+    globalQuery,
+    materializeOpen,
+    mobileDetailOpen,
+    moreMenuOpen,
+    refineOpen,
+    rollbackOpen,
+    selectedSession,
+    setGlobalQuery,
+    viewMode
+  ]);
 
   const timelineGroups = useMemo(() => {
     const entries = (workspacesData?.dailyTimeline ?? []).filter((entry) => {
@@ -514,6 +902,22 @@ export function SessionsModule() {
       setDeviceFilter("all");
       setAdapterFilter("all");
     }
+    const appId = matched.adapterId.trim() || matched.agentLabel.trim() || "unknown";
+    const appKey = `app:${appId}`;
+    const wsId = matched.workspaceId.trim() || matched.workspaceName.trim();
+    const keysToExpand = isStandaloneSession(matched)
+      ? [appKey, `${appKey}:standalone`, "ws:standalone"]
+      : [appKey, `${appKey}:ws:${wsId}`, `ws:${wsId}`];
+    setCollapsedKeys((prev) => {
+      if (!keysToExpand.some((key) => prev.has(key))) {
+        return prev;
+      }
+      const next = new Set(prev);
+      for (const key of keysToExpand) {
+        next.delete(key);
+      }
+      return next;
+    });
     setSelectedId(matched.id);
     setViewMode("list");
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
@@ -645,6 +1049,9 @@ export function SessionsModule() {
 
   const renderSessionDetail = (session: SessionRecord) => {
     const status = sessionStatusMeta(session.status, locale);
+    const standalone = isStandaloneSession(session);
+    const scopeLabel = standalone ? t("sessions.standaloneLabel") : session.workspaceName.trim();
+    const showBranch = !standalone && session.branch.trim().length > 0;
     const isLocalDevice = Boolean(localDeviceId && session.deviceId === localDeviceId);
     const refinerEnabled = Boolean(settings?.refiner.enabled);
     const showMoreMenu = !refinerEnabled || Boolean(session.latestSnapshotId);
@@ -657,15 +1064,32 @@ export function SessionsModule() {
     return (
       <div className="space-y-6">
         <div>
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+            <span className="inline-flex items-center gap-1">
+              <Cpu className="h-3.5 w-3.5 shrink-0" />
+              <span>{session.agentLabel}</span>
+            </span>
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-border-strong)]" />
+            <span className="inline-flex items-center gap-1">
+              {standalone ? (
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Folder className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{scopeLabel}</span>
+            </span>
+          </div>
           <h2 className="text-[19px] font-semibold tracking-tight text-[var(--loom-text)]">
             {session.title}
           </h2>
           <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-[var(--loom-text-secondary)]">
             <StatusDot tone={status.tone} label={status.label} />
-            <span className="text-[var(--loom-border-strong)]">·</span>
-            <span>{session.workspaceName}</span>
-            <span className="text-[var(--loom-border-strong)]">·</span>
-            <span className="font-mono text-xs">{session.branch}</span>
+            {showBranch && (
+              <>
+                <span className="text-[var(--loom-border-strong)]">·</span>
+                <span className="font-mono text-xs">{session.branch}</span>
+              </>
+            )}
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span className="inline-flex items-center gap-1.5">
               <span>{session.deviceName}</span>
@@ -675,8 +1099,6 @@ export function SessionsModule() {
                 </span>
               )}
             </span>
-            <span className="text-[var(--loom-border-strong)]">·</span>
-            <span>{session.agentLabel}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
             <span>{t("sessions.turns", { count: session.turnCount })}</span>
             <span className="text-[var(--loom-border-strong)]">·</span>
@@ -880,10 +1302,109 @@ export function SessionsModule() {
     );
   };
 
+  const renderSessionRow = (session: SessionRecord, mode: SessionGroupMode) => {
+    const active = selectedSession?.id === session.id;
+    const status = sessionStatusMeta(session.status, locale);
+    const standalone = isStandaloneSession(session);
+    const scopeLabel = standalone ? t("sessions.standaloneLabel") : session.workspaceName.trim();
+    const isLocal = Boolean(localDeviceId && session.deviceId === localDeviceId);
+    const showBranch = !standalone && session.branch.trim().length > 0;
+    const paddingClass =
+      mode === "app"
+        ? "py-2.5 pr-4 pl-7 sm:pr-5 sm:pl-8"
+        : mode === "workspace"
+          ? "py-2.5 pr-4 pl-6 sm:pr-5 sm:pl-7"
+          : "px-4 py-3 sm:px-5";
+
+    return (
+      <button
+        key={session.id}
+        ref={(el) => {
+          if (el) {
+            sessionRowRefs.current.set(session.id, el);
+          } else {
+            sessionRowRefs.current.delete(session.id);
+          }
+        }}
+        type="button"
+        aria-current={active ? "true" : undefined}
+        onClick={() => {
+          setSelectedId(session.id);
+          if (typeof window !== "undefined" && window.innerWidth < 1024) {
+            setMobileDetailOpen(true);
+          }
+        }}
+        className={`flex min-h-[48px] w-full cursor-pointer flex-col justify-center border-b border-[var(--loom-border)] text-left transition-colors ${paddingClass} ${
+          active ? "bg-[var(--loom-selection)]" : "hover:bg-[var(--loom-surface-subtle)]/70"
+        }`}
+      >
+        <div className="flex w-full items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <StatusDot tone={status.tone} />
+            <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
+              {session.title}
+            </span>
+          </div>
+          <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
+            {formatRelativeIso(session.updatedAt, locale)}
+          </span>
+        </div>
+
+        {mode === "app" ? (
+          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+            <span className="truncate">{session.deviceName}</span>
+            {isLocal && (
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+                {t("sessions.localDeviceBadge")}
+              </span>
+            )}
+            <span className="shrink-0">·</span>
+            <span className="shrink-0">{t("sessions.turns", { count: session.turnCount })}</span>
+            {showBranch && (
+              <>
+                <span className="shrink-0">·</span>
+                <span className="truncate font-mono text-[11px]">{session.branch}</span>
+              </>
+            )}
+          </div>
+        ) : mode === "workspace" ? (
+          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+            <span className="truncate">
+              {session.agentLabel} · {session.deviceName}
+            </span>
+            {isLocal && (
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+                {t("sessions.localDeviceBadge")}
+              </span>
+            )}
+            <span className="shrink-0">·</span>
+            <span className="shrink-0">{t("sessions.turns", { count: session.turnCount })}</span>
+          </div>
+        ) : (
+          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+            <span className="truncate">
+              {session.agentLabel} · {scopeLabel} · {session.deviceName}
+            </span>
+            {isLocal && (
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+                {t("sessions.localDeviceBadge")}
+              </span>
+            )}
+          </div>
+        )}
+      </button>
+    );
+  };
+
   const openForks = overview?.activeForkCount ?? 0;
   const pendingQueue = overview?.pendingApplyQueue ?? [];
   const showMobileDetail = mobileDetailOpen && Boolean(selectedSession);
   const shortcutLabel = clientRuntime.clientOs === "macos" ? "⌘K" : "Ctrl K";
+  const selectedScopeLabel = selectedSession
+    ? isStandaloneSession(selectedSession)
+      ? t("sessions.standaloneLabel")
+      : selectedSession.workspaceName.trim()
+    : "";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -893,13 +1414,13 @@ export function SessionsModule() {
             <button
               type="button"
               onClick={() => setMobileDetailOpen(false)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md py-1 pr-2 text-[13px] font-medium text-[var(--loom-text)] hover:text-[var(--loom-accent-text)]"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md py-1 pr-2 text-[13px] font-medium text-[var(--loom-text)] hover:text-[var(--loom-accent-text)]"
             >
               <ArrowLeft className="h-4 w-4" />
               <span>{t("sessions.backToList")}</span>
             </button>
             <span className="truncate text-xs text-[var(--loom-text-muted)]">
-              {selectedSession.workspaceName}
+              {selectedSession.agentLabel} › {selectedScopeLabel}
             </span>
           </div>
           <div className="loom-scrollbar flex-1 overflow-y-auto px-4 py-5 sm:px-6">
@@ -952,56 +1473,88 @@ export function SessionsModule() {
         {viewMode === "list" ? (
           <div className="flex min-h-0 flex-1 flex-col">
             {(allSessions.length > 0 || hasActiveFilter) && (
-            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--loom-border)] px-4 py-2.5 sm:px-5 lg:px-6">
-              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--loom-text-muted)]" />
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  value={globalQuery}
-                  onChange={(e) => setGlobalQuery(e.target.value)}
-                  placeholder={t("sessions.searchPlaceholder")}
-                  className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-12 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
-                />
-                {!clientRuntime.isMobileClient && !globalQuery && (
-                  <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-[var(--loom-border)] bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-muted)] sm:inline-flex">
-                    {shortcutLabel}
-                  </kbd>
-                )}
+              <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--loom-border)] px-4 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:px-5 lg:px-6">
+                <div className="relative w-full sm:min-w-[200px] sm:max-w-xs sm:flex-1">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--loom-text-muted)]" />
+                  <input
+                    ref={searchInputRef}
+                    type="search"
+                    value={globalQuery}
+                    onChange={(e) => setGlobalQuery(e.target.value)}
+                    placeholder={t("sessions.searchPlaceholder")}
+                    className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-12 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
+                  />
+                  {!clientRuntime.isMobileClient && !globalQuery && (
+                    <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-[var(--loom-border)] bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-muted)] sm:inline-flex">
+                      {shortcutLabel}
+                    </kbd>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 sm:contents">
+                  <SegmentedControl
+                    size="sm"
+                    value={groupMode}
+                    onChange={setGroupMode}
+                    options={[
+                      { value: "app", label: t("sessions.groupByApp") },
+                      { value: "workspace", label: t("sessions.groupByWorkspace") },
+                      { value: "time", label: t("sessions.groupByTime") }
+                    ]}
+                  />
+
+                  {deviceOptions.length > 1 && (
+                    <select
+                      aria-label={t("sessions.filterDeviceAria")}
+                      value={deviceFilter}
+                      onChange={(e) => setDeviceFilter(e.target.value)}
+                      className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    >
+                      <option value="all">{t("sessions.filterAllDevices")}</option>
+                      {deviceOptions.map(([id, name]) => (
+                        <option key={id} value={id}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {adapterOptions.length > 1 && groupMode !== "app" && (
+                    <select
+                      aria-label={t("sessions.filterAgentAria")}
+                      value={adapterFilter}
+                      onChange={(e) => setAdapterFilter(e.target.value)}
+                      className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
+                    >
+                      <option value="all">{t("sessions.filterAllAgents")}</option>
+                      {adapterOptions.map(([id, label]) => (
+                        <option key={id} value={id}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {(groupMode === "app" || groupMode === "workspace") &&
+                    activeCollapsibleKeys.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={searchActive}
+                        onClick={handleToggleExpandAll}
+                        className="ml-auto inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-[var(--loom-text-muted)] transition-colors hover:bg-[var(--loom-surface-subtle)] hover:text-[var(--loom-text)] disabled:cursor-default disabled:opacity-45"
+                      >
+                        {hasAnyCollapsed ? (
+                          <ChevronsUpDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronsDownUp className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {hasAnyCollapsed ? t("sessions.expandAll") : t("sessions.collapseAll")}
+                        </span>
+                      </button>
+                    )}
+                </div>
               </div>
-
-              {deviceOptions.length > 1 && (
-                <select
-                  aria-label={t("sessions.filterDeviceAria")}
-                  value={deviceFilter}
-                  onChange={(e) => setDeviceFilter(e.target.value)}
-                  className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
-                >
-                  <option value="all">{t("sessions.filterAllDevices")}</option>
-                  {deviceOptions.map(([id, name]) => (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              {adapterOptions.length > 1 && (
-                <select
-                  aria-label={t("sessions.filterAgentAria")}
-                  value={adapterFilter}
-                  onChange={(e) => setAdapterFilter(e.target.value)}
-                  className="h-8 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 text-xs text-[var(--loom-text-secondary)] focus:border-[var(--loom-accent)] focus:outline-none"
-                >
-                  <option value="all">{t("sessions.filterAllAgents")}</option>
-                  {adapterOptions.map(([id, label]) => (
-                    <option key={id} value={id}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
             )}
 
             {(openForks > 0 || pendingQueue.length > 0) && (
@@ -1176,61 +1729,155 @@ export function SessionsModule() {
               </div>
             ) : (
               <div className="flex min-h-0 flex-1">
-                <div className="loom-scrollbar w-full shrink-0 overflow-y-auto lg:w-[340px] lg:border-r lg:border-[var(--loom-border)] xl:w-[380px]">
-                  {groupedSessions.map((group) => (
-                    <div key={group.key}>
-                      <div className="sticky top-0 z-10 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 py-1.5 text-[11px] font-medium text-[var(--loom-text-muted)] backdrop-blur-xs sm:px-5">
-                        {group.label}
-                      </div>
-                      {group.items.map((session) => {
-                        const active = selectedSession?.id === session.id;
-                        const status = sessionStatusMeta(session.status, locale);
-                        const isLocal = Boolean(
-                          localDeviceId && session.deviceId === localDeviceId
-                        );
+                <div className="loom-scrollbar w-full shrink-0 overflow-y-auto lg:w-[360px] lg:border-r lg:border-[var(--loom-border)] xl:w-[400px]">
+                  {groupMode === "app"
+                    ? appTree.map((app) => {
+                        const appExpanded = isGroupExpanded(app.key);
                         return (
-                          <button
-                            key={session.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(session.id);
-                              if (typeof window !== "undefined" && window.innerWidth < 1024) {
-                                setMobileDetailOpen(true);
-                              }
-                            }}
-                            className={`w-full cursor-pointer border-b border-[var(--loom-border)] px-4 py-3.5 text-left transition-colors sm:px-5 ${
-                              active
-                                ? "bg-[var(--loom-selection)]"
-                                : "hover:bg-[var(--loom-surface-subtle)]/70"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
+                          <div key={app.key}>
+                            <button
+                              type="button"
+                              aria-expanded={appExpanded}
+                              onClick={() => toggleGroupCollapse(app.key)}
+                              className="sticky top-0 z-10 flex min-h-[38px] w-full cursor-pointer items-center justify-between gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/90 px-3.5 py-2 text-left backdrop-blur-xs transition-colors hover:bg-[var(--loom-surface-hover)]/80 sm:px-4"
+                            >
                               <div className="flex min-w-0 items-center gap-2">
-                                <StatusDot tone={status.tone} />
-                                <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-                                  {session.title}
+                                {appExpanded ? (
+                                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                )}
+                                <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                <span className="truncate text-[12.5px] font-semibold text-[var(--loom-text)]">
+                                  {app.label}
                                 </span>
                               </div>
-                              <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
-                                {formatRelativeIso(session.updatedAt, locale)}
+                              <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--loom-text-muted)]">
+                                {app.totalCount}
                               </span>
-                            </div>
-                            <div className="mt-1 flex items-center gap-1.5 truncate pl-4 text-xs text-[var(--loom-text-muted)]">
-                              <span className="truncate">
-                                {session.agentLabel} · {session.workspaceName} ·{" "}
-                                {session.deviceName}
-                              </span>
-                              {isLocal && (
-                                <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
-                                  {t("sessions.localDeviceBadge")}
-                                </span>
-                              )}
-                            </div>
-                          </button>
+                            </button>
+
+                            {appExpanded && (
+                              <div>
+                                {app.workspaces.map((ws) => {
+                                  const wsExpanded = isGroupExpanded(ws.key);
+                                  return (
+                                    <div key={ws.key}>
+                                      <button
+                                        type="button"
+                                        aria-expanded={wsExpanded}
+                                        onClick={() => toggleGroupCollapse(ws.key)}
+                                        className="flex min-h-[36px] w-full cursor-pointer items-center justify-between gap-2 border-b border-[var(--loom-border)]/70 bg-[var(--loom-surface)] py-1.5 pr-3.5 pl-5 text-left transition-colors hover:bg-[var(--loom-surface-subtle)]/60 sm:pr-4 sm:pl-6"
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          {wsExpanded ? (
+                                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          ) : (
+                                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          )}
+                                          <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          <span className="truncate text-xs font-medium text-[var(--loom-text-secondary)]">
+                                            {ws.name}
+                                          </span>
+                                        </div>
+                                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--loom-text-muted)]">
+                                          {ws.sessions.length}
+                                        </span>
+                                      </button>
+
+                                      {wsExpanded &&
+                                        ws.sessions.map((session) =>
+                                          renderSessionRow(session, "app")
+                                        )}
+                                    </div>
+                                  );
+                                })}
+
+                                {app.standaloneKey && app.standaloneSessions.length > 0 && (() => {
+                                  const standaloneKey = app.standaloneKey;
+                                  const standaloneExpanded = isGroupExpanded(standaloneKey);
+                                  return (
+                                    <div key={standaloneKey}>
+                                      <button
+                                        type="button"
+                                        aria-expanded={standaloneExpanded}
+                                        onClick={() => toggleGroupCollapse(standaloneKey)}
+                                        className="flex min-h-[36px] w-full cursor-pointer items-center justify-between gap-2 border-b border-[var(--loom-border)]/70 bg-[var(--loom-surface)] py-1.5 pr-3.5 pl-5 text-left transition-colors hover:bg-[var(--loom-surface-subtle)]/60 sm:pr-4 sm:pl-6"
+                                      >
+                                        <div className="flex min-w-0 items-center gap-2">
+                                          {standaloneExpanded ? (
+                                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          ) : (
+                                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          )}
+                                          <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                          <span className="truncate text-xs font-medium text-[var(--loom-text-secondary)]">
+                                            {t("sessions.standaloneGroup")}
+                                          </span>
+                                        </div>
+                                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--loom-text-muted)]">
+                                          {app.standaloneSessions.length}
+                                        </span>
+                                      </button>
+
+                                      {standaloneExpanded &&
+                                        app.standaloneSessions.map((session) =>
+                                          renderSessionRow(session, "app")
+                                        )}
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            )}
+                          </div>
                         );
-                      })}
-                    </div>
-                  ))}
+                      })
+                    : groupMode === "workspace"
+                      ? workspaceGroups.map((group) => {
+                          const groupExpanded = isGroupExpanded(group.key);
+                          return (
+                            <div key={group.key}>
+                              <button
+                                type="button"
+                                aria-expanded={groupExpanded}
+                                onClick={() => toggleGroupCollapse(group.key)}
+                                className="sticky top-0 z-10 flex min-h-[38px] w-full cursor-pointer items-center justify-between gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/90 px-3.5 py-2 text-left backdrop-blur-xs transition-colors hover:bg-[var(--loom-surface-hover)]/80 sm:px-4"
+                              >
+                                <div className="flex min-w-0 items-center gap-2">
+                                  {groupExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                  )}
+                                  {group.isStandalone ? (
+                                    <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                  ) : (
+                                    <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                                  )}
+                                  <span className="truncate text-[12.5px] font-semibold text-[var(--loom-text)]">
+                                    {group.name}
+                                  </span>
+                                </div>
+                                <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--loom-text-muted)]">
+                                  {group.sessions.length}
+                                </span>
+                              </button>
+
+                              {groupExpanded &&
+                                group.sessions.map((session) =>
+                                  renderSessionRow(session, "workspace")
+                                )}
+                            </div>
+                          );
+                        })
+                      : timeGroups.map((group) => (
+                          <div key={group.key}>
+                            <div className="sticky top-0 z-10 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 py-1.5 text-[11px] font-medium text-[var(--loom-text-muted)] backdrop-blur-xs sm:px-5">
+                              {group.label}
+                            </div>
+                            {group.items.map((session) => renderSessionRow(session, "time"))}
+                          </div>
+                        ))}
                 </div>
 
                 <div className="loom-scrollbar hidden min-w-0 flex-1 overflow-y-auto lg:block">
@@ -1318,7 +1965,9 @@ export function SessionsModule() {
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
                                     <span className="font-medium text-[var(--loom-text)]">
-                                      {entry.workspaceName}
+                                      {isStandaloneWorkspace(entry.workspaceId, entry.workspaceName)
+                                        ? t("sessions.standaloneLabel")
+                                        : entry.workspaceName}
                                     </span>
                                     <span>·</span>
                                     <span>{entry.deviceName}</span>
@@ -1765,13 +2414,13 @@ export function SessionsModule() {
             <p className="text-[var(--loom-text-secondary)]">
               {locale === "zh-CN" ? (
                 <>
-                  将 <strong>{selectedSession.workspaceName}</strong> 恢复到快照{" "}
+                  将 <strong>{selectedScopeLabel}</strong> 恢复到快照{" "}
                   <span className="font-mono text-xs">{selectedSession.latestSnapshotId}</span>
                   ，恢复前会自动备份当前状态。
                 </>
               ) : (
                 <>
-                  Restore <strong>{selectedSession.workspaceName}</strong> to snapshot{" "}
+                  Restore <strong>{selectedScopeLabel}</strong> to snapshot{" "}
                   <span className="font-mono text-xs">{selectedSession.latestSnapshotId}</span>.
                   A backup snapshot of the current state is saved first.
                 </>

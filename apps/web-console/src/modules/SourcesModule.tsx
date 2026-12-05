@@ -33,6 +33,7 @@ import {
   usePeerAdapterTemplatesQuery,
   usePrepareWorkspaceEnvMutation,
   useSaveAdapterMutation,
+  useSyncNowMutation,
   useUpdateWorkspaceMappingMutation,
   useUpdateWorkspaceSyncModeMutation,
   useValidateAdapterMutation,
@@ -167,6 +168,7 @@ export function SourcesModule() {
   const validateMutation = useValidateAdapterMutation();
   const dryRunMutation = useDryRunAdapterMutation();
   const saveAdapterMutation = useSaveAdapterMutation();
+  const syncNowMutation = useSyncNowMutation();
   const deleteAdapterMutation = useDeleteAdapterMutation();
 
   const updateMappingMutation = useUpdateWorkspaceMappingMutation();
@@ -248,9 +250,10 @@ export function SourcesModule() {
       });
       setAddingAgent(false);
       setInspectResult(null);
+      void syncNowMutation.mutateAsync().catch(() => {});
       pushToast({
         tone: "success",
-        title: t("sources.savedToast", { id: saved.adapterId })
+        title: t("sessions.savedAndSyncing", { id: saved.adapterId })
       });
     } catch (err) {
       pushToast({
@@ -307,9 +310,10 @@ export function SourcesModule() {
       setValidateRes(null);
       setEditorDryRun(null);
       setAddingAgent(false);
+      void syncNowMutation.mutateAsync().catch(() => {});
       pushToast({
         tone: "success",
-        title: t("sources.savedToast", { id: saved.adapterId })
+        title: t("sessions.savedAndSyncing", { id: saved.adapterId })
       });
     } catch (err) {
       pushToast({

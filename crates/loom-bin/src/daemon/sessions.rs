@@ -9,40 +9,84 @@ use loom_core::uhl::{RefinementRequest, format_utc_millis, request_openai_refine
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AppState, measure_resources, resolve_primary_workspace};
+use super::{AppState, DaemonRuntime, measure_resources, resolve_primary_workspace};
 use crate::state_io::{normalize_user_path, write_json_atomic};
+
+fn is_standalone_workspace(workspace_id: &str) -> bool {
+    let lower = workspace_id.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "default-workspace" | "standalone" | "unassigned" | "unknown" | "none"
+        )
+}
+
+fn resolve_device_display_name(rt: &DaemonRuntime, device_id: &str) -> String {
+    if rt.profile.device_id == device_id {
+        return rt.profile.device_name.clone();
+    }
+    if let Some(peer) = rt.peers.iter().find(|p| p.id == device_id) {
+        return peer.name.clone();
+    }
+    if let Some(inbound) = rt.inbound_peers.get(device_id) {
+        return inbound.device_name.clone();
+    }
+    device_id.to_string()
+}
+
+fn resolve_workspace_display_name(rt: &DaemonRuntime, workspace_id: &str) -> (bool, String) {
+    if is_standalone_workspace(workspace_id) {
+        return (true, String::new());
+    }
+    if let Some(ws) = rt
+        .workspaces
+        .iter()
+        .find(|w| w.get("id").and_then(Value::as_str) == Some(workspace_id))
+        && let Some(name) = ws.get("name").and_then(Value::as_str)
+    {
+        return (false, name.to_string());
+    }
+    (false, workspace_id.to_string())
+}
+
+fn format_session_hit(rt: &DaemonRuntime, h: &loom_core::catalog::SearchHit) -> Value {
+    let (is_standalone, workspace_name) = resolve_workspace_display_name(rt, &h.workspace_id);
+    let device_name = resolve_device_display_name(rt, &h.device_id);
+    let updated_at = h
+        .published_at
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format_utc_millis(Utc::now()));
+    json!({
+        "id": h.record_id,
+        "title": h.summary,
+        "workspaceId": h.workspace_id,
+        "workspaceName": workspace_name,
+        "isStandalone": is_standalone,
+        "deviceId": h.device_id,
+        "deviceName": device_name,
+        "adapterId": h.adapter_id,
+        "agentLabel": h.adapter_id,
+        "branch": if is_standalone { "" } else { "main" },
+        "syncStage": "authorized_closure_ready",
+        "quality": "observed",
+        "status": "ready",
+        "turnCount": 1,
+        "summary": h.summary,
+        "updatedAt": updated_at,
+        "canResumeLocally": true,
+        "checkpointRef": h.checkpoint_ref
+    })
+}
 
 pub(super) async fn get_overview(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
     let hits = rt
         .engine
         .catalog
-        .search("", None, None, 50)
+        .search("", None, None, 100)
         .unwrap_or_default();
-    let sessions: Vec<Value> = hits
-        .iter()
-        .map(|h| {
-            json!({
-                "id": h.record_id,
-                "title": h.summary,
-                "workspaceId": h.workspace_id,
-                "workspaceName": h.workspace_id,
-                "deviceId": h.device_id,
-                "deviceName": h.device_id,
-                "adapterId": h.adapter_id,
-                "agentLabel": h.adapter_id,
-                "branch": "main",
-                "syncStage": "authorized_closure_ready",
-                "quality": "observed",
-                "status": "ready",
-                "turnCount": 1,
-                "summary": h.summary,
-                "updatedAt": format_utc_millis(Utc::now()),
-                "canResumeLocally": true,
-                "checkpointRef": h.checkpoint_ref
-            })
-        })
-        .collect();
+    let sessions: Vec<Value> = hits.iter().map(|h| format_session_hit(&rt, h)).collect();
     let configured_ids: std::collections::BTreeSet<&str> =
         rt.peers.iter().map(|p| p.id.as_str()).collect();
     let now = Utc::now();
@@ -95,29 +139,9 @@ pub(super) async fn get_sessions(
         )
         .unwrap_or_default();
     let items: Vec<Value> = hits
-        .into_iter()
+        .iter()
         .filter(|h| query.device_id.as_deref().is_none_or(|d| d == h.device_id))
-        .map(|h| {
-            json!({
-                "id": h.record_id,
-                "title": h.summary,
-                "workspaceId": h.workspace_id,
-                "workspaceName": h.workspace_id,
-                "deviceId": h.device_id,
-                "deviceName": h.device_id,
-                "adapterId": h.adapter_id,
-                "agentLabel": h.adapter_id,
-                "branch": "main",
-                "syncStage": "authorized_closure_ready",
-                "quality": "observed",
-                "status": "ready",
-                "turnCount": 1,
-                "summary": h.summary,
-                "updatedAt": format_utc_millis(Utc::now()),
-                "canResumeLocally": true,
-                "checkpointRef": h.checkpoint_ref
-            })
-        })
+        .map(|h| format_session_hit(&rt, h))
         .collect();
     Json(Value::Array(items))
 }

@@ -138,7 +138,27 @@ export function createInitialDemoState(): DemoStoreSnapshot {
           canResumeLocally: false,
           resumeBlockedReason: "部分记录仍在同步中，点击「同步」可重新拉取。",
           checkpointRef: "chk_demo_app_0088"
-        }
+        },
+      {
+        id: "sess_demo_standalone",
+        title: "排查局域网端口与防火墙策略",
+        workspaceId: "default-workspace",
+        workspaceName: "",
+        isStandalone: true,
+        deviceId: "dev_alice_mac",
+        deviceName: "alice-mac",
+        adapterId: "codeagent-a",
+        agentLabel: "CodeAgent-A",
+        branch: "",
+        syncStage: "authorized_closure_ready",
+        quality: "observed",
+        status: "ready",
+        turnCount: 6,
+        summary: "完成了局域网端口连通性与本地防火墙规则核查，记录了跨路由排障步骤。",
+        updatedAt: minAgo(9),
+        canResumeLocally: true,
+        checkpointRef: "cp_demo_standalone"
+      }
       ]
     },
     adapters: {
