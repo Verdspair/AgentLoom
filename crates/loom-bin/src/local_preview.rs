@@ -527,9 +527,10 @@ pub fn preview_app_scope(raw_dir: &str) -> Result<AppScopePreview, String> {
 }
 
 fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut container_roots = Vec::new();
+    let mut ordered = Vec::new();
+    let mut seen = BTreeSet::new();
 
+    let mut dot_dirs = Vec::new();
     if let Ok(entries) = fs::read_dir(home) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -546,32 +547,34 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
                     .map(|m| m.is_dir() && !m.is_symlink())
                     .unwrap_or(false)
                 {
-                    candidates.push(path);
+                    dot_dirs.push(path);
                 }
             }
         }
     }
+    dot_dirs.sort();
+    for p in dot_dirs {
+        if seen.insert(p.clone()) {
+            ordered.push(p);
+        }
+    }
 
-    container_roots.push(home.join(".local").join("share"));
-    container_roots.push(home.join(".config"));
+    let mut container_roots = vec![home.join(".local").join("share"), home.join(".config")];
     #[cfg(target_os = "macos")]
     {
         container_roots.push(home.join("Library").join("Application Support"));
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            container_roots.push(PathBuf::from(appdata));
-        }
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            container_roots.push(PathBuf::from(local_appdata));
-        }
+        container_roots.push(home.join("AppData").join("Roaming"));
+        container_roots.push(home.join("AppData").join("Local"));
     }
 
     for parent in container_roots {
         let Ok(entries) = fs::read_dir(&parent) else {
             continue;
         };
+        let mut tier = Vec::new();
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else {
@@ -585,14 +588,18 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
                 .map(|m| m.is_dir() && !m.is_symlink())
                 .unwrap_or(false)
             {
-                candidates.push(path);
+                tier.push(path);
+            }
+        }
+        tier.sort();
+        for p in tier {
+            if seen.insert(p.clone()) {
+                ordered.push(p);
             }
         }
     }
 
-    candidates.sort();
-    candidates.dedup();
-    candidates
+    ordered
 }
 
 pub fn discover_local_apps_in_home(home: &Path, max_duration: Duration) -> Vec<DiscoveredLocalApp> {
@@ -605,8 +612,8 @@ pub fn discover_local_apps_in_home(home: &Path, max_duration: Duration) -> Vec<D
         if Instant::now() >= deadline {
             break;
         }
-        let per_app_deadline = deadline.min(Instant::now() + Duration::from_millis(260));
-        let (files, _denied, _partial) = collect_sessions_bfs(&cand, 5, 400, 60, per_app_deadline);
+        let per_app_deadline = deadline.min(Instant::now() + Duration::from_millis(180));
+        let (files, _denied, _partial) = collect_sessions_bfs(&cand, 5, 350, 60, per_app_deadline);
         if files.is_empty() {
             continue;
         }
@@ -658,7 +665,7 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    discover_local_apps_in_home(&home, Duration::from_millis(3500))
+    discover_local_apps_in_home(&home, Duration::from_millis(4500))
 }
 
 #[cfg(test)]
