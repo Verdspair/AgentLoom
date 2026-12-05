@@ -147,7 +147,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         isStandalone: true,
         deviceId: "dev_alice_mac",
         deviceName: "alice-mac",
-        adapterId: "codeagent-a",
+        adapterId: "demo-cli",
         agentLabel: "CodeAgent-A",
         branch: "",
         syncStage: "authorized_closure_ready",
