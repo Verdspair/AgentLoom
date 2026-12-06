@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::Utc;
 use loom_adapter::parse_adapter_yaml;
-use loom_core::pipeline::SyncPipeline;
+use loom_core::pipeline::{SyncBundle, SyncPipeline};
 use loom_core::uhl::format_utc_millis;
 use loom_net::diagnostics::diagnose_peer;
 use loom_net::discovery::discover_lan_peers_comprehensive;
@@ -34,6 +34,19 @@ fn header_str(headers: &HeaderMap, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+pub(super) fn caller_device_id(headers: &HeaderMap) -> Option<String> {
+    header_str(headers, "x-agentloom-device-id")
+}
+
+pub(super) fn record_inbound_peer_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+    received_delta: usize,
+    served_delta: usize,
+) {
+    record_inbound_peer(state, headers, received_delta, served_delta);
 }
 
 fn record_inbound_peer(
@@ -128,6 +141,7 @@ pub(super) async fn get_peer_info(
         min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
         max_compatible_protocol: MAX_COMPATIBLE_PROTOCOL,
         capabilities: default_capabilities(),
+        policy_digest: Some(rt.engine.mesh_policies().policy_digest()),
     })
 }
 
@@ -189,8 +203,27 @@ pub(super) async fn get_peer_bundles(
     headers: HeaderMap,
 ) -> Json<Vec<String>> {
     record_inbound_peer(&state, &headers, 0, 0);
+    let caller_id = caller_device_id(&headers);
     let rt = state.runtime.lock().expect("runtime mutex");
-    Json(rt.engine.store.list_all_bundle_ids().unwrap_or_default())
+    let local_id = rt.profile.device_id.clone();
+    let all_ids = rt.engine.store.list_all_bundle_ids().unwrap_or_default();
+    let Some(target_peer) = caller_id else {
+        return Json(all_ids);
+    };
+    let policies = rt.engine.mesh_policies();
+    let filtered: Vec<String> = all_ids
+        .into_iter()
+        .filter(|id| {
+            let Ok(bytes) = rt.engine.store.read_bundle(id) else {
+                return false;
+            };
+            let Ok(bundle) = serde_json::from_slice::<SyncBundle>(&bytes) else {
+                return false;
+            };
+            SyncPipeline::bundle_allowed_outbound(policies, &local_id, &target_peer, &bundle)
+        })
+        .collect();
+    Json(filtered)
 }
 
 pub(super) async fn get_peer_bundle_by_id(
@@ -198,9 +231,26 @@ pub(super) async fn get_peer_bundle_by_id(
     headers: HeaderMap,
     AxumPath(bundle_id): AxumPath<String>,
 ) -> impl IntoResponse {
+    let caller_id = caller_device_id(&headers);
     let bytes_res = {
         let rt = state.runtime.lock().expect("runtime mutex");
-        rt.engine.store.read_bundle(&bundle_id)
+        let raw = rt.engine.store.read_bundle(&bundle_id);
+        match (raw, caller_id) {
+            (Ok(bytes), Some(target_peer)) => {
+                if let Ok(bundle) = serde_json::from_slice::<SyncBundle>(&bytes)
+                    && !SyncPipeline::bundle_allowed_outbound(
+                        rt.engine.mesh_policies(),
+                        &rt.profile.device_id,
+                        &target_peer,
+                        &bundle,
+                    )
+                {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Ok(bytes)
+            }
+            (other, _) => other,
+        }
     };
     match bytes_res {
         Ok(bytes) => {
@@ -216,24 +266,38 @@ pub(super) async fn post_peer_bundle(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let sender_header = caller_device_id(&headers);
     let ingest_res = {
         let mut rt = state.runtime.lock().expect("runtime mutex");
-        SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &body)
+        let local_id = rt.profile.device_id.clone();
+        let sender_id = sender_header.unwrap_or_else(|| {
+            serde_json::from_slice::<SyncBundle>(&body)
+                .map(|b| b.origin_device)
+                .unwrap_or_else(|_| "unknown-peer".to_string())
+        });
+        SyncPipeline::ingest_bundle_bytes_with_policy(&mut rt.engine, &local_id, &sender_id, &body)
     };
     match ingest_res {
-        Ok(Some(bundle)) => {
+        Ok((Some(bundle), _)) => {
             record_inbound_peer(&state, &headers, 1, 0);
             (
                 StatusCode::OK,
                 Json(json!({"ingested": true, "bundleId": bundle.bundle_id})),
             )
         }
-        Ok(None) => {
+        Ok((None, filtered)) => {
             record_inbound_peer(&state, &headers, 0, 0);
-            (
-                StatusCode::OK,
-                Json(json!({"ingested": false, "duplicate": true})),
-            )
+            if filtered {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ingested": false, "filteredByPolicy": true})),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ingested": false, "duplicate": true})),
+                )
+            }
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -252,6 +316,11 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
         .map(|p| {
             seen_ids.insert(p.id.clone());
             let st = rt.peer_stats.get(&p.id);
+            let policy = rt
+                .engine
+                .mesh_policies()
+                .effective_pair(&rt.profile.device_id, &p.id)
+                .view_for(&rt.profile.device_id, &p.id);
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -266,7 +335,8 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 "protocolVersion": st.and_then(|s| s.protocol_version),
                 "compatibility": st.and_then(|s| s.compatibility),
                 "compatibilityDetail": st.and_then(|s| s.compatibility_detail.clone()),
-                "addedAt": format_utc_millis(p.added_at)
+                "addedAt": format_utc_millis(p.added_at),
+                "policy": policy
             })
         })
         .collect();
@@ -297,7 +367,12 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
             "protocolVersion": inbound.protocol_version,
             "compatibility": compat,
             "compatibilityDetail": "Connected via inbound LAN sync",
-            "addedAt": format_utc_millis(inbound.first_seen_at)
+            "addedAt": format_utc_millis(inbound.first_seen_at),
+            "policy": rt
+                .engine
+                .mesh_policies()
+                .effective_pair(&rt.profile.device_id, &inbound.device_id)
+                .view_for(&rt.profile.device_id, &inbound.device_id)
         }));
     }
 
@@ -497,13 +572,21 @@ pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
             "latencyMs": latency,
             "transportMode": if online { "direct-lan-http" } else { "offline" }
         }));
+        let policy = rt
+            .engine
+            .mesh_policies()
+            .effective_pair(&rt.profile.device_id, &peer.id)
+            .view_for(&rt.profile.device_id, &peer.id);
         edges.push(json!({
             "id": format!("edge-{}", peer.id),
             "source": rt.profile.device_id,
             "target": peer.id,
             "protocolLabel": "LAN HTTP Sync",
             "state": if online { "direct" } else { "offline" },
-            "latencyMs": latency
+            "latencyMs": latency,
+            "direction": policy.direction,
+            "isCustom": policy.is_custom,
+            "relayEnabled": policy.relay_enabled
         }));
     }
     for inbound in rt.inbound_peers.values() {
@@ -523,13 +606,21 @@ pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
             "latencyMs": null,
             "transportMode": "direct-lan-http"
         }));
+        let policy = rt
+            .engine
+            .mesh_policies()
+            .effective_pair(&rt.profile.device_id, &inbound.device_id)
+            .view_for(&rt.profile.device_id, &inbound.device_id);
         edges.push(json!({
             "id": format!("edge-in-{}", inbound.device_id),
-            "source": inbound.device_id,
-            "target": rt.profile.device_id,
+            "source": rt.profile.device_id,
+            "target": inbound.device_id,
             "protocolLabel": "LAN HTTP Sync",
             "state": "direct",
-            "latencyMs": null
+            "latencyMs": null,
+            "direction": policy.direction,
+            "isCustom": policy.is_custom,
+            "relayEnabled": policy.relay_enabled
         }));
     }
     Json(json!({

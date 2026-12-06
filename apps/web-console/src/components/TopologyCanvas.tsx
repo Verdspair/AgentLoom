@@ -24,6 +24,7 @@ import { EmptyState } from "./StatusPrimitives";
 interface DeviceNodeData extends Record<string, unknown> {
   device: MeshDevice;
   selected: boolean;
+  interactivePolicy: boolean;
 }
 
 type DeviceFlowNode = Node<DeviceNodeData, "deviceNode">;
@@ -75,7 +76,7 @@ function platformLabel(
 }
 
 function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
-  const { device, selected } = data;
+  const { device, selected, interactivePolicy } = data;
   const { t } = useI18n();
 
   return (
@@ -84,6 +85,10 @@ function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
         selected
           ? "border-[var(--loom-accent)] bg-[var(--loom-surface)]"
           : "border-[var(--loom-border)] bg-[var(--loom-surface)]"
+      } ${
+        !device.isLocal && interactivePolicy
+          ? "cursor-pointer hover:border-[var(--loom-border-strong)]"
+          : ""
       }`}
     >
       <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-[var(--loom-border-strong)]" />
@@ -133,14 +138,21 @@ export function TopologyCanvas({
   devices,
   edges,
   selectedDeviceId,
-  onSelectDevice
+  onSelectDevice,
+  onOpenPeerPolicy
 }: {
   devices: MeshDevice[];
   edges: MeshEdge[];
   selectedDeviceId: string | null;
   onSelectDevice: (deviceId: string) => void;
+  onOpenPeerPolicy?: (peerId: string) => void;
 }) {
   const { locale, t } = useI18n();
+
+  const localDeviceIds = useMemo(
+    () => new Set(devices.filter((d) => d.isLocal).map((d) => d.deviceId)),
+    [devices]
+  );
 
   const flowNodes = useMemo<DeviceFlowNode[]>(() => {
     const locals = devices.filter((d) => d.isLocal);
@@ -161,42 +173,84 @@ export function TopologyCanvas({
         position,
         data: {
           device,
-          selected: selectedDeviceId === device.deviceId
+          selected: selectedDeviceId === device.deviceId,
+          interactivePolicy: Boolean(onOpenPeerPolicy)
         }
       };
     });
-  }, [devices, selectedDeviceId]);
+  }, [devices, onOpenPeerPolicy, selectedDeviceId]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     return edges.map((edge) => {
-      const stroke = edge.state === "direct" ? "#16a34a" : "#9ca3af";
-      const label =
+      const direction = edge.direction ?? "bidirectional";
+      const latencyOrOffline =
         edge.latencyMs !== null ? `${edge.latencyMs} ms` : translate(locale, "devices.offline");
+      const isDirect = edge.state === "direct";
+
+      let stroke = "#16a34a";
+      let label = `⇄ ${latencyOrOffline}`;
+      let animated = isDirect;
+      let strokeDasharray: string | undefined = edge.state === "offline" ? "4 4" : undefined;
+      let includeStart = true;
+      let includeEnd = true;
+
+      if (direction === "paused") {
+        stroke = "#9ca3af";
+        label = `⏸ ${t("devices.dirPaused")}`;
+        animated = false;
+        strokeDasharray = "4 4";
+        includeStart = false;
+        includeEnd = false;
+      } else if (direction === "send_only") {
+        stroke = "#d97706";
+        label = `→ ${latencyOrOffline}`;
+        animated = isDirect;
+        includeStart = false;
+        includeEnd = true;
+      } else if (direction === "receive_only") {
+        stroke = "#2563eb";
+        label = `← ${latencyOrOffline}`;
+        animated = isDirect;
+        includeStart = true;
+        includeEnd = false;
+      }
+
+      const arrowMarker = {
+        type: MarkerType.ArrowClosed,
+        color: stroke,
+        width: 12,
+        height: 12
+      };
+
       return {
         id: edge.id,
         source: edge.source,
         target: edge.target,
         label,
-        animated: edge.state === "direct",
+        animated,
+        interactionWidth: 20,
         style: {
           stroke,
-          strokeWidth: 1.5,
-          strokeDasharray: edge.state === "offline" ? "4 4" : undefined
+          strokeWidth: 1.75,
+          strokeDasharray,
+          cursor: onOpenPeerPolicy ? "pointer" : undefined
         },
         labelStyle: {
           fontSize: 11,
-          fill: "#71717a",
+          fill: stroke,
           fontWeight: 500
         },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: stroke,
-          width: 12,
-          height: 12
-        }
+        labelBgStyle: {
+          fill: "var(--loom-surface)",
+          fillOpacity: 0.92
+        },
+        labelBgPadding: [6, 3] as [number, number],
+        labelBgBorderRadius: 6,
+        markerStart: includeStart ? arrowMarker : undefined,
+        markerEnd: includeEnd ? arrowMarker : undefined
       };
     });
-  }, [edges, locale]);
+  }, [edges, locale, onOpenPeerPolicy, t]);
 
   if (devices.length === 0) {
     return (
@@ -212,7 +266,21 @@ export function TopologyCanvas({
         nodes={flowNodes}
         edges={flowEdges}
         nodeTypes={NODE_TYPES}
-        onNodeClick={(_, node) => onSelectDevice(node.id)}
+        onNodeClick={(_, node) => {
+          onSelectDevice(node.id);
+          if (!node.data.device.isLocal) {
+            onOpenPeerPolicy?.(node.id);
+          }
+        }}
+        onEdgeClick={(_, edge) => {
+          const peerId = localDeviceIds.has(edge.source)
+            ? edge.target
+            : localDeviceIds.has(edge.target)
+              ? edge.source
+              : edge.target;
+          onSelectDevice(peerId);
+          onOpenPeerPolicy?.(peerId);
+        }}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         proOptions={{ hideAttribution: true }}

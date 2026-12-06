@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
+use crate::policy::{
+    CatalogSummaryApp, CatalogSummaryResponse, CatalogSummarySession, CatalogSummaryWorkspace,
+    is_standalone_workspace_id,
+};
 use crate::uhl::{UhlBatch, format_utc_millis};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +529,181 @@ impl CatalogIndex {
             self.publish_uhl_batch(batch, meta)?;
         }
         Ok(())
+    }
+
+    pub fn build_catalog_summary(
+        &self,
+        owner_device_id: &str,
+        owner_device_name: &str,
+        filter_device_id: Option<&str>,
+        adapter_display_names: &std::collections::BTreeMap<String, String>,
+        workspace_display_names: &std::collections::BTreeMap<String, String>,
+        limit: usize,
+    ) -> Result<CatalogSummaryResponse> {
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT r.record_id, r.workspace_id, r.checkpoint_ref, r.adapter_id, r.device_id, r.summary, r.payload_json, b.published_at
+             FROM uhl_records r
+             LEFT JOIN uhl_batches b
+               ON r.workspace_id = b.workspace_id AND r.checkpoint_ref = b.checkpoint_ref
+             WHERE r.kind = 'SessionDigest'
+               AND (?1 IS NULL OR r.device_id = ?1)
+             ORDER BY COALESCE(b.published_at, '') DESC, r.checkpoint_ref DESC, r.record_id ASC
+             LIMIT ?2",
+        )?;
+
+        struct RawRow {
+            record_id: String,
+            workspace_id: String,
+            checkpoint_ref: String,
+            adapter_id: String,
+            summary: String,
+            payload_json: String,
+            published_at: Option<String>,
+        }
+
+        let rows = stmt.query_map(params![filter_device_id, cap], |row| {
+            Ok(RawRow {
+                record_id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                checkpoint_ref: row.get(2)?,
+                adapter_id: row.get(3)?,
+                summary: row.get(5)?,
+                payload_json: row.get(6)?,
+                published_at: row.get(7)?,
+            })
+        })?;
+
+        let mut deduped: std::collections::BTreeMap<(String, String), CatalogSummarySession> =
+            std::collections::BTreeMap::new();
+        for row_res in rows {
+            let row = row_res?;
+            let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
+            let session_ref = payload
+                .get("sessionRef")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&row.record_id)
+                .to_string();
+            let title = payload
+                .pointer("/goal/text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&row.summary)
+                .to_string();
+            let updated_at = row
+                .published_at
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format_utc_millis(Utc::now()));
+            let is_standalone = is_standalone_workspace_id(&row.workspace_id);
+            let bundle_id = format!(
+                "{}__{}__{}",
+                row.workspace_id, row.adapter_id, row.checkpoint_ref
+            );
+            let key = (row.adapter_id.clone(), session_ref.clone());
+            match deduped.get(&key) {
+                Some(prev) if prev.updated_at >= updated_at => {}
+                _ => {
+                    deduped.insert(
+                        key,
+                        CatalogSummarySession {
+                            session_ref,
+                            record_id: row.record_id,
+                            title,
+                            workspace_id: row.workspace_id,
+                            is_standalone,
+                            updated_at,
+                            bundle_id: Some(bundle_id),
+                        },
+                    );
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct AppBucket {
+            workspaces: std::collections::BTreeMap<String, Vec<CatalogSummarySession>>,
+            standalone: Vec<CatalogSummarySession>,
+        }
+
+        let mut app_map: std::collections::BTreeMap<String, AppBucket> =
+            std::collections::BTreeMap::new();
+
+        for ((adapter_id, _), session) in deduped {
+            let entry = app_map.entry(adapter_id).or_default();
+            if session.is_standalone {
+                entry.standalone.push(session);
+            } else {
+                entry
+                    .workspaces
+                    .entry(session.workspace_id.clone())
+                    .or_default()
+                    .push(session);
+            }
+        }
+
+        let mut apps = Vec::new();
+        let mut total_sessions = 0usize;
+        for (adapter_id, bucket) in app_map {
+            let ws_groups = bucket.workspaces;
+            let mut standalone_sessions = bucket.standalone;
+            standalone_sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let mut workspaces = Vec::new();
+            let mut app_latest = standalone_sessions
+                .first()
+                .map(|s| s.updated_at.clone())
+                .unwrap_or_default();
+            let mut app_count = standalone_sessions.len();
+
+            for (workspace_id, mut sessions) in ws_groups {
+                sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                let latest = sessions
+                    .first()
+                    .map(|s| s.updated_at.clone())
+                    .unwrap_or_default();
+                if latest > app_latest {
+                    app_latest = latest.clone();
+                }
+                let count = sessions.len();
+                app_count += count;
+                let workspace_name = workspace_display_names
+                    .get(&workspace_id)
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| workspace_id.clone());
+                workspaces.push(CatalogSummaryWorkspace {
+                    workspace_id,
+                    workspace_name,
+                    session_count: count,
+                    latest_updated_at: latest,
+                    sessions,
+                });
+            }
+            workspaces.sort_by(|a, b| b.latest_updated_at.cmp(&a.latest_updated_at));
+            let display_name = adapter_display_names
+                .get(&adapter_id)
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| adapter_id.clone());
+            total_sessions += app_count;
+            apps.push(CatalogSummaryApp {
+                adapter_id,
+                display_name,
+                session_count: app_count,
+                latest_updated_at: app_latest,
+                workspaces,
+                standalone_sessions,
+            });
+        }
+        apps.sort_by(|a, b| b.latest_updated_at.cmp(&a.latest_updated_at));
+
+        Ok(CatalogSummaryResponse {
+            device_id: owner_device_id.to_string(),
+            device_name: owner_device_name.to_string(),
+            total_sessions,
+            cached_offline: false,
+            apps,
+        })
     }
 }
 

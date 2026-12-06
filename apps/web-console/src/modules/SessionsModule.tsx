@@ -18,9 +18,10 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionButton,
   CopyActionButton,
@@ -195,7 +196,7 @@ export function SessionsModule() {
 
   const [viewMode, setViewMode] = useState<SessionsView>("list");
   const [groupMode, setGroupMode] = useState<SessionGroupMode>("app");
-  const [collapsedKeys, setCollapsedKeys] = useState<Set<string>>(() => new Set());
+  const [manualGroupExpanded, setManualGroupExpanded] = useState<Record<string, boolean>>({});
   const [deviceFilter, setDeviceFilter] = useState("all");
   const [adapterFilter, setAdapterFilter] = useState("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -261,6 +262,14 @@ export function SessionsModule() {
   const conflicts = conflictsData?.conflicts ?? [];
   const adapterCount = adaptersData?.adapters.length ?? 0;
   const peerCount = peersData?.peers.length ?? 0;
+  const filteredInboundPeersCount = useMemo(
+    () =>
+      (peersData?.peers ?? []).filter(
+        (p) =>
+          p.policy && (p.policy.direction === "send_only" || p.policy.direction === "paused")
+      ).length,
+    [peersData?.peers]
+  );
 
   const searchActive = globalQuery.trim().length > 0;
   const hasActiveFilter =
@@ -499,39 +508,121 @@ export function SessionsModule() {
     return { activeCollapsibleKeys: [] as string[], topLevelCollapsibleKeys: [] as string[] };
   }, [appTree, groupMode, workspaceGroups]);
 
-  const hasAnyCollapsed =
-    !searchActive && activeCollapsibleKeys.some((key) => collapsedKeys.has(key));
+  const autoCollapsedKeys = useMemo(() => {
+    const result = new Set<string>();
+    if (visibleSessions.length <= 15 || searchActive) {
+      return result;
+    }
+    if (groupMode === "app") {
+      const candidates: Array<{ key: string; latestTs: number }> = [];
+      for (const app of appTree) {
+        for (const ws of app.workspaces) {
+          candidates.push({ key: ws.key, latestTs: ws.latestTs });
+        }
+        if (app.standaloneKey && app.standaloneSessions.length > 0) {
+          const standaloneLatestTs = app.standaloneSessions.reduce(
+            (maxTs, session) => Math.max(maxTs, parseSessionTimestamp(session.updatedAt)),
+            0
+          );
+          candidates.push({ key: app.standaloneKey, latestTs: standaloneLatestTs });
+        }
+      }
+      candidates.sort((a, b) => b.latestTs - a.latestTs);
+      for (let index = 3; index < candidates.length; index += 1) {
+        result.add(candidates[index].key);
+      }
+    } else if (groupMode === "workspace") {
+      const candidates = workspaceGroups
+        .map((group) => ({ key: group.key, latestTs: group.latestTs }))
+        .sort((a, b) => b.latestTs - a.latestTs);
+      for (let index = 3; index < candidates.length; index += 1) {
+        result.add(candidates[index].key);
+      }
+    }
+    return result;
+  }, [appTree, groupMode, searchActive, visibleSessions.length, workspaceGroups]);
 
-  const isGroupExpanded = (key: string) => searchActive || !collapsedKeys.has(key);
+  const selectedGroupKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const target = selectedId
+      ? (visibleSessions.find((item) => item.id === selectedId) ?? null)
+      : null;
+    if (!target) {
+      return keys;
+    }
+    const appId = target.adapterId.trim() || target.agentLabel.trim() || "unknown";
+    const appKey = `app:${appId}`;
+    keys.add(appKey);
+    if (isStandaloneSession(target)) {
+      keys.add(`${appKey}:standalone`);
+      keys.add("ws:standalone");
+    } else {
+      const wsId = target.workspaceId.trim() || target.workspaceName.trim();
+      keys.add(`${appKey}:ws:${wsId}`);
+      keys.add(`ws:${wsId}`);
+    }
+    return keys;
+  }, [selectedId, visibleSessions]);
+
+  const isGroupExpanded = useCallback(
+    (key: string) => {
+      if (searchActive) {
+        return true;
+      }
+      if (key in manualGroupExpanded) {
+        return manualGroupExpanded[key];
+      }
+      if (selectedGroupKeys.has(key)) {
+        return true;
+      }
+      return !autoCollapsedKeys.has(key);
+    },
+    [autoCollapsedKeys, manualGroupExpanded, searchActive, selectedGroupKeys]
+  );
+
+  const hasAnyCollapsed =
+    !searchActive && activeCollapsibleKeys.some((key) => !isGroupExpanded(key));
+
+  const hasAutoCollapsedGroups = useMemo(() => {
+    if (
+      (groupMode !== "app" && groupMode !== "workspace") ||
+      autoCollapsedKeys.size === 0 ||
+      searchActive
+    ) {
+      return false;
+    }
+    for (const key of autoCollapsedKeys) {
+      if (!isGroupExpanded(key)) {
+        return true;
+      }
+    }
+    return false;
+  }, [autoCollapsedKeys, groupMode, isGroupExpanded, searchActive]);
 
   const toggleGroupCollapse = (key: string) => {
     if (searchActive) {
       return;
     }
-    setCollapsedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
+    const currentlyExpanded = isGroupExpanded(key);
+    setManualGroupExpanded((prev) => ({
+      ...prev,
+      [key]: !currentlyExpanded
+    }));
   };
 
   const handleToggleExpandAll = () => {
     if (searchActive || activeCollapsibleKeys.length === 0) {
       return;
     }
-    setCollapsedKeys((prev) => {
-      const next = new Set(prev);
+    setManualGroupExpanded((prev) => {
+      const next = { ...prev };
       if (hasAnyCollapsed) {
         for (const key of activeCollapsibleKeys) {
-          next.delete(key);
+          next[key] = true;
         }
       } else {
         for (const key of topLevelCollapsibleKeys) {
-          next.add(key);
+          next[key] = false;
         }
       }
       return next;
@@ -542,15 +633,15 @@ export function SessionsModule() {
     const flat: SessionRecord[] = [];
     if (groupMode === "app") {
       for (const app of appTree) {
-        if (!searchActive && collapsedKeys.has(app.key)) {
+        if (!isGroupExpanded(app.key)) {
           continue;
         }
         for (const ws of app.workspaces) {
-          if (searchActive || !collapsedKeys.has(ws.key)) {
+          if (isGroupExpanded(ws.key)) {
             flat.push(...ws.sessions);
           }
         }
-        if (app.standaloneKey && (searchActive || !collapsedKeys.has(app.standaloneKey))) {
+        if (app.standaloneKey && isGroupExpanded(app.standaloneKey)) {
           flat.push(...app.standaloneSessions);
         }
       }
@@ -558,7 +649,7 @@ export function SessionsModule() {
     }
     if (groupMode === "workspace") {
       for (const group of workspaceGroups) {
-        if (searchActive || !collapsedKeys.has(group.key)) {
+        if (isGroupExpanded(group.key)) {
           flat.push(...group.sessions);
         }
       }
@@ -568,7 +659,7 @@ export function SessionsModule() {
       flat.push(...group.items);
     }
     return flat;
-  }, [appTree, collapsedKeys, groupMode, searchActive, timeGroups, workspaceGroups]);
+  }, [appTree, groupMode, isGroupExpanded, timeGroups, workspaceGroups]);
 
   useEffect(() => {
     if (!moreMenuOpen) {
@@ -909,15 +1000,16 @@ export function SessionsModule() {
     const keysToExpand = isStandaloneSession(matched)
       ? [appKey, `${appKey}:standalone`, "ws:standalone"]
       : [appKey, `${appKey}:ws:${wsId}`, `ws:${wsId}`];
-    setCollapsedKeys((prev) => {
-      if (!keysToExpand.some((key) => prev.has(key))) {
-        return prev;
-      }
-      const next = new Set(prev);
+    setManualGroupExpanded((prev) => {
+      let changed = false;
+      const next = { ...prev };
       for (const key of keysToExpand) {
-        next.delete(key);
+        if (next[key] !== true) {
+          next[key] = true;
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
     setSelectedId(matched.id);
     setViewMode("list");
@@ -1312,9 +1404,9 @@ export function SessionsModule() {
     const showBranch = !standalone && session.branch.trim().length > 0;
     const paddingClass =
       mode === "app"
-        ? "py-2.5 pr-4 pl-7 sm:pr-5 sm:pl-8"
+        ? "py-2.5 pr-4 pl-3.5 sm:pr-5 sm:pl-4"
         : mode === "workspace"
-          ? "py-2.5 pr-4 pl-6 sm:pr-5 sm:pl-7"
+          ? "py-2.5 pr-4 pl-3.5 sm:pr-5 sm:pl-4"
           : "px-4 py-3 sm:px-5";
 
     return (
@@ -1335,8 +1427,10 @@ export function SessionsModule() {
             setMobileDetailOpen(true);
           }
         }}
-        className={`flex min-h-[48px] w-full cursor-pointer flex-col justify-center border-b border-[var(--loom-border)] text-left transition-colors ${paddingClass} ${
-          active ? "bg-[var(--loom-selection)]" : "hover:bg-[var(--loom-surface-subtle)]/70"
+        className={`flex min-h-[48px] w-full cursor-pointer flex-col justify-center border-b border-l-2 border-b-[var(--loom-border)] text-left transition-colors ${paddingClass} ${
+          active
+            ? "border-l-[var(--loom-accent)] bg-[var(--loom-selection)]"
+            : "border-l-transparent hover:bg-[var(--loom-surface-subtle)]/70"
         }`}
       >
         <div className="flex w-full items-center justify-between gap-2">
@@ -1605,6 +1699,24 @@ export function SessionsModule() {
               </div>
             )}
 
+            {filteredInboundPeersCount > 0 && (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-2 text-xs text-[var(--loom-text-secondary)] sm:px-5 lg:px-6">
+                <div className="flex min-w-0 items-center gap-2">
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                  <span className="min-w-0 leading-snug">
+                    {t("sessions.filteredPeersHint", { count: filteredInboundPeersCount })}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openDevicesView("list")}
+                  className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center font-medium text-[var(--loom-accent-text)] transition-colors hover:underline sm:min-h-[24px]"
+                >
+                  {t("sessions.viewDeviceRules")}
+                </button>
+              </div>
+            )}
+
             {visibleSessions.length === 0 ? (
               <div className="flex flex-1 items-center justify-center px-4 sm:px-6">
                 {hasActiveFilter ? (
@@ -1795,10 +1907,13 @@ export function SessionsModule() {
                                         </span>
                                       </button>
 
-                                      {wsExpanded &&
-                                        ws.sessions.map((session) =>
-                                          renderSessionRow(session, "app")
-                                        )}
+                                      {wsExpanded && ws.sessions.length > 0 && (
+                                        <div className="ml-5 border-l border-[var(--loom-border)] sm:ml-6">
+                                          {ws.sessions.map((session) =>
+                                            renderSessionRow(session, "app")
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })}
@@ -1830,10 +1945,13 @@ export function SessionsModule() {
                                         </span>
                                       </button>
 
-                                      {standaloneExpanded &&
-                                        app.standaloneSessions.map((session) =>
-                                          renderSessionRow(session, "app")
-                                        )}
+                                      {standaloneExpanded && app.standaloneSessions.length > 0 && (
+                                        <div className="ml-5 border-l border-[var(--loom-border)] sm:ml-6">
+                                          {app.standaloneSessions.map((session) =>
+                                            renderSessionRow(session, "app")
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })()}
@@ -1873,10 +1991,13 @@ export function SessionsModule() {
                                 </span>
                               </button>
 
-                              {groupExpanded &&
-                                group.sessions.map((session) =>
-                                  renderSessionRow(session, "workspace")
-                                )}
+                              {groupExpanded && group.sessions.length > 0 && (
+                                <div className="ml-4 border-l border-[var(--loom-border)] sm:ml-5">
+                                  {group.sessions.map((session) =>
+                                    renderSessionRow(session, "workspace")
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })
@@ -1888,6 +2009,12 @@ export function SessionsModule() {
                             {group.items.map((session) => renderSessionRow(session, "time"))}
                           </div>
                         ))}
+
+                  {hasAutoCollapsedGroups && (
+                    <div className="px-4 py-3 text-center text-[11.5px] text-[var(--loom-text-muted)] sm:px-5">
+                      {t("sessions.collapsedWorkspacesHint")}
+                    </div>
+                  )}
                 </div>
 
                 <div className="loom-scrollbar hidden min-w-0 flex-1 overflow-y-auto lg:block">

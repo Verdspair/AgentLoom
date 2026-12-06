@@ -18,6 +18,7 @@ use crate::apply::ApplyCoordinator;
 use crate::catalog::CatalogIndex;
 use crate::error::Result;
 use crate::event_bus::{EventBus, LoomEventKind};
+use crate::policy::MeshPolicyStore;
 use crate::rollback::{DEFAULT_RETAIN_SNAPSHOTS, RollbackVault};
 use crate::store::AuthorityStore;
 
@@ -117,6 +118,7 @@ pub struct LoomEngine {
     pub apply: ApplyCoordinator,
     active_adapters: BTreeMap<String, ActiveAdapterEntry>,
     adapter_scopes: BTreeMap<String, AdapterSyncScope>,
+    mesh_policies: MeshPolicyStore,
     root_bindings: BTreeMap<String, RootBinding>,
     inspections: BTreeMap<String, InspectionPermit>,
     plans: BTreeMap<String, StoredPlan>,
@@ -142,6 +144,7 @@ impl LoomEngine {
             apply,
             active_adapters: BTreeMap::new(),
             adapter_scopes: BTreeMap::new(),
+            mesh_policies: MeshPolicyStore::default(),
             root_bindings: BTreeMap::new(),
             inspections: BTreeMap::new(),
             plans: BTreeMap::new(),
@@ -150,6 +153,7 @@ impl LoomEngine {
         };
         engine.load_persisted_adapters()?;
         engine.load_persisted_scopes()?;
+        engine.load_persisted_policies()?;
         engine.load_persisted_roots()?;
         Ok(engine)
     }
@@ -179,6 +183,25 @@ impl LoomEngine {
         self.adapter_scopes.get(adapter_id)
     }
 
+    pub fn mesh_policies(&self) -> &MeshPolicyStore {
+        &self.mesh_policies
+    }
+
+    pub fn mesh_policies_mut(&mut self) -> &mut MeshPolicyStore {
+        &mut self.mesh_policies
+    }
+
+    pub fn persist_mesh_policies(&self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.mesh_policies)?;
+        let path = self.data_dir.join("sync-policies.json");
+        let tmp = self
+            .data_dir
+            .join(format!(".policies.tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
     pub fn set_adapter_scope(&mut self, scope: AdapterSyncScope) -> Result<()> {
         self.adapter_scopes.insert(scope.adapter_id.clone(), scope);
         self.persist_scopes()?;
@@ -190,6 +213,61 @@ impl LoomEngine {
             false,
         );
         Ok(())
+    }
+
+    pub fn set_synced_adapter_scope(
+        &mut self,
+        owner_device_id: &str,
+        editor_device_id: &str,
+        editor_device_name: &str,
+        scope: AdapterSyncScope,
+    ) -> Result<()> {
+        if owner_device_id == editor_device_id {
+            self.adapter_scopes
+                .insert(scope.adapter_id.clone(), scope.clone());
+            self.persist_scopes()?;
+        }
+        self.mesh_policies.upsert_adapter_scope(
+            owner_device_id,
+            editor_device_id,
+            editor_device_name,
+            scope,
+        );
+        self.persist_mesh_policies()?;
+        self.event_bus.publish(
+            LoomEventKind::ConfigChanged,
+            None,
+            None,
+            "adapter scope updated",
+            false,
+        );
+        Ok(())
+    }
+
+    pub fn merge_remote_policies(
+        &mut self,
+        local_device_id: &str,
+        remote: &MeshPolicyStore,
+    ) -> Result<bool> {
+        let changed = self.mesh_policies.merge_remote(remote);
+        if changed {
+            for synced in self.mesh_policies.adapter_scopes.values() {
+                if synced.device_id == local_device_id {
+                    self.adapter_scopes
+                        .insert(synced.scope.adapter_id.clone(), synced.scope.clone());
+                }
+            }
+            let _ = self.persist_scopes();
+            self.persist_mesh_policies()?;
+            self.event_bus.publish(
+                LoomEventKind::ConfigChanged,
+                None,
+                None,
+                "mesh policies merged",
+                false,
+            );
+        }
+        Ok(changed)
     }
 
     pub fn pending_drafts(&self) -> Vec<PendingDraft> {
@@ -486,6 +564,14 @@ impl LoomEngine {
         let path = self.data_dir.join("adapter-scopes.json");
         if path.exists() {
             self.adapter_scopes = serde_json::from_slice(&fs::read(path)?)?;
+        }
+        Ok(())
+    }
+
+    fn load_persisted_policies(&mut self) -> Result<()> {
+        let path = self.data_dir.join("sync-policies.json");
+        if path.exists() {
+            self.mesh_policies = serde_json::from_slice(&fs::read(path)?)?;
         }
         Ok(())
     }

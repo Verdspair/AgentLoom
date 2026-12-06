@@ -3,6 +3,7 @@ import type {
   AdapterSyncScope,
   AdaptersResponse,
   AppScopePreviewResponse,
+  CatalogSummaryResponse,
   ConflictsResponse,
   ConnectionMode,
   DiscoverLocalAppsResponse,
@@ -15,6 +16,8 @@ import type {
   NetworkResponse,
   OverviewResponse,
   PeerAdapterTemplatesResponse,
+  PeerPolicyUpdateRequest,
+  PeerPolicyView,
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
@@ -60,8 +63,12 @@ export const DAEMON_API_PATHS = {
   sessionHandoff: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/handoff`,
   sessionRefine: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/refine`,
   sessionMaterialize: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/materialize`,
+  policies: "/api/v1/policies",
+  catalogSummary: "/api/v1/catalog/summary",
   peers: "/api/v1/peers",
   peerDelete: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}`,
+  peerPolicy: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}/policy`,
+  peerCatalogSummary: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}/catalog-summary`,
   peersDiscover: "/api/v1/peers/discover",
   peersAdapterTemplates: "/api/v1/peers/adapter-templates",
   adapters: "/api/v1/adapters",
@@ -428,6 +435,33 @@ export class LoomTransport {
   removePeer(id: string): Promise<PeersResponse> {
     return this.requestWithFallback("DELETE", DAEMON_API_PATHS.peerDelete(id), undefined, () =>
       this.demo.removePeer(id)
+    );
+  }
+
+  getPeerPolicy(peerId: string): Promise<PeerPolicyView> {
+    return this.requestWithFallback("GET", DAEMON_API_PATHS.peerPolicy(peerId), undefined, () =>
+      this.demo.getPeerPolicy(peerId)
+    );
+  }
+
+  updatePeerPolicy(peerId: string, req: PeerPolicyUpdateRequest): Promise<PeerPolicyView> {
+    return this.requestWithFallback("PUT", DAEMON_API_PATHS.peerPolicy(peerId), req, () =>
+      this.demo.updatePeerPolicy(peerId, req)
+    );
+  }
+
+  getPeerCatalogSummary(peerId: string): Promise<CatalogSummaryResponse> {
+    return this.requestWithFallback(
+      "GET",
+      DAEMON_API_PATHS.peerCatalogSummary(peerId),
+      undefined,
+      () => this.demo.getPeerCatalogSummary(peerId)
+    );
+  }
+
+  getLocalCatalogSummary(): Promise<CatalogSummaryResponse> {
+    return this.requestWithFallback("GET", DAEMON_API_PATHS.catalogSummary, undefined, () =>
+      this.demo.getLocalCatalogSummary()
     );
   }
 

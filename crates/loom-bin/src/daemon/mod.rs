@@ -1,5 +1,6 @@
 mod adapters;
 mod peers;
+mod policies;
 mod sessions;
 mod settings;
 mod workspaces;
@@ -16,7 +17,8 @@ use chrono::DateTime;
 use chrono::Utc;
 use loom_core::engine::LoomEngine;
 use loom_core::env_coord::WorkspaceSyncMode;
-use loom_core::pipeline::SyncPipeline;
+use loom_core::pipeline::{SyncBundle, SyncPipeline};
+use loom_core::policy::{CatalogSummaryResponse, MeshPolicyStore};
 use loom_core::rollback::DEFAULT_RETAIN_SNAPSHOTS;
 use loom_core::uhl::{RefinementConfig, format_utc_millis};
 use loom_net::discovery::{LanAdvertiser, UdpBeaconResponder, discover_lan_peers_comprehensive};
@@ -234,6 +236,7 @@ impl AppState {
                 compatibility_detail: None,
             };
 
+            let remote_policy_digest: Option<String>;
             match self.peer_client.fetch_info(&peer.base_url).await {
                 Ok((info, rtt_ms)) => {
                     let compat = evaluate_compatibility(env!("CARGO_PKG_VERSION"), &info);
@@ -243,6 +246,7 @@ impl AppState {
                     stats.protocol_version = Some(info.protocol_version);
                     stats.compatibility = Some(compat.level);
                     stats.compatibility_detail = Some(compat.detail.clone());
+                    remote_policy_digest = info.policy_digest.clone();
                     if compat.level == CompatibilityLevel::Incompatible {
                         stats.last_error = Some(compat.detail);
                         let mut rt = self.runtime.lock().expect("runtime mutex");
@@ -259,42 +263,164 @@ impl AppState {
                 }
             }
 
+            let (local_device_id, local_policy_digest, local_policy_val) = {
+                let rt = self.runtime.lock().expect("runtime mutex");
+                let store = rt.engine.mesh_policies();
+                (
+                    rt.profile.device_id.clone(),
+                    store.policy_digest(),
+                    serde_json::to_value(store).unwrap_or(Value::Null),
+                )
+            };
+
+            if remote_policy_digest.as_deref() != Some(local_policy_digest.as_str()) {
+                if let Ok(Some(remote_val)) =
+                    self.peer_client.fetch_policies_json(&peer.base_url).await
+                    && let Ok(remote_store) = serde_json::from_value::<MeshPolicyStore>(remote_val)
+                {
+                    let mut rt = self.runtime.lock().expect("runtime mutex");
+                    if rt
+                        .engine
+                        .merge_remote_policies(&local_device_id, &remote_store)
+                        .unwrap_or(false)
+                    {
+                        let _ = SyncPipeline::reconcile_catalog_with_policies(
+                            &mut rt.engine,
+                            &local_device_id,
+                        );
+                    }
+                }
+                let updated_local_val = {
+                    let rt = self.runtime.lock().expect("runtime mutex");
+                    serde_json::to_value(rt.engine.mesh_policies()).unwrap_or(local_policy_val)
+                };
+                let _ = self
+                    .peer_client
+                    .push_policies_json(&peer.base_url, &updated_local_val)
+                    .await;
+            }
+
+            let pair_policy = {
+                let rt = self.runtime.lock().expect("runtime mutex");
+                rt.engine
+                    .mesh_policies()
+                    .effective_pair(&local_device_id, &peer.id)
+            };
+            let outbound_enabled = pair_policy.outbound_for(&local_device_id).enabled;
+            let inbound_rule = pair_policy.inbound_for(&local_device_id).clone();
+            let inbound_enabled = inbound_rule.enabled;
+
+            if !outbound_enabled && !inbound_enabled {
+                let mut rt = self.runtime.lock().expect("runtime mutex");
+                rt.peer_stats.insert(peer.id.clone(), stats);
+                continue;
+            }
+
             let remote_ids = self
                 .peer_client
                 .list_bundle_ids(&peer.base_url)
                 .await
                 .unwrap_or_default();
 
-            for local_id in &local_outbox_ids {
-                if !remote_ids.contains(local_id) {
-                    let bytes_opt = {
-                        let rt = self.runtime.lock().expect("runtime mutex");
-                        rt.engine.store.read_bundle(local_id).ok()
-                    };
-                    if let Some(bytes) = bytes_opt
-                        && self
-                            .peer_client
-                            .push_bundle(&peer.base_url, &bytes)
-                            .await
-                            .is_ok()
-                    {
-                        stats.pushed_bundles += 1;
-                        total_pushed += 1;
+            if outbound_enabled {
+                for local_id in &local_outbox_ids {
+                    if !remote_ids.contains(local_id) {
+                        let bytes_opt = {
+                            let rt = self.runtime.lock().expect("runtime mutex");
+                            let Ok(bytes) = rt.engine.store.read_bundle(local_id) else {
+                                continue;
+                            };
+                            let allowed = serde_json::from_slice::<SyncBundle>(&bytes)
+                                .map(|b| {
+                                    SyncPipeline::bundle_allowed_outbound(
+                                        rt.engine.mesh_policies(),
+                                        &local_device_id,
+                                        &peer.id,
+                                        &b,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if allowed { Some(bytes) } else { None }
+                        };
+                        if let Some(bytes) = bytes_opt
+                            && self
+                                .peer_client
+                                .push_bundle(&peer.base_url, &bytes)
+                                .await
+                                .is_ok()
+                        {
+                            stats.pushed_bundles += 1;
+                            total_pushed += 1;
+                        }
                     }
                 }
             }
 
-            for remote_id in &remote_ids {
-                if !local_outbox_ids.contains(remote_id)
-                    && let Ok(bytes) = self
-                        .peer_client
-                        .download_bundle(&peer.base_url, remote_id)
-                        .await
-                {
-                    let mut rt = self.runtime.lock().expect("runtime mutex");
-                    if let Ok(Some(_)) = SyncPipeline::ingest_bundle_bytes(&mut rt.engine, &bytes) {
-                        stats.pulled_bundles += 1;
-                        total_pulled += 1;
+            if inbound_enabled {
+                let prefiltered_allowed_bundles: Option<std::collections::BTreeSet<String>> =
+                    if inbound_rule.mode == "selected" && !pair_policy.relay_enabled {
+                        self.peer_client
+                            .fetch_catalog_summary_json(&peer.base_url)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|v| serde_json::from_value::<CatalogSummaryResponse>(v).ok())
+                            .map(|summary| {
+                                let mut allowed = std::collections::BTreeSet::new();
+                                for app in &summary.apps {
+                                    for ws in &app.workspaces {
+                                        for sess in &ws.sessions {
+                                            if inbound_rule.allows_record(
+                                                &app.adapter_id,
+                                                &ws.workspace_id,
+                                                Some(&sess.session_ref),
+                                                false,
+                                            ) && let Some(ref bid) = sess.bundle_id
+                                            {
+                                                allowed.insert(bid.clone());
+                                            }
+                                        }
+                                    }
+                                    for sess in &app.standalone_sessions {
+                                        if inbound_rule.allows_record(
+                                            &app.adapter_id,
+                                            &sess.workspace_id,
+                                            Some(&sess.session_ref),
+                                            true,
+                                        ) && let Some(ref bid) = sess.bundle_id
+                                        {
+                                            allowed.insert(bid.clone());
+                                        }
+                                    }
+                                }
+                                allowed
+                            })
+                    } else {
+                        None
+                    };
+
+                for remote_id in &remote_ids {
+                    if let Some(ref allowed_set) = prefiltered_allowed_bundles
+                        && !allowed_set.contains(remote_id)
+                    {
+                        continue;
+                    }
+                    if !local_outbox_ids.contains(remote_id)
+                        && let Ok(bytes) = self
+                            .peer_client
+                            .download_bundle(&peer.base_url, remote_id)
+                            .await
+                    {
+                        let mut rt = self.runtime.lock().expect("runtime mutex");
+                        if let Ok((Some(_), _)) = SyncPipeline::ingest_bundle_bytes_with_policy(
+                            &mut rt.engine,
+                            &local_device_id,
+                            &peer.id,
+                            &bytes,
+                        ) {
+                            stats.pulled_bundles += 1;
+                            total_pulled += 1;
+                        }
                     }
                 }
             }
@@ -384,6 +510,14 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         .route("/api/v1/sync/now", post(peers::post_sync_now))
         .route("/api/v1/peer/info", get(peers::get_peer_info))
         .route(
+            "/api/v1/peer/policies",
+            get(policies::get_peer_policies).post(policies::post_peer_policies),
+        )
+        .route(
+            "/api/v1/peer/catalog-summary",
+            get(policies::get_peer_catalog_summary),
+        )
+        .route(
             "/api/v1/peer/adapter-templates",
             get(peers::get_peer_adapter_templates),
         )
@@ -395,11 +529,24 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
             "/api/v1/peer/bundles/{bundle_id}",
             get(peers::get_peer_bundle_by_id),
         )
+        .route("/api/v1/policies", get(policies::get_policies))
+        .route(
+            "/api/v1/catalog/summary",
+            get(policies::get_local_catalog_summary),
+        )
         .route(
             "/api/v1/peers",
             get(peers::get_peers).post(peers::post_add_peer),
         )
         .route("/api/v1/peers/{id}", delete(peers::delete_peer))
+        .route(
+            "/api/v1/peers/{id}/policy",
+            get(policies::get_peer_policy).put(policies::put_peer_policy),
+        )
+        .route(
+            "/api/v1/peers/{id}/catalog-summary",
+            get(policies::get_peer_catalog_summary_proxy),
+        )
         .route("/api/v1/peers/discover", post(peers::post_discover_peers))
         .route(
             "/api/v1/peers/adapter-templates",
@@ -1376,5 +1523,204 @@ mod tests {
             sub_b
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_node_lww_policy_sync_enforces_unidirectional_and_workspace_filtering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+        let tool_a = tmp.path().join("tool-a");
+        std::fs::create_dir_all(tool_a.join("sessions")).unwrap();
+        std::fs::write(
+            tool_a.join("sessions/keep.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"s-keep\",\"cwd\":\"/Users/alice/work/AlphaApp\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Alpha sync item\"}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tool_a.join("sessions/skip.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"s-skip\",\"cwd\":\"/Users/alice/work/SecretApp\"}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Secret blocked item\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: data_a,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "mac-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "win-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let dev_a = state_a.runtime.lock().unwrap().profile.device_id.clone();
+        let dev_b = state_b.runtime.lock().unwrap().profile.device_id.clone();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, build_router(state_a.clone(), false, None)).await;
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, build_router(state_b.clone(), false, None)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base_a = format!("http://{addr_a}");
+        let base_b = format!("http://{addr_b}");
+
+        let yaml = r#"
+version: 1
+kind: Adapter
+id: tool-a
+roots:
+  data-tool-a: agentData
+sources:
+  session-log:
+    kind: textLog
+    encoding: utf8-lines
+    rootId: data-tool-a
+    glob:
+      - '**'
+      - '*.jsonl'
+"#;
+        let save_res = client
+            .post(format!("{base_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": tool_a.to_string_lossy(),
+                "displayName": "Tool A"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), reqwest::StatusCode::OK);
+
+        let add_peer = client
+            .post(format!("{base_a}/api/v1/peers"))
+            .json(&json!({ "baseUrl": base_b }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_peer.status(), reqwest::StatusCode::OK);
+
+        let put_pol = client
+            .put(format!("{base_a}/api/v1/peers/{dev_b}/policy"))
+            .json(&json!({
+                "direction": "send_only",
+                "inbound": { "enabled": false, "mode": "all" },
+                "outbound": {
+                    "enabled": true,
+                    "mode": "selected",
+                    "includeAdapters": [],
+                    "includeWorkspaces": ["tool-a::alphaapp"],
+                    "includeStandaloneAdapters": [],
+                    "includeSessions": []
+                },
+                "relayEnabled": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_pol.status(), reqwest::StatusCode::OK);
+
+        let win_pol: Value = client
+            .get(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(win_pol["direction"], "receive_only");
+        assert_eq!(win_pol["relayEnabled"], false);
+
+        let sync_res = client
+            .post(format!("{base_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_res.status(), reqwest::StatusCode::OK);
+
+        let b_sessions: Vec<Value> = client
+            .get(format!("{base_b}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b_sessions.len(), 1);
+        assert_eq!(b_sessions[0]["workspaceId"], "alphaapp");
+        assert!(
+            b_sessions[0]["title"]
+                .as_str()
+                .unwrap()
+                .contains("Alpha sync item")
+        );
+
+        let flip_on_b = client
+            .put(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+            .json(&json!({
+                "direction": "paused",
+                "inbound": { "enabled": false, "mode": "all" },
+                "outbound": { "enabled": false, "mode": "all" },
+                "relayEnabled": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(flip_on_b.status(), reqwest::StatusCode::OK);
+
+        let b_after_pause: Vec<Value> = client
+            .get(format!("{base_b}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(b_after_pause.is_empty());
+
+        let _ = client
+            .post(format!("{base_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+
+        let mac_pol: Value = client
+            .get(format!("{base_a}/api/v1/peers/{dev_b}/policy"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mac_pol["direction"], "paused");
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

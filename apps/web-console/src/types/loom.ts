@@ -69,6 +69,77 @@ export interface SyncNowResponse {
 
 export type CompatibilityLevel = "exact_match" | "compatible" | "incompatible";
 
+export type SyncDirection = "bidirectional" | "receive_only" | "send_only" | "paused";
+
+export interface LwwStamp {
+  updatedAtMs: number;
+  revision: number;
+  updatedBy: string;
+  updatedByName: string;
+}
+
+export interface DirectedFlowRule {
+  enabled: boolean;
+  mode: "all" | "selected";
+  includeAdapters: string[];
+  includeWorkspaces: string[];
+  includeStandaloneAdapters: string[];
+  includeSessions: string[];
+}
+
+export interface PeerPolicyView {
+  peerId: string;
+  pairKey: string;
+  direction: SyncDirection;
+  inbound: DirectedFlowRule;
+  outbound: DirectedFlowRule;
+  relayEnabled: boolean;
+  isCustom: boolean;
+  stamp: LwwStamp;
+}
+
+export interface PeerPolicyUpdateRequest {
+  direction: SyncDirection;
+  inbound: DirectedFlowRule;
+  outbound: DirectedFlowRule;
+  relayEnabled: boolean;
+}
+
+export interface CatalogSummarySession {
+  sessionRef: string;
+  recordId: string;
+  title: string;
+  workspaceId: string;
+  isStandalone: boolean;
+  updatedAt: string;
+  bundleId?: string | null;
+}
+
+export interface CatalogSummaryWorkspace {
+  workspaceId: string;
+  workspaceName: string;
+  sessionCount: number;
+  latestUpdatedAt: string;
+  sessions: CatalogSummarySession[];
+}
+
+export interface CatalogSummaryApp {
+  adapterId: string;
+  displayName: string;
+  sessionCount: number;
+  latestUpdatedAt: string;
+  workspaces: CatalogSummaryWorkspace[];
+  standaloneSessions: CatalogSummarySession[];
+}
+
+export interface CatalogSummaryResponse {
+  deviceId: string;
+  deviceName: string;
+  totalSessions: number;
+  cachedOffline?: boolean;
+  apps: CatalogSummaryApp[];
+}
+
 export interface PeerSummary {
   id: string;
   name: string;
@@ -84,6 +155,7 @@ export interface PeerSummary {
   compatibility?: CompatibilityLevel | null;
   compatibilityDetail?: string | null;
   addedAt: string;
+  policy?: PeerPolicyView;
 }
 
 export interface PeersResponse {
@@ -622,6 +694,9 @@ export interface MeshEdge {
   protocolLabel: string;
   state: "direct" | "offline";
   latencyMs: number | null;
+  direction?: SyncDirection;
+  isCustom?: boolean;
+  relayEnabled?: boolean;
 }
 
 export interface DiagnosticStepResult {

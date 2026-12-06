@@ -7,10 +7,8 @@ import {
   ChevronUp,
   Cpu,
   FileUp,
-  Folder,
   FolderOpen,
   FolderSearch,
-  MessageSquare,
   Play,
   Plus,
   Save,
@@ -28,6 +26,7 @@ import {
   SegmentedControl,
   StatusDot
 } from "../components/StatusPrimitives";
+import { SyncScopePicker } from "../components/SyncScopePicker";
 import { YamlCodeEditor } from "../components/YamlCodeEditor";
 import {
   useAdaptersQuery,
@@ -71,9 +70,10 @@ import type {
   AdapterSummary,
   AdapterSyncScope,
   AppScopePreviewResponse,
+  CatalogSummaryApp,
+  DirectedFlowRule,
   DiscoveredLocalApp,
   DryRunResponse,
-  PreviewWorkspaceGroup,
   SharedAdapterTemplate,
   ValidateAdapterResponse,
   WorkspaceEnvDiffResponse,
@@ -84,7 +84,16 @@ import type {
 type WizardStep = "pick_app" | "choose_scope" | "manual_yaml";
 type EditorView = "form" | "yaml";
 
-const STANDALONE_GROUP_KEY = "__standalone__";
+function createAllFlowRule(): DirectedFlowRule {
+  return {
+    enabled: true,
+    mode: "all",
+    includeAdapters: [],
+    includeWorkspaces: [],
+    includeStandaloneAdapters: [],
+    includeSessions: []
+  };
+}
 
 function platformText(platform: string, t: (key: MessageKey) => string): string {
   switch (platform) {
@@ -153,11 +162,7 @@ export function SourcesModule() {
   const [scopePreview, setScopePreview] = useState<AppScopePreviewResponse | null>(null);
   const [editingScopeAdapterId, setEditingScopeAdapterId] = useState<string | null>(null);
   const [scopeDisplayName, setScopeDisplayName] = useState("");
-  const [scopePolicy, setScopePolicy] = useState<"all" | "selected">("all");
-  const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>([]);
-  const [selectedSessions, setSelectedSessions] = useState<string[]>([]);
-  const [includeStandalone, setIncludeStandalone] = useState(true);
-  const [expandedPreviewGroups, setExpandedPreviewGroups] = useState<Record<string, boolean>>({});
+  const [wizardFlowRule, setWizardFlowRule] = useState<DirectedFlowRule>(createAllFlowRule);
 
   const [editorYaml, setEditorYaml] = useState(DEFAULT_MANUAL_ADAPTER_YAML);
   const [editorAgentDataDir, setEditorAgentDataDir] = useState("");
@@ -289,18 +294,21 @@ export function SourcesModule() {
         preview.suggestedDisplayName ||
         preview.suggestedAdapterId
     );
+    const adapterId = preview.suggestedAdapterId;
+    const prefix = `${adapterId}::`;
+    const withPrefix = (id: string) => (id.startsWith(prefix) ? id : `${prefix}${id}`);
     if (existingScope && existingScope.mode === "selected") {
-      setScopePolicy("selected");
-      setSelectedWorkspaces([...existingScope.includeWorkspaces]);
-      setSelectedSessions([...existingScope.includeSessions]);
-      setIncludeStandalone(Boolean(existingScope.includeStandalone));
+      setWizardFlowRule({
+        enabled: true,
+        mode: "selected",
+        includeAdapters: [],
+        includeWorkspaces: existingScope.includeWorkspaces.map(withPrefix),
+        includeStandaloneAdapters: existingScope.includeStandalone ? [adapterId] : [],
+        includeSessions: existingScope.includeSessions.map(withPrefix)
+      });
     } else {
-      setScopePolicy("all");
-      setSelectedWorkspaces(preview.workspaces.map((ws) => ws.workspaceId));
-      setSelectedSessions([]);
-      setIncludeStandalone(preview.standaloneSessions.length > 0);
+      setWizardFlowRule(createAllFlowRule());
     }
-    setExpandedPreviewGroups({});
   };
 
   const handlePreviewAndOpenScope = async (
@@ -363,149 +371,79 @@ export function SourcesModule() {
     });
   };
 
-  const getBaselineSelectedSets = () => {
+  const previewAsApp = useMemo<CatalogSummaryApp | null>(() => {
     if (!scopePreview) {
-      return {
-        wsSet: new Set<string>(),
-        sessSet: new Set<string>(),
-        standaloneFlag: false
-      };
+      return null;
     }
-    if (scopePolicy === "all") {
-      return {
-        wsSet: new Set(scopePreview.workspaces.map((ws) => ws.workspaceId)),
-        sessSet: new Set<string>(),
-        standaloneFlag: scopePreview.standaloneSessions.length > 0
-      };
-    }
+    const allTimestamps = [
+      ...scopePreview.workspaces.map((ws) => ws.latestUpdatedAt),
+      ...scopePreview.standaloneSessions.map((s) => s.updatedAt)
+    ].filter(Boolean);
+    const latestUpdatedAt =
+      allTimestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? "";
     return {
-      wsSet: new Set(selectedWorkspaces),
-      sessSet: new Set(selectedSessions),
-      standaloneFlag: includeStandalone
+      adapterId: scopePreview.suggestedAdapterId,
+      displayName:
+        scopeDisplayName.trim() ||
+        scopePreview.suggestedDisplayName ||
+        scopePreview.suggestedAdapterId,
+      sessionCount: scopePreview.totalSessions,
+      latestUpdatedAt,
+      workspaces: scopePreview.workspaces.map((ws) => ({
+        workspaceId: ws.workspaceId,
+        workspaceName: ws.workspaceName,
+        sessionCount: ws.sessionCount,
+        latestUpdatedAt: ws.latestUpdatedAt,
+        sessions: ws.sessions.map((s) => ({
+          sessionRef: s.sessionId,
+          recordId: s.sessionId,
+          title: s.title,
+          workspaceId: s.workspaceId,
+          isStandalone: false,
+          updatedAt: s.updatedAt
+        }))
+      })),
+      standaloneSessions: scopePreview.standaloneSessions.map((s) => ({
+        sessionRef: s.sessionId,
+        recordId: s.sessionId,
+        title: s.title,
+        workspaceId: s.workspaceId,
+        isStandalone: true,
+        updatedAt: s.updatedAt
+      }))
     };
-  };
+  }, [scopeDisplayName, scopePreview]);
 
   const handleSelectPolicy = (nextPolicy: "all" | "selected") => {
-    if (nextPolicy === "selected" && scopePolicy === "all" && scopePreview) {
-      if (
-        selectedWorkspaces.length === 0 &&
-        selectedSessions.length === 0 &&
-        !includeStandalone
-      ) {
-        setSelectedWorkspaces(scopePreview.workspaces.map((ws) => ws.workspaceId));
-        setSelectedSessions([]);
-        setIncludeStandalone(scopePreview.standaloneSessions.length > 0);
-      }
-    }
-    setScopePolicy(nextPolicy);
-  };
-
-  const handleToggleWorkspace = (ws: PreviewWorkspaceGroup) => {
-    const { wsSet, sessSet, standaloneFlag } = getBaselineSelectedSets();
-    const isChecked =
-      wsSet.has(ws.workspaceId) ||
-      (ws.sessions.length > 0 && ws.sessions.every((sess) => sessSet.has(sess.sessionId)));
-    for (const sess of ws.sessions) {
-      sessSet.delete(sess.sessionId);
-    }
-    if (isChecked) {
-      wsSet.delete(ws.workspaceId);
-    } else {
-      wsSet.add(ws.workspaceId);
-    }
-    setScopePolicy("selected");
-    setSelectedWorkspaces([...wsSet]);
-    setSelectedSessions([...sessSet]);
-    setIncludeStandalone(standaloneFlag);
-  };
-
-  const handleToggleWorkspaceSession = (ws: PreviewWorkspaceGroup, sessionId: string) => {
-    const { wsSet, sessSet, standaloneFlag } = getBaselineSelectedSets();
-    if (wsSet.has(ws.workspaceId)) {
-      wsSet.delete(ws.workspaceId);
-      for (const sess of ws.sessions) {
-        if (sess.sessionId !== sessionId) {
-          sessSet.add(sess.sessionId);
-        }
-      }
-    } else {
-      if (sessSet.has(sessionId)) {
-        sessSet.delete(sessionId);
-      } else {
-        sessSet.add(sessionId);
-      }
-      if (ws.sessions.length > 0 && ws.sessions.every((sess) => sessSet.has(sess.sessionId))) {
-        wsSet.add(ws.workspaceId);
-        for (const sess of ws.sessions) {
-          sessSet.delete(sess.sessionId);
-        }
-      }
-    }
-    setScopePolicy("selected");
-    setSelectedWorkspaces([...wsSet]);
-    setSelectedSessions([...sessSet]);
-    setIncludeStandalone(standaloneFlag);
-  };
-
-  const handleToggleStandaloneGroup = () => {
-    if (!scopePreview) {
+    if (nextPolicy === "all") {
+      setWizardFlowRule(createAllFlowRule());
       return;
     }
-    const { wsSet, sessSet, standaloneFlag } = getBaselineSelectedSets();
-    const isChecked =
-      standaloneFlag ||
-      (scopePreview.standaloneSessions.length > 0 &&
-        scopePreview.standaloneSessions.every((sess) => sessSet.has(sess.sessionId)));
-    for (const sess of scopePreview.standaloneSessions) {
-      sessSet.delete(sess.sessionId);
-    }
-    setScopePolicy("selected");
-    setSelectedWorkspaces([...wsSet]);
-    setSelectedSessions([...sessSet]);
-    setIncludeStandalone(!isChecked);
-  };
-
-  const handleToggleStandaloneSession = (sessionId: string) => {
-    if (!scopePreview) {
-      return;
-    }
-    const { wsSet, sessSet, standaloneFlag } = getBaselineSelectedSets();
-    const standaloneList = scopePreview.standaloneSessions;
-    let nextStandalone = standaloneFlag;
-    if (standaloneFlag) {
-      nextStandalone = false;
-      for (const sess of standaloneList) {
-        if (sess.sessionId !== sessionId) {
-          sessSet.add(sess.sessionId);
-        }
+    setWizardFlowRule((prev) => {
+      if (prev.mode === "selected") {
+        return prev;
       }
-    } else {
-      if (sessSet.has(sessionId)) {
-        sessSet.delete(sessionId);
-      } else {
-        sessSet.add(sessionId);
+      if (!scopePreview) {
+        return {
+          enabled: true,
+          mode: "selected",
+          includeAdapters: [],
+          includeWorkspaces: [],
+          includeStandaloneAdapters: [],
+          includeSessions: []
+        };
       }
-      if (
-        standaloneList.length > 0 &&
-        standaloneList.every((sess) => sessSet.has(sess.sessionId))
-      ) {
-        nextStandalone = true;
-        for (const sess of standaloneList) {
-          sessSet.delete(sess.sessionId);
-        }
-      }
-    }
-    setScopePolicy("selected");
-    setSelectedWorkspaces([...wsSet]);
-    setSelectedSessions([...sessSet]);
-    setIncludeStandalone(nextStandalone);
-  };
-
-  const togglePreviewGroup = (groupKey: string) => {
-    setExpandedPreviewGroups((prev) => ({
-      ...prev,
-      [groupKey]: !prev[groupKey]
-    }));
+      const adapterId = scopePreview.suggestedAdapterId;
+      return {
+        enabled: true,
+        mode: "selected",
+        includeAdapters: [],
+        includeWorkspaces: scopePreview.workspaces.map((ws) => `${adapterId}::${ws.workspaceId}`),
+        includeStandaloneAdapters:
+          scopePreview.standaloneSessions.length > 0 ? [adapterId] : [],
+        includeSessions: []
+      };
+    });
   };
 
   const handleSaveScopeStep = async () => {
@@ -516,22 +454,27 @@ export function SourcesModule() {
       scopeDisplayName.trim() ||
       scopePreview.suggestedDisplayName ||
       scopePreview.suggestedAdapterId;
-    const syncScope: AdapterSyncScope =
-      scopePolicy === "all"
-        ? {
-            mode: "all",
-            includeWorkspaces: [],
-            includeSessions: [],
-            includeStandalone: true,
-            displayName
-          }
-        : {
-            mode: "selected",
-            includeWorkspaces: selectedWorkspaces,
-            includeSessions: selectedSessions,
-            includeStandalone,
-            displayName
-          };
+    const adapterId = scopePreview.suggestedAdapterId;
+    const prefix = `${adapterId}::`;
+    const stripPrefix = (value: string) =>
+      value.startsWith(prefix) ? value.slice(prefix.length) : value;
+    const isAllMode =
+      wizardFlowRule.mode === "all" || wizardFlowRule.includeAdapters.includes(adapterId);
+    const syncScope: AdapterSyncScope = isAllMode
+      ? {
+          mode: "all",
+          includeWorkspaces: [],
+          includeSessions: [],
+          includeStandalone: true,
+          displayName
+        }
+      : {
+          mode: "selected",
+          includeWorkspaces: wizardFlowRule.includeWorkspaces.map(stripPrefix),
+          includeSessions: wizardFlowRule.includeSessions.map(stripPrefix),
+          includeStandalone: wizardFlowRule.includeStandaloneAdapters.includes(adapterId),
+          displayName
+        };
 
     try {
       if (editingScopeAdapterId) {
@@ -1680,7 +1623,7 @@ export function SourcesModule() {
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   <label
                     className={`flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                      scopePolicy === "all"
+                      wizardFlowRule.mode === "all"
                         ? "border-[var(--loom-accent)] bg-[var(--loom-selection)]"
                         : "border-[var(--loom-border)] bg-[var(--loom-surface)] hover:bg-[var(--loom-surface-hover)]"
                     }`}
@@ -1688,7 +1631,7 @@ export function SourcesModule() {
                     <input
                       type="radio"
                       name="adapter-sync-policy"
-                      checked={scopePolicy === "all"}
+                      checked={wizardFlowRule.mode === "all"}
                       onChange={() => handleSelectPolicy("all")}
                       className="accent-[var(--loom-accent)]"
                     />
@@ -1700,7 +1643,7 @@ export function SourcesModule() {
 
                   <label
                     className={`flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                      scopePolicy === "selected"
+                      wizardFlowRule.mode === "selected"
                         ? "border-[var(--loom-accent)] bg-[var(--loom-selection)]"
                         : "border-[var(--loom-border)] bg-[var(--loom-surface)] hover:bg-[var(--loom-surface-hover)]"
                     }`}
@@ -1708,7 +1651,7 @@ export function SourcesModule() {
                     <input
                       type="radio"
                       name="adapter-sync-policy"
-                      checked={scopePolicy === "selected"}
+                      checked={wizardFlowRule.mode === "selected"}
                       onChange={() => handleSelectPolicy("selected")}
                       className="accent-[var(--loom-accent)]"
                     />
@@ -1729,221 +1672,15 @@ export function SourcesModule() {
                   })}
                 </div>
 
-                {scopePreview.totalSessions === 0 ? (
-                  <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-4 text-[13px] leading-relaxed text-[var(--loom-text-secondary)]">
-                    {t("sources.previewEmpty")}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
-                    {scopePreview.workspaces.map((ws) => {
-                      const isAll = scopePolicy === "all";
-                      const wsChecked =
-                        isAll ||
-                        selectedWorkspaces.includes(ws.workspaceId) ||
-                        (ws.sessions.length > 0 &&
-                          ws.sessions.every((sess) =>
-                            selectedSessions.includes(sess.sessionId)
-                          ));
-                      const checkedChildrenCount = wsChecked
-                        ? ws.sessions.length
-                        : ws.sessions.filter((sess) => selectedSessions.includes(sess.sessionId))
-                            .length;
-                      const wsIndeterminate =
-                        !isAll &&
-                        !wsChecked &&
-                        checkedChildrenCount > 0 &&
-                        checkedChildrenCount < ws.sessions.length;
-                      const isExpanded = Boolean(expandedPreviewGroups[ws.workspaceId]);
-
-                      return (
-                        <div key={ws.workspaceId}>
-                          <div className="flex min-h-[44px] items-center gap-2.5 px-3.5 py-2 transition-colors hover:bg-[var(--loom-surface-hover)] sm:px-4">
-                            <input
-                              type="checkbox"
-                              checked={wsChecked}
-                              ref={(el) => {
-                                if (el) {
-                                  el.indeterminate = wsIndeterminate;
-                                }
-                              }}
-                              onChange={() => handleToggleWorkspace(ws)}
-                              aria-label={ws.workspaceName}
-                              className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--loom-accent)]"
-                            />
-                            <button
-                              type="button"
-                              aria-expanded={isExpanded}
-                              onClick={() => togglePreviewGroup(ws.workspaceId)}
-                              className="flex min-h-[36px] min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left"
-                            >
-                              <div className="flex min-w-0 items-center gap-2">
-                                <Folder className="h-4 w-4 shrink-0 text-[var(--loom-accent-text)]" />
-                                <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-                                  {ws.workspaceName}
-                                </span>
-                                <span className="shrink-0 rounded-full bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--loom-text-muted)]">
-                                  {ws.sessionCount}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-2 text-xs text-[var(--loom-text-muted)]">
-                                {ws.latestUpdatedAt && (
-                                  <span className="hidden sm:inline">
-                                    {formatRelativeTime(ws.latestUpdatedAt, locale)}
-                                  </span>
-                                )}
-                                {ws.sessions.length > 0 &&
-                                  (isExpanded ? (
-                                    <ChevronDown className="h-4 w-4" />
-                                  ) : (
-                                    <ChevronRight className="h-4 w-4" />
-                                  ))}
-                              </div>
-                            </button>
-                          </div>
-
-                          {isExpanded && ws.sessions.length > 0 && (
-                            <div className="divide-y divide-[var(--loom-border)]/70 border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/30">
-                              {ws.sessions.map((sess) => {
-                                const sessChecked =
-                                  wsChecked || selectedSessions.includes(sess.sessionId);
-                                return (
-                                  <label
-                                    key={sess.sessionId}
-                                    className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 py-2 pr-3.5 pl-9 transition-colors hover:bg-[var(--loom-surface-hover)] sm:pr-4 sm:pl-11"
-                                  >
-                                    <div className="flex min-w-0 items-center gap-2.5">
-                                      <input
-                                        type="checkbox"
-                                        checked={sessChecked}
-                                        onChange={() =>
-                                          handleToggleWorkspaceSession(ws, sess.sessionId)
-                                        }
-                                        className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--loom-accent)]"
-                                      />
-                                      <span className="truncate text-[13px] text-[var(--loom-text)]">
-                                        {sess.title}
-                                      </span>
-                                    </div>
-                                    <div className="flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--loom-text-muted)]">
-                                      <span>{t("sessions.turns", { count: sess.turnCount })}</span>
-                                      {sess.updatedAt && (
-                                        <span className="hidden sm:inline">
-                                          · {formatRelativeTime(sess.updatedAt, locale)}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-
-                    {scopePreview.standaloneSessions.length > 0 &&
-                      (() => {
-                        const isAll = scopePolicy === "all";
-                        const standaloneList = scopePreview.standaloneSessions;
-                        const standaloneChecked =
-                          isAll ||
-                          includeStandalone ||
-                          (standaloneList.length > 0 &&
-                            standaloneList.every((sess) =>
-                              selectedSessions.includes(sess.sessionId)
-                            ));
-                        const checkedStandaloneCount = standaloneChecked
-                          ? standaloneList.length
-                          : standaloneList.filter((sess) =>
-                              selectedSessions.includes(sess.sessionId)
-                            ).length;
-                        const standaloneIndeterminate =
-                          !isAll &&
-                          !standaloneChecked &&
-                          checkedStandaloneCount > 0 &&
-                          checkedStandaloneCount < standaloneList.length;
-                        const isExpanded = Boolean(expandedPreviewGroups[STANDALONE_GROUP_KEY]);
-
-                        return (
-                          <div>
-                            <div className="flex min-h-[44px] items-center gap-2.5 px-3.5 py-2 transition-colors hover:bg-[var(--loom-surface-hover)] sm:px-4">
-                              <input
-                                type="checkbox"
-                                checked={standaloneChecked}
-                                ref={(el) => {
-                                  if (el) {
-                                    el.indeterminate = standaloneIndeterminate;
-                                  }
-                                }}
-                                onChange={handleToggleStandaloneGroup}
-                                aria-label={t("sessions.standaloneGroup")}
-                                className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--loom-accent)]"
-                              />
-                              <button
-                                type="button"
-                                aria-expanded={isExpanded}
-                                onClick={() => togglePreviewGroup(STANDALONE_GROUP_KEY)}
-                                className="flex min-h-[36px] min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-left"
-                              >
-                                <div className="flex min-w-0 items-center gap-2">
-                                  <MessageSquare className="h-4 w-4 shrink-0 text-[var(--loom-text-secondary)]" />
-                                  <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-                                    {t("sessions.standaloneGroup")}
-                                  </span>
-                                  <span className="shrink-0 rounded-full bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--loom-text-muted)]">
-                                    {standaloneList.length}
-                                  </span>
-                                </div>
-                                {isExpanded ? (
-                                  <ChevronDown className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
-                                ) : (
-                                  <ChevronRight className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
-                                )}
-                              </button>
-                            </div>
-
-                            {isExpanded && (
-                              <div className="divide-y divide-[var(--loom-border)]/70 border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/30">
-                                {standaloneList.map((sess) => {
-                                  const sessChecked =
-                                    standaloneChecked || selectedSessions.includes(sess.sessionId);
-                                  return (
-                                    <label
-                                      key={sess.sessionId}
-                                      className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 py-2 pr-3.5 pl-9 transition-colors hover:bg-[var(--loom-surface-hover)] sm:pr-4 sm:pl-11"
-                                    >
-                                      <div className="flex min-w-0 items-center gap-2.5">
-                                        <input
-                                          type="checkbox"
-                                          checked={sessChecked}
-                                          onChange={() =>
-                                            handleToggleStandaloneSession(sess.sessionId)
-                                          }
-                                          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--loom-accent)]"
-                                        />
-                                        <span className="truncate text-[13px] text-[var(--loom-text)]">
-                                          {sess.title}
-                                        </span>
-                                      </div>
-                                      <div className="flex shrink-0 items-center gap-2 text-[11.5px] text-[var(--loom-text-muted)]">
-                                        <span>
-                                          {t("sessions.turns", { count: sess.turnCount })}
-                                        </span>
-                                        {sess.updatedAt && (
-                                          <span className="hidden sm:inline">
-                                            · {formatRelativeTime(sess.updatedAt, locale)}
-                                          </span>
-                                        )}
-                                      </div>
-                                    </label>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })()}
-                  </div>
+                {previewAsApp && (
+                  <SyncScopePicker
+                    apps={[previewAsApp]}
+                    rule={wizardFlowRule}
+                    onChange={setWizardFlowRule}
+                    hideAppHeaderWhenSingle
+                    emptyMessage={t("sources.previewEmpty")}
+                    maxHeightClass="max-h-[340px]"
+                  />
                 )}
               </div>
 

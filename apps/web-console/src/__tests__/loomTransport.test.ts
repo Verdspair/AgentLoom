@@ -37,6 +37,29 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.getPeers();
     await transport.addPeer("http://198.51.100.22:18790", "alice-win");
     await transport.removePeer("peer-1");
+    await transport.getPeerPolicy("peer-1");
+    await transport.updatePeerPolicy("peer-1", {
+      direction: "receive_only",
+      inbound: {
+        enabled: true,
+        mode: "selected",
+        includeAdapters: [],
+        includeWorkspaces: ["demo-cli::demo-app"],
+        includeStandaloneAdapters: [],
+        includeSessions: []
+      },
+      outbound: {
+        enabled: false,
+        mode: "all",
+        includeAdapters: [],
+        includeWorkspaces: [],
+        includeStandaloneAdapters: [],
+        includeSessions: []
+      },
+      relayEnabled: false
+    });
+    await transport.getPeerCatalogSummary("peer-1");
+    await transport.getLocalCatalogSummary();
     await transport.discoverLanPeers();
     await transport.getPeerAdapterTemplates();
     await transport.getSessions({ deviceId: "dev_alice_mac", query: "demo" });
@@ -90,7 +113,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(35);
+    expect(calls).toHaveLength(39);
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();

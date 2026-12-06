@@ -7,7 +7,10 @@ import type {
   AdapterSyncScope,
   AdaptersResponse,
   AppScopePreviewResponse,
+  CatalogSummaryApp,
+  CatalogSummaryResponse,
   ConflictsResponse,
+  DirectedFlowRule,
   DiscoverLocalAppsResponse,
   DiscoverPeersResponse,
   DryRunResponse,
@@ -19,6 +22,8 @@ import type {
   OverviewResponse,
   PeerSummary,
   PeerAdapterTemplatesResponse,
+  PeerPolicyUpdateRequest,
+  PeerPolicyView,
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
@@ -66,8 +71,20 @@ function normalizePeerUrl(raw: string): string {
   return `http://${trimmed}`;
 }
 
+function defaultFlowRule(): DirectedFlowRule {
+  return {
+    enabled: true,
+    mode: "all",
+    includeAdapters: [],
+    includeWorkspaces: [],
+    includeStandaloneAdapters: [],
+    includeSessions: []
+  };
+}
+
 export class DemoLoomEngine {
   private state: DemoStoreSnapshot;
+  private peerPolicies = new Map<string, PeerPolicyView>();
   private seq = 48210;
   private listeners = new Set<(frame: LoomEventFrame) => void>();
 
@@ -167,8 +184,147 @@ export class DemoLoomEngine {
     };
   }
 
+  private defaultPolicyFor(peerId: string): PeerPolicyView {
+    const localId = this.state.overview.localDeviceId;
+    const [a, b] = localId <= peerId ? [localId, peerId] : [peerId, localId];
+    return {
+      peerId,
+      pairKey: `${a}::${b}`,
+      direction: "bidirectional",
+      inbound: defaultFlowRule(),
+      outbound: defaultFlowRule(),
+      relayEnabled: true,
+      isCustom: false,
+      stamp: {
+        updatedAtMs: 0,
+        revision: 0,
+        updatedBy: "",
+        updatedByName: ""
+      }
+    };
+  }
+
   getPeers(): PeersResponse {
-    return { peers: clone(this.state.peers) };
+    return {
+      peers: clone(this.state.peers).map((p) => ({
+        ...p,
+        policy: clone(this.peerPolicies.get(p.id) ?? this.defaultPolicyFor(p.id))
+      }))
+    };
+  }
+
+  getPeerPolicy(peerId: string): PeerPolicyView {
+    return clone(this.peerPolicies.get(peerId) ?? this.defaultPolicyFor(peerId));
+  }
+
+  updatePeerPolicy(peerId: string, req: PeerPolicyUpdateRequest): PeerPolicyView {
+    const prev = this.peerPolicies.get(peerId) ?? this.defaultPolicyFor(peerId);
+    const inbound: DirectedFlowRule = {
+      ...req.inbound,
+      enabled: req.direction === "bidirectional" || req.direction === "receive_only"
+    };
+    const outbound: DirectedFlowRule = {
+      ...req.outbound,
+      enabled: req.direction === "bidirectional" || req.direction === "send_only"
+    };
+    const isCustom =
+      req.direction !== "bidirectional" ||
+      (inbound.enabled && inbound.mode === "selected") ||
+      (outbound.enabled && outbound.mode === "selected") ||
+      !req.relayEnabled;
+    const next: PeerPolicyView = {
+      peerId,
+      pairKey: prev.pairKey,
+      direction: req.direction,
+      inbound,
+      outbound,
+      relayEnabled: req.relayEnabled,
+      isCustom,
+      stamp: {
+        updatedAtMs: Math.max(Date.now(), prev.stamp.updatedAtMs + 1),
+        revision: prev.stamp.revision + 1,
+        updatedBy: this.state.overview.localDeviceId,
+        updatedByName: this.state.overview.localDeviceName
+      }
+    };
+    this.peerPolicies.set(peerId, next);
+    this.emit("sync.progress", "PEER_POLICY_UPDATED", { deviceId: peerId });
+    return clone(next);
+  }
+
+  private buildDemoSummaryForDevice(
+    deviceId: string,
+    deviceName: string
+  ): CatalogSummaryResponse {
+    const sessions = this.state.overview.sessions.filter((s) => s.deviceId === deviceId);
+    const byApp = new Map<string, CatalogSummaryApp>();
+    for (const s of sessions) {
+      let app = byApp.get(s.adapterId);
+      if (!app) {
+        app = {
+          adapterId: s.adapterId,
+          displayName: s.agentLabel,
+          sessionCount: 0,
+          latestUpdatedAt: s.updatedAt,
+          workspaces: [],
+          standaloneSessions: []
+        };
+        byApp.set(s.adapterId, app);
+      }
+      if (s.updatedAt > app.latestUpdatedAt) {
+        app.latestUpdatedAt = s.updatedAt;
+      }
+      const isStandalone = Boolean(s.isStandalone) || !s.workspaceName;
+      const item = {
+        sessionRef: s.id,
+        recordId: s.id,
+        title: s.title,
+        workspaceId: s.workspaceId,
+        isStandalone,
+        updatedAt: s.updatedAt,
+        bundleId: null
+      };
+      if (isStandalone) {
+        app.standaloneSessions.push(item);
+      } else {
+        let ws = app.workspaces.find((w) => w.workspaceId === s.workspaceId);
+        if (!ws) {
+          ws = {
+            workspaceId: s.workspaceId,
+            workspaceName: s.workspaceName,
+            sessionCount: 0,
+            latestUpdatedAt: s.updatedAt,
+            sessions: []
+          };
+          app.workspaces.push(ws);
+        }
+        ws.sessions.push(item);
+        ws.sessionCount = ws.sessions.length;
+        if (s.updatedAt > ws.latestUpdatedAt) {
+          ws.latestUpdatedAt = s.updatedAt;
+        }
+      }
+      app.sessionCount += 1;
+    }
+    return {
+      deviceId,
+      deviceName,
+      totalSessions: sessions.length,
+      cachedOffline: false,
+      apps: Array.from(byApp.values())
+    };
+  }
+
+  getPeerCatalogSummary(peerId: string): CatalogSummaryResponse {
+    const peer = this.state.peers.find((p) => p.id === peerId);
+    return this.buildDemoSummaryForDevice(peerId, peer?.name ?? peerId);
+  }
+
+  getLocalCatalogSummary(): CatalogSummaryResponse {
+    return this.buildDemoSummaryForDevice(
+      this.state.overview.localDeviceId,
+      this.state.overview.localDeviceName
+    );
   }
 
   addPeer(baseUrl: string, name?: string): PeersResponse {
@@ -944,7 +1100,18 @@ export class DemoLoomEngine {
 
   getNetwork(): NetworkResponse {
     this.rebuildNetworkFromPeers();
-    return clone(this.state.network);
+    const net = clone(this.state.network);
+    net.edges = net.edges.map((edge) => {
+      const peerId = edge.source === net.localDeviceId ? edge.target : edge.source;
+      const pol = this.peerPolicies.get(peerId) ?? this.defaultPolicyFor(peerId);
+      return {
+        ...edge,
+        direction: pol.direction,
+        isCustom: pol.isCustom,
+        relayEnabled: pol.relayEnabled
+      };
+    });
+    return net;
   }
 
   diagnoseNetwork(target: string): NetworkResponse {

@@ -11,6 +11,7 @@ use loom_adapter::{
     adapter_schema_json, inspect_directory, parse_adapter_yaml,
 };
 use loom_core::engine::{AdapterSyncScope, DryRunLayerOptions};
+use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::format_utc_millis;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -253,20 +254,28 @@ pub(super) async fn post_adapters_save(
                 })
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let local_id = rt.profile.device_id.clone();
+            let local_name = rt.profile.device_name.clone();
             if let Some(scope_in) = body.sync_scope {
                 let mode = if scope_in.mode == "selected" {
                     "selected".to_string()
                 } else {
                     "all".to_string()
                 };
-                let _ = rt.engine.set_adapter_scope(AdapterSyncScope {
-                    adapter_id: entry.adapter_id.clone(),
-                    display_name: next_display,
-                    mode,
-                    include_workspaces: scope_in.include_workspaces,
-                    include_sessions: scope_in.include_sessions,
-                    include_standalone: scope_in.include_standalone,
-                });
+                let _ = rt.engine.set_synced_adapter_scope(
+                    &local_id,
+                    &local_id,
+                    &local_name,
+                    AdapterSyncScope {
+                        adapter_id: entry.adapter_id.clone(),
+                        display_name: next_display,
+                        mode,
+                        include_workspaces: scope_in.include_workspaces,
+                        include_sessions: scope_in.include_sessions,
+                        include_standalone: scope_in.include_standalone,
+                    },
+                );
+                let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
             } else if let Some(dn) = next_display {
                 let mut existing = rt
                     .engine
@@ -274,7 +283,9 @@ pub(super) async fn post_adapters_save(
                     .cloned()
                     .unwrap_or_else(|| AdapterSyncScope::all_for(&entry.adapter_id));
                 existing.display_name = Some(dn);
-                let _ = rt.engine.set_adapter_scope(existing);
+                let _ =
+                    rt.engine
+                        .set_synced_adapter_scope(&local_id, &local_id, &local_name, existing);
             }
             (
                 StatusCode::OK,
@@ -364,8 +375,16 @@ pub(super) async fn put_adapter_scope(
         include_sessions: body.include_sessions,
         include_standalone: body.include_standalone,
     };
-    match rt.engine.set_adapter_scope(scope.clone()) {
-        Ok(()) => (StatusCode::OK, Json(json!(scope))),
+    let local_id = rt.profile.device_id.clone();
+    let local_name = rt.profile.device_name.clone();
+    match rt
+        .engine
+        .set_synced_adapter_scope(&local_id, &local_id, &local_name, scope.clone())
+    {
+        Ok(()) => {
+            let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+            (StatusCode::OK, Json(json!(scope)))
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),

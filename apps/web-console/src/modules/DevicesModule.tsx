@@ -9,10 +9,12 @@ import {
   QrCode,
   Radar,
   RefreshCw,
+  SlidersHorizontal,
   Trash2,
   XCircle
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { PeerPolicyModal } from "../components/PeerPolicyModal";
 import { QrCodeCard } from "../components/QrCodeCard";
 import {
   ActionButton,
@@ -133,6 +135,7 @@ export function DevicesModule() {
   const isTopologyView = !runtime.isMobileClient && devicesView === "topology";
 
   const [mobileQrOpen, setMobileQrOpen] = useState(false);
+  const [policyPeerId, setPolicyPeerId] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [peerUrlInput, setPeerUrlInput] = useState("");
   const [peerNameInput, setPeerNameInput] = useState("");
@@ -159,6 +162,17 @@ export function DevicesModule() {
   const edges = network?.edges ?? [];
   const localListenAddr = network?.localListenAddr ?? "http://127.0.0.1:18790";
   const alternateLanUrls = (network?.localLanUrls ?? []).filter((u) => u !== localListenAddr);
+  const activePolicyPeer = useMemo(
+    () => peers.find((p) => p.id === policyPeerId) ?? null,
+    [peers, policyPeerId]
+  );
+
+  const handleOpenPeerPolicy = (deviceId: string) => {
+    const matched = peers.find((p) => p.id === deviceId);
+    if (matched) {
+      setPolicyPeerId(matched.id);
+    }
+  };
 
   const compatibilityLabel = (peer: (typeof peers)[number]) => {
     if (!peer.remoteVersion) return null;
@@ -240,6 +254,7 @@ export function DevicesModule() {
     try {
       await removePeerMutation.mutateAsync(peerId);
       setExpandedPeerId((curr) => (curr === peerId ? null : curr));
+      setPolicyPeerId((curr) => (curr === peerId ? null : curr));
       setPeerDiagSteps((prev) => {
         if (!(peerId in prev)) {
           return prev;
@@ -411,17 +426,21 @@ export function DevicesModule() {
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {isTopologyView ? (
           <div className="mx-auto w-full max-w-5xl space-y-4 px-4 py-5 sm:px-5 lg:px-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <ActionButton size="sm" variant="ghost" onClick={() => openDevicesView("list")}>
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>{t("devices.backToPeers")}</span>
               </ActionButton>
+              <span className="text-xs text-[var(--loom-text-muted)]">
+                {t("devices.topologyClickHint")}
+              </span>
             </div>
             <TopologyCanvas
               devices={devices}
               edges={edges}
               selectedDeviceId={selectedDeviceId}
               onSelectDevice={setSelectedDeviceId}
+              onOpenPeerPolicy={handleOpenPeerPolicy}
             />
           </div>
         ) : (
@@ -588,6 +607,34 @@ export function DevicesModule() {
                     const isExpanded = expandedPeerId === peer.id;
                     const isDiagnosing = diagnosingPeerId === peer.id;
                     const steps = peerDiagSteps[peer.id] ?? [];
+                    const policy = peer.policy;
+                    const isCustomPolicy = Boolean(policy?.isCustom);
+                    const hasCustomDirection =
+                      isCustomPolicy && Boolean(policy && policy.direction !== "bidirectional");
+                    const hasCustomScope =
+                      isCustomPolicy &&
+                      Boolean(
+                        policy &&
+                          ((policy.inbound.enabled && policy.inbound.mode === "selected") ||
+                            (policy.outbound.enabled && policy.outbound.mode === "selected"))
+                      );
+                    const directionBadge =
+                      hasCustomDirection && policy
+                        ? policy.direction === "receive_only"
+                          ? {
+                              label: `← ${t("devices.dirReceiveOnly")}`,
+                              cls: "bg-[var(--loom-info-soft)] text-[var(--loom-info)]"
+                            }
+                          : policy.direction === "send_only"
+                            ? {
+                                label: `→ ${t("devices.dirSendOnly")}`,
+                                cls: "bg-[var(--loom-warn-soft)] text-[var(--loom-warn)]"
+                              }
+                            : {
+                                label: `⏸ ${t("devices.dirPaused")}`,
+                                cls: "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-muted)]"
+                              }
+                        : null;
                     return (
                       <div key={peer.id}>
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -611,6 +658,18 @@ export function DevicesModule() {
                                   {compatibilityLabel(peer)}
                                 </span>
                               )}
+                              {directionBadge && (
+                                <span
+                                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${directionBadge.cls}`}
+                                >
+                                  {directionBadge.label}
+                                </span>
+                              )}
+                              {hasCustomScope && (
+                                <span className="inline-flex items-center rounded-md bg-[var(--loom-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
+                                  {t("devices.customScopeBadge")}
+                                </span>
+                              )}
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 text-xs text-[var(--loom-text-muted)]">
                               <span className="break-all font-mono">{peer.baseUrl}</span>
@@ -627,7 +686,15 @@ export function DevicesModule() {
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <ActionButton
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setPolicyPeerId(peer.id)}
+                            >
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                              <span>{t("devices.policyBtn")}</span>
+                            </ActionButton>
                             <ActionButton
                               size="sm"
                               variant="ghost"
@@ -781,6 +848,13 @@ export function DevicesModule() {
           </div>
         </div>
       </ModalDialog>
+
+      <PeerPolicyModal
+        open={Boolean(activePolicyPeer)}
+        peer={activePolicyPeer}
+        localDeviceName={network?.localDeviceName ?? t("devices.localDeviceFallback")}
+        onClose={() => setPolicyPeerId(null)}
+      />
     </div>
   );
 }

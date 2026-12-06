@@ -76,6 +76,8 @@ pub struct PeerInfo {
     pub max_compatible_protocol: u16,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub policy_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +282,61 @@ impl PeerClient {
             )));
         }
         Ok(true)
+    }
+
+    pub async fn fetch_policies_json(&self, base_url: &str) -> Result<Option<serde_json::Value>> {
+        let url = format!("{}/api/v1/peer/policies", normalize_url(base_url)?);
+        let resp = self.with_compat_headers(self.http.get(&url)).send().await?;
+        if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(NetError::Unreachable(format!(
+                "{url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(Some(resp.json::<serde_json::Value>().await?))
+    }
+
+    pub async fn push_policies_json(
+        &self,
+        base_url: &str,
+        policies: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        let url = format!("{}/api/v1/peer/policies", normalize_url(base_url)?);
+        let resp = self
+            .with_compat_headers(self.http.post(&url).json(policies))
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(NetError::Unreachable(format!(
+                "{url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(resp.json::<serde_json::Value>().await.ok())
+    }
+
+    pub async fn fetch_catalog_summary_json(
+        &self,
+        base_url: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let url = format!("{}/api/v1/peer/catalog-summary", normalize_url(base_url)?);
+        let resp = self.with_compat_headers(self.http.get(&url)).send().await?;
+        if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(NetError::Unreachable(format!(
+                "{url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(Some(resp.json::<serde_json::Value>().await?))
     }
 }
 

@@ -17,6 +17,7 @@ use crate::engine::LoomEngine;
 use crate::env_coord::{EnvCoordinator, WorkspaceEnvFingerprint, WorkspaceSyncMode};
 use crate::error::{CoreError, Result};
 use crate::event_bus::LoomEventKind;
+use crate::policy::MeshPolicyStore;
 use crate::session_meta::{SessionFileMeta, inspect_jsonl_session_file};
 use crate::store::{CaptureQuality, CheckpointManifest, sha256_prefixed};
 use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
@@ -415,6 +416,179 @@ impl SyncPipeline {
             uhl_record_count: total_uhl_records,
             outbox_bundle_id: last_bundle_id,
         })
+    }
+
+    pub fn bundle_session_refs(bundle: &SyncBundle) -> Vec<String> {
+        bundle
+            .uhl_batch
+            .records
+            .iter()
+            .filter_map(|rec| {
+                rec.get("sessionRef")
+                    .and_then(Value::as_str)
+                    .or_else(|| rec.get("id").and_then(Value::as_str))
+                    .map(ToString::to_string)
+            })
+            .collect()
+    }
+
+    pub fn bundle_allowed_outbound(
+        policies: &MeshPolicyStore,
+        local_id: &str,
+        target_peer_id: &str,
+        bundle: &SyncBundle,
+    ) -> bool {
+        let refs = Self::bundle_session_refs(bundle);
+        if refs.is_empty() {
+            return policies.allows_record_outbound(
+                local_id,
+                target_peer_id,
+                &bundle.origin_device,
+                &bundle.adapter_id,
+                &bundle.workspace_id,
+                None,
+            );
+        }
+        refs.iter().any(|sref| {
+            policies.allows_record_outbound(
+                local_id,
+                target_peer_id,
+                &bundle.origin_device,
+                &bundle.adapter_id,
+                &bundle.workspace_id,
+                Some(sref.as_str()),
+            )
+        })
+    }
+
+    pub fn filter_bundle_for_inbound_catalog(
+        policies: &MeshPolicyStore,
+        local_id: &str,
+        sender_peer_id: &str,
+        bundle: &SyncBundle,
+    ) -> Option<UhlBatch> {
+        let filtered_records: Vec<Value> = bundle
+            .uhl_batch
+            .records
+            .iter()
+            .filter(|rec| {
+                let sref = rec
+                    .get("sessionRef")
+                    .and_then(Value::as_str)
+                    .or_else(|| rec.get("id").and_then(Value::as_str));
+                policies.allows_record_inbound_for_catalog(
+                    local_id,
+                    sender_peer_id,
+                    &bundle.origin_device,
+                    &bundle.adapter_id,
+                    &bundle.workspace_id,
+                    sref,
+                )
+            })
+            .cloned()
+            .collect();
+        if filtered_records.is_empty() {
+            return None;
+        }
+        Some(UhlBatch {
+            workspace_id: bundle.uhl_batch.workspace_id.clone(),
+            checkpoint_ref: bundle.uhl_batch.checkpoint_ref.clone(),
+            records: filtered_records,
+        })
+    }
+
+    pub fn ingest_bundle_bytes_with_policy(
+        engine: &mut LoomEngine,
+        local_id: &str,
+        sender_peer_id: &str,
+        bytes: &[u8],
+    ) -> Result<(Option<SyncBundle>, bool)> {
+        let bundle: SyncBundle = serde_json::from_slice(bytes)?;
+        bundle.uhl_batch.validate()?;
+        let policies = engine.mesh_policies().clone();
+        let link = policies.effective_pair(local_id, sender_peer_id);
+        let filtered_batch =
+            Self::filter_bundle_for_inbound_catalog(&policies, local_id, sender_peer_id, &bundle);
+        let store_for_relay = filtered_batch.is_none()
+            && bundle.origin_device != local_id
+            && link.relay_enabled
+            && link.inbound_for(local_id).enabled;
+
+        if filtered_batch.is_none() && !store_for_relay {
+            return Ok((None, true));
+        }
+
+        let mut seen = load_ingested_set(engine.data_dir())?;
+        let already_seen = seen.contains(&bundle.bundle_id);
+        if !already_seen {
+            engine.store.write_inbox_bundle(&bundle.bundle_id, bytes)?;
+            engine.store.put_manifest(&bundle.manifest)?;
+            seen.insert(bundle.bundle_id.clone());
+            save_ingested_set(engine.data_dir(), &seen)?;
+        }
+
+        if let Some(batch) = filtered_batch {
+            engine.catalog.publish_uhl_batch(
+                &batch,
+                &BatchPublishMeta {
+                    adapter_id: bundle.adapter_id.clone(),
+                    device_id: bundle.origin_device.clone(),
+                    published_at: bundle.published_at,
+                },
+            )?;
+            if !already_seen {
+                engine.event_bus.publish(
+                    LoomEventKind::HandoffUpdated,
+                    Some(bundle.workspace_id.clone()),
+                    Some(bundle.adapter_id.clone()),
+                    format!(
+                        "synced {} from {} at {}",
+                        bundle.checkpoint_ref,
+                        bundle.origin_device,
+                        format_utc_millis(bundle.published_at)
+                    ),
+                    false,
+                );
+            }
+        }
+        if already_seen {
+            Ok((None, false))
+        } else {
+            Ok((Some(bundle), false))
+        }
+    }
+
+    pub fn reconcile_catalog_with_policies(
+        engine: &mut LoomEngine,
+        local_id: &str,
+    ) -> Result<usize> {
+        let policies = engine.mesh_policies().clone();
+        let all_ids = engine.store.list_all_bundle_ids()?;
+        let mut batches: Vec<(UhlBatch, BatchPublishMeta)> = Vec::new();
+        for bundle_id in all_ids {
+            let Ok(bytes) = engine.store.read_bundle(&bundle_id) else {
+                continue;
+            };
+            let Ok(bundle) = serde_json::from_slice::<SyncBundle>(&bytes) else {
+                continue;
+            };
+            let sender = bundle.origin_device.clone();
+            if let Some(filtered) =
+                Self::filter_bundle_for_inbound_catalog(&policies, local_id, &sender, &bundle)
+            {
+                batches.push((
+                    filtered,
+                    BatchPublishMeta {
+                        adapter_id: bundle.adapter_id,
+                        device_id: bundle.origin_device,
+                        published_at: bundle.published_at,
+                    },
+                ));
+            }
+        }
+        let count = batches.len();
+        engine.catalog.rebuild_from_batches(&batches)?;
+        Ok(count)
     }
 
     pub fn ingest_bundle_bytes(

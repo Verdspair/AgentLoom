@@ -1,0 +1,292 @@
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use loom_core::pipeline::SyncPipeline;
+use loom_core::policy::{
+    CatalogSummaryResponse, DirectedFlowRule, MeshPolicyStore, PairPolicyUpdate, SyncDirection,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::peers::record_inbound_peer_from_headers;
+use super::{AppState, DaemonRuntime};
+
+fn adapter_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (id, scope) in rt.engine.adapter_scopes() {
+        if let Some(ref name) = scope.display_name
+            && !name.trim().is_empty()
+        {
+            map.insert(id.clone(), name.clone());
+        }
+    }
+    for synced in rt.engine.mesh_policies().adapter_scopes.values() {
+        if let Some(ref name) = synced.scope.display_name
+            && !name.trim().is_empty()
+        {
+            map.entry(synced.scope.adapter_id.clone())
+                .or_insert_with(|| name.clone());
+        }
+    }
+    map
+}
+
+fn workspace_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for ws in &rt.workspaces {
+        if let (Some(id), Some(name)) = (
+            ws.get("id").and_then(Value::as_str),
+            ws.get("name").and_then(Value::as_str),
+        ) && !name.trim().is_empty()
+        {
+            map.insert(id.to_string(), name.to_string());
+        }
+    }
+    map
+}
+
+pub(super) fn build_catalog_summary_for_device(
+    rt: &DaemonRuntime,
+    owner_device_id: &str,
+    owner_device_name: &str,
+    filter_device_id: Option<&str>,
+) -> CatalogSummaryResponse {
+    let adapters = adapter_display_map(rt);
+    let workspaces = workspace_display_map(rt);
+    let mut summary = rt
+        .engine
+        .catalog
+        .build_catalog_summary(
+            owner_device_id,
+            owner_device_name,
+            filter_device_id,
+            &adapters,
+            &workspaces,
+            500,
+        )
+        .unwrap_or(CatalogSummaryResponse {
+            device_id: owner_device_id.to_string(),
+            device_name: owner_device_name.to_string(),
+            total_sessions: 0,
+            cached_offline: false,
+            apps: Vec::new(),
+        });
+
+    let policies = rt.engine.mesh_policies();
+    let mut total = 0usize;
+    for app in &mut summary.apps {
+        if let Some(scope) = policies.adapter_scope_for(owner_device_id, &app.adapter_id) {
+            app.workspaces.retain_mut(|ws| {
+                ws.sessions
+                    .retain(|s| scope.allows(&ws.workspace_id, &s.session_ref, false));
+                ws.session_count = ws.sessions.len();
+                ws.session_count > 0
+            });
+            app.standalone_sessions
+                .retain(|s| scope.allows(&s.workspace_id, &s.session_ref, true));
+            app.session_count = app
+                .workspaces
+                .iter()
+                .map(|w| w.session_count)
+                .sum::<usize>()
+                + app.standalone_sessions.len();
+        }
+        total += app.session_count;
+    }
+    summary.apps.retain(|a| a.session_count > 0);
+    summary.total_sessions = total;
+    summary
+}
+
+pub(super) async fn get_peer_policies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<MeshPolicyStore> {
+    record_inbound_peer_from_headers(&state, &headers, 0, 0);
+    let rt = state.runtime.lock().expect("runtime mutex");
+    Json(rt.engine.mesh_policies().clone())
+}
+
+pub(super) async fn post_peer_policies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(incoming): Json<MeshPolicyStore>,
+) -> Json<Value> {
+    record_inbound_peer_from_headers(&state, &headers, 0, 0);
+    let (changed, digest, merged) = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        let local_id = rt.profile.device_id.clone();
+        let changed = rt
+            .engine
+            .merge_remote_policies(&local_id, &incoming)
+            .unwrap_or(false);
+        if changed {
+            let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+        }
+        let store = rt.engine.mesh_policies().clone();
+        let digest = store.policy_digest();
+        (changed, digest, store)
+    };
+    Json(json!({
+        "merged": changed,
+        "policyDigest": digest,
+        "policies": merged
+    }))
+}
+
+pub(super) async fn get_peer_catalog_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<CatalogSummaryResponse> {
+    record_inbound_peer_from_headers(&state, &headers, 0, 0);
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let local_id = rt.profile.device_id.clone();
+    let local_name = rt.profile.device_name.clone();
+    Json(build_catalog_summary_for_device(
+        &rt,
+        &local_id,
+        &local_name,
+        Some(&local_id),
+    ))
+}
+
+pub(super) async fn get_policies(State(state): State<AppState>) -> Json<Value> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let store = rt.engine.mesh_policies().clone();
+    let digest = store.policy_digest();
+    Json(json!({
+        "localDeviceId": rt.profile.device_id,
+        "policyDigest": digest,
+        "pairPolicies": store.pair_policies,
+        "adapterScopes": store.adapter_scopes
+    }))
+}
+
+pub(super) async fn get_peer_policy(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+) -> Json<Value> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let local_id = rt.profile.device_id.clone();
+    let pair = rt
+        .engine
+        .mesh_policies()
+        .effective_pair(&local_id, &peer_id);
+    Json(json!(pair.view_for(&local_id, &peer_id)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UpdatePeerPolicyPayload {
+    pub direction: SyncDirection,
+    #[serde(default)]
+    pub inbound: DirectedFlowRule,
+    #[serde(default)]
+    pub outbound: DirectedFlowRule,
+    #[serde(default = "default_relay_true")]
+    pub relay_enabled: bool,
+}
+
+fn default_relay_true() -> bool {
+    true
+}
+
+pub(super) async fn put_peer_policy(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+    Json(body): Json<UpdatePeerPolicyPayload>,
+) -> impl IntoResponse {
+    let (view, policy_json, peer_urls) = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        let local_id = rt.profile.device_id.clone();
+        let local_name = rt.profile.device_name.clone();
+        let pair = rt.engine.mesh_policies_mut().upsert_pair_from_local_view(
+            &local_id,
+            &local_name,
+            &peer_id,
+            PairPolicyUpdate {
+                direction: body.direction,
+                inbound: body.inbound,
+                outbound: body.outbound,
+                relay_enabled: body.relay_enabled,
+            },
+        );
+        if let Err(err) = rt.engine.persist_mesh_policies() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            );
+        }
+        let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+        rt.engine.event_bus.publish(
+            loom_core::event_bus::LoomEventKind::ConfigChanged,
+            None,
+            None,
+            "peer sync policy updated",
+            false,
+        );
+        let view = pair.view_for(&local_id, &peer_id);
+        let policy_json = serde_json::to_value(rt.engine.mesh_policies()).unwrap_or(Value::Null);
+        let mut urls: Vec<String> = rt.peers.iter().map(|p| p.base_url.clone()).collect();
+        if let Some(inbound) = rt.inbound_peers.get(&peer_id)
+            && !urls.contains(&inbound.listen_url)
+        {
+            urls.push(inbound.listen_url.clone());
+        }
+        (view, policy_json, urls)
+    };
+
+    for url in peer_urls {
+        let _ = state
+            .peer_client
+            .push_policies_json(&url, &policy_json)
+            .await;
+    }
+
+    (StatusCode::OK, Json(json!(view)))
+}
+
+pub(super) async fn get_local_catalog_summary(
+    State(state): State<AppState>,
+) -> Json<CatalogSummaryResponse> {
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let local_id = rt.profile.device_id.clone();
+    let local_name = rt.profile.device_name.clone();
+    Json(build_catalog_summary_for_device(
+        &rt,
+        &local_id,
+        &local_name,
+        Some(&local_id),
+    ))
+}
+
+pub(super) async fn get_peer_catalog_summary_proxy(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+) -> Json<CatalogSummaryResponse> {
+    let (target_url, peer_name) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        if let Some(p) = rt.peers.iter().find(|p| p.id == peer_id) {
+            (Some(p.base_url.clone()), p.name.clone())
+        } else if let Some(inb) = rt.inbound_peers.get(&peer_id) {
+            (Some(inb.listen_url.clone()), inb.device_name.clone())
+        } else {
+            (None, peer_id.clone())
+        }
+    };
+
+    if let Some(url) = target_url
+        && let Ok(Some(val)) = state.peer_client.fetch_catalog_summary_json(&url).await
+        && let Ok(parsed) = serde_json::from_value::<CatalogSummaryResponse>(val)
+    {
+        return Json(parsed);
+    }
+
+    let rt = state.runtime.lock().expect("runtime mutex");
+    let mut fallback = build_catalog_summary_for_device(&rt, &peer_id, &peer_name, Some(&peer_id));
+    fallback.cached_offline = true;
+    Json(fallback)
+}

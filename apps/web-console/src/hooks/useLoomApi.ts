@@ -6,6 +6,7 @@ import type {
   AdapterSyncScope,
   LoomEventFrame,
   MaterializeSessionRequest,
+  PeerPolicyUpdateRequest,
   RefineSessionRequest,
   SettingsResponse,
   WorkspaceSyncMode
@@ -15,6 +16,9 @@ export const queryKeys = {
   health: ["loom", "health"] as const,
   overview: ["loom", "overview"] as const,
   peers: ["loom", "peers"] as const,
+  peerPolicy: (peerId: string) => ["loom", "peer-policy", peerId] as const,
+  peerCatalogSummary: (peerId: string) => ["loom", "peer-catalog-summary", peerId] as const,
+  localCatalogSummary: ["loom", "local-catalog-summary"] as const,
   peerAdapterTemplates: ["loom", "peerAdapterTemplates"] as const,
   sessions: (filters: { deviceId?: string; adapterId?: string; query?: string }) =>
     ["loom", "sessions", filters] as const,
@@ -147,6 +151,45 @@ export function usePeersQuery() {
   return useQuery({
     queryKey: queryKeys.peers,
     queryFn: () => loomTransport.getPeers()
+  });
+}
+
+export function usePeerPolicyQuery(peerId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.peerPolicy(peerId ?? "none"),
+    queryFn: () => loomTransport.getPeerPolicy(peerId!),
+    enabled: Boolean(peerId)
+  });
+}
+
+export function useUpdatePeerPolicyMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ peerId, req }: { peerId: string; req: PeerPolicyUpdateRequest }) =>
+      loomTransport.updatePeerPolicy(peerId, req),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.peerPolicy(vars.peerId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+    }
+  });
+}
+
+export function usePeerCatalogSummaryQuery(peerId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.peerCatalogSummary(peerId ?? "none"),
+    queryFn: () => loomTransport.getPeerCatalogSummary(peerId!),
+    enabled: Boolean(peerId)
+  });
+}
+
+export function useLocalCatalogSummaryQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.localCatalogSummary,
+    queryFn: () => loomTransport.getLocalCatalogSummary(),
+    enabled
   });
 }
 
