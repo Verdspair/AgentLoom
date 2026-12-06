@@ -6,7 +6,6 @@ import {
   ChevronRight,
   ChevronUp,
   Cpu,
-  FileCode2,
   FileUp,
   Folder,
   FolderOpen,
@@ -83,7 +82,6 @@ import type {
 } from "../types/loom";
 
 type WizardStep = "pick_app" | "choose_scope" | "manual_yaml";
-type AdvancedSetupTab = "ai" | "yaml";
 type EditorView = "form" | "yaml";
 
 const STANDALONE_GROUP_KEY = "__standalone__";
@@ -145,7 +143,7 @@ export function SourcesModule() {
   const [addingAgent, setAddingAgent] = useState(false);
   const [wizardStep, setWizardStep] = useState<WizardStep>("pick_app");
   const [showAdvancedSetup, setShowAdvancedSetup] = useState(false);
-  const [advancedTab, setAdvancedTab] = useState<AdvancedSetupTab>("ai");
+  const [showAiPromptPreview, setShowAiPromptPreview] = useState(false);
   const [editorView, setEditorView] = useState<EditorView>("form");
 
   const [discoveredApps, setDiscoveredApps] = useState<DiscoveredLocalApp[] | null>(null);
@@ -867,60 +865,40 @@ export function SourcesModule() {
     </div>
   );
 
-  const renderAiSetupPanel = () => (
-    <div className="space-y-4">
-      <div className="flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--loom-text)]">
-        <span>{t("sources.aiPromptTitle")}</span>
-        <InfoTooltip
-          text={
-            locale === "en"
-              ? "Send this prompt to any AI coding assistant to configure via loom inspect / loom adapter apply, or paste the generated YAML manually."
-              : "将提示词发给任意 AI 编程助手，可通过 loom inspect / loom adapter apply 自动配置，或切换到 YAML 页粘贴保存。"
-          }
-        />
-      </div>
-
-      <pre className="overflow-x-auto rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-4 text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--loom-text)]">
-        {aiCollabPrompt}
-      </pre>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <CopyActionButton
-          variant="primary"
-          size="md"
-          label={t("sources.copyPrompt")}
-          copiedLabel={t("sources.copiedPrompt")}
-          text={aiCollabPrompt}
-          onCopied={() => pushToast({ tone: "success", title: t("sources.copiedPrompt") })}
-        />
-        <ActionButton
-          variant="secondary"
-          onClick={() => {
-            setEditorView("yaml");
-            setAdvancedTab("yaml");
-          }}
-        >
-          <span>{locale === "en" ? "Paste YAML" : "去粘贴 YAML"}</span>
-        </ActionButton>
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3 text-[13px]">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <span className="text-xs text-[var(--loom-text-muted)]">
-            {locale === "en" ? "MCP Command" : "MCP 启动命令"}
-          </span>
-          <code className="truncate font-mono text-xs text-[var(--loom-text)]">
-            {adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
-          </code>
+  const renderAiAssistRow = () => (
+    <div className="space-y-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:p-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
+          <Bot className="h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
+          <span className="truncate">{t("sources.aiPromptTitle")}</span>
+          <InfoTooltip text={t("sources.aiAssistTip")} />
         </div>
-        <CopyActionButton
-          text={adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
-          label={t("common.copy")}
-          copiedLabel={t("common.copied")}
-          size="sm"
-          variant="ghost"
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <ActionButton
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowAiPromptPreview((prev) => !prev)}
+          >
+            <span>
+              {showAiPromptPreview ? t("sources.aiAssistHide") : t("sources.aiAssistPreview")}
+            </span>
+          </ActionButton>
+          <CopyActionButton
+            variant="secondary"
+            size="sm"
+            label={t("sources.copyPrompt")}
+            copiedLabel={t("sources.copiedPrompt")}
+            text={aiCollabPrompt}
+            onCopied={() => pushToast({ tone: "success", title: t("sources.copiedPrompt") })}
+          />
+        </div>
       </div>
+
+      {showAiPromptPreview && (
+        <pre className="overflow-x-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3.5 text-xs leading-relaxed whitespace-pre-wrap text-[var(--loom-text-secondary)]">
+          {aiCollabPrompt}
+        </pre>
+      )}
     </div>
   );
 
@@ -1481,6 +1459,7 @@ export function SourcesModule() {
                 </div>
                 {renderSharedTemplatesSection()}
                 {renderManualFolderPicker()}
+                {renderAiAssistRow()}
               </>
             ) : (
               <>
@@ -1600,6 +1579,7 @@ export function SourcesModule() {
                 </div>
 
                 {renderManualFolderPicker()}
+                {renderAiAssistRow()}
                 {renderSharedTemplatesSection()}
               </>
             )}
@@ -1625,34 +1605,25 @@ export function SourcesModule() {
 
               {showAdvancedSetup && (
                 <div className="space-y-4 border-t border-[var(--loom-border)] p-4 sm:p-5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAdvancedTab("ai")}
-                      className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        advancedTab === "ai"
-                          ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                          : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-hover)]"
-                      }`}
-                    >
-                      <Bot className="h-3.5 w-3.5" />
-                      <span>{t("sources.modeAi")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAdvancedTab("yaml")}
-                      className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        advancedTab === "yaml"
-                          ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                          : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-hover)]"
-                      }`}
-                    >
-                      <FileCode2 className="h-3.5 w-3.5" />
-                      <span>{t("sources.modeYaml")}</span>
-                    </button>
-                  </div>
+                  {renderYamlFormEditor()}
 
-                  {advancedTab === "ai" ? renderAiSetupPanel() : renderYamlFormEditor()}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3 text-[13px]">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                      <span className="text-xs text-[var(--loom-text-muted)]">
+                        {locale === "en" ? "MCP Command" : "MCP 启动命令"}
+                      </span>
+                      <code className="truncate font-mono text-xs text-[var(--loom-text)]">
+                        {adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
+                      </code>
+                    </div>
+                    <CopyActionButton
+                      text={adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
+                      label={t("common.copy")}
+                      copiedLabel={t("common.copied")}
+                      size="sm"
+                      variant="ghost"
+                    />
+                  </div>
                 </div>
               )}
             </section>

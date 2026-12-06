@@ -10,6 +10,8 @@ use loom_adapter::{
 };
 use loom_core::engine::{DryRunLayerOptions, LoomEngine};
 use serde::{Deserialize, Serialize};
+
+use crate::local_preview::{discover_local_apps, preview_app_scope};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +207,29 @@ impl McpServer {
             McpNamespace::Adapter => json!({
                 "tools": [
                     {
+                        "name": "discover_local_apps",
+                        "description": "Read-only generic scan of standard local user app data folders to discover AI tools, workspace counts, and session counts without vendor presets.",
+                        "annotations": {"readOnlyHint": true},
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "preview_app_scope",
+                        "description": "Read-only preview of workspaces and standalone sessions inside a local AI tool data directory before discussing sync requirements with the user.",
+                        "annotations": {"readOnlyHint": true},
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["directoryPath"],
+                            "properties": {
+                                "directoryPath": {"type": "string", "minLength": 1}
+                            }
+                        }
+                    },
+                    {
                         "name": "inspect_agent_dir",
                         "description": "Read-only bounded structural inspection of a locally granted directory handle.",
                         "annotations": {"readOnlyHint": true},
@@ -311,6 +336,8 @@ impl McpServer {
                 self.tool_read_handoff(args)
             }
             McpNamespace::Adapter => match name {
+                "discover_local_apps" => self.tool_discover_local_apps(),
+                "preview_app_scope" => self.tool_preview_app_scope(args),
                 "inspect_agent_dir" => self.tool_inspect_agent_dir(args),
                 "get_adapter_schema" => self.tool_get_adapter_schema(args),
                 "dry_run_adapter" => self.tool_dry_run_adapter(args),
@@ -380,6 +407,29 @@ impl McpServer {
                 })
             }
             Err(_) => mcp_error("Resource unavailable or unauthorized"),
+        }
+    }
+
+    fn tool_discover_local_apps(&self) -> Value {
+        let apps = discover_local_apps();
+        json!({
+            "content": [{"type": "text", "text": format!("Discovered {} local AI app candidate(s)", apps.len())}],
+            "structuredContent": { "apps": apps },
+            "isError": false
+        })
+    }
+
+    fn tool_preview_app_scope(&self, args: Value) -> Value {
+        let Some(dir) = args.get("directoryPath").and_then(Value::as_str) else {
+            return mcp_error("directoryPath required");
+        };
+        match preview_app_scope(dir) {
+            Ok(preview) => json!({
+                "content": [{"type": "text", "text": format!("Previewed {} session(s) across {} workspace(s)", preview.total_sessions, preview.workspaces.len())}],
+                "structuredContent": preview,
+                "isError": false
+            }),
+            Err(err) => mcp_error(&err),
         }
     }
 

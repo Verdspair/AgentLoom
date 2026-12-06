@@ -6,8 +6,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::Utc;
 use loom_adapter::{
-    ApplyRequest, Candidate, Finding, FindingKind, PolicyCaps, RootBinding, RootKind, ScanLimits,
-    Scope, SignalCode, inspect_directory, parse_adapter_yaml,
+    ApplyRequest, Candidate, Finding, FindingKind, PolicyCaps, RootBinding, RootKind,
+    SCHEMA_DIALECT, SCHEMA_VERSION, ScanLimits, Scope, SignalCode, adapter_schema_digest,
+    adapter_schema_json, inspect_directory, parse_adapter_yaml,
 };
 use loom_core::engine::{AdapterSyncScope, DryRunLayerOptions};
 use loom_core::uhl::format_utc_millis;
@@ -167,7 +168,7 @@ pub(super) async fn get_adapters(State(state): State<AppState>) -> Json<Value> {
             "ready": true,
             "transport": "stdio",
             "commandTemplate": "loom mcp --mode adapter",
-            "enabledTools": ["inspect_agent_dir", "get_adapter_schema", "dry_run_adapter", "propose_adapter"],
+            "enabledTools": ["discover_local_apps", "preview_app_scope", "inspect_agent_dir", "get_adapter_schema", "dry_run_adapter", "propose_adapter"],
             "lastToolCallSummary": null
         },
         "adapters": adapters,
@@ -292,6 +293,15 @@ pub(super) async fn post_adapters_save(
             Json(json!({"error": err.to_string()})),
         ),
     }
+}
+
+pub(super) async fn get_adapters_schema() -> Json<Value> {
+    Json(json!({
+        "schemaVersion": SCHEMA_VERSION,
+        "schemaDialect": SCHEMA_DIALECT,
+        "schemaDigest": adapter_schema_digest(),
+        "schema": adapter_schema_json()
+    }))
 }
 
 pub(super) async fn post_adapters_discover_apps() -> Json<Value> {

@@ -407,6 +407,10 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         )
         .route("/api/v1/adapters", get(adapters::get_adapters))
         .route(
+            "/api/v1/adapters/schema",
+            get(adapters::get_adapters_schema),
+        )
+        .route(
             "/api/v1/adapters/discover-apps",
             post(adapters::post_adapters_discover_apps),
         )
@@ -1285,6 +1289,16 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://{addr}");
+
+        let schema_resp = client
+            .get(format!("{base}/api/v1/adapters/schema"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(schema_resp.status(), reqwest::StatusCode::OK);
+        let schema_val: Value = schema_resp.json().await.unwrap();
+        assert_eq!(schema_val["schemaVersion"], 1);
+        assert!(schema_val["schema"].is_object());
 
         let quoted = format!("\"{}\"", sub_a.display());
         let resp = client
