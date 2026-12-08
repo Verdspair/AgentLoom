@@ -55,7 +55,7 @@ export function sessionStatusMeta(
   }
 }
 
-export function InfoTooltip({ text, label }: { text: string; label?: string }) {
+export function InfoTooltip({ text, label, align = "left" }: { text: string; label?: string; align?: "left" | "right" }) {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
   const open = hovered || pinned;
@@ -84,7 +84,7 @@ export function InfoTooltip({ text, label }: { text: string; label?: string }) {
       {open && (
         <span
           role="tooltip"
-          className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-60 max-w-[75vw] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg"
+          className={`pointer-events-none absolute top-full z-50 mt-2 w-60 max-w-[75vw] rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 py-2 text-left text-xs leading-relaxed font-normal text-[var(--loom-text-secondary)] shadow-lg ${align === "right" ? "right-0" : "left-0"}`}
         >
           {text}
         </span>

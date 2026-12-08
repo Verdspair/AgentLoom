@@ -151,14 +151,18 @@ export function TopologyCanvas({
   const flowEdges = useMemo<Edge[]>(() => {
     return edges.map((edge) => {
       const direction = edge.direction ?? "bidirectional";
-      const latencyOrOffline =
-        edge.latencyMs !== null ? `${edge.latencyMs} ms` : translate(locale, "devices.offline");
       const isDirect = edge.state === "direct";
+      const statusText =
+        edge.latencyMs !== null
+          ? `${edge.latencyMs} ms`
+          : isDirect
+            ? translate(locale, "devices.online")
+            : translate(locale, "devices.offline");
 
-      let stroke = "#16a34a";
-      let label = `⇄ ${latencyOrOffline}`;
+      let stroke = isDirect ? "#16a34a" : "#9ca3af";
+      let label = `⇄ ${statusText}`;
       let animated = isDirect;
-      let strokeDasharray: string | undefined = edge.state === "offline" ? "4 4" : undefined;
+      let strokeDasharray: string | undefined = isDirect ? undefined : "4 4";
       let includeStart = true;
       let includeEnd = true;
 
@@ -170,14 +174,14 @@ export function TopologyCanvas({
         includeStart = false;
         includeEnd = false;
       } else if (direction === "send_only") {
-        stroke = "#d97706";
-        label = `→ ${latencyOrOffline}`;
+        stroke = isDirect ? "#d97706" : "#9ca3af";
+        label = `→ ${statusText}`;
         animated = isDirect;
         includeStart = false;
         includeEnd = true;
       } else if (direction === "receive_only") {
-        stroke = "#2563eb";
-        label = `← ${latencyOrOffline}`;
+        stroke = isDirect ? "#2563eb" : "#9ca3af";
+        label = `← ${statusText}`;
         animated = isDirect;
         includeStart = true;
         includeEnd = false;

@@ -9,7 +9,6 @@ export interface ToastNotice {
 }
 
 export type DevicesView = "list" | "topology";
-export type SourcesSubTab = "apps" | "routes";
 export type SettingsTab = "general" | "storage";
 export type LocalePreference = "system" | "zh-CN" | "en";
 
@@ -42,7 +41,6 @@ interface ConsoleState {
   toasts: ToastNotice[];
   selectedConflictId: string | null;
   devicesView: DevicesView;
-  sourcesSubTab: SourcesSubTab;
   routeFilterDeviceId: string | null;
   sourcesOpenWizard: boolean;
   sourcesExpandProjects: boolean;
@@ -59,10 +57,9 @@ interface ConsoleState {
   dismissToast: (id: string) => void;
   openConflictInSessions: (conflictId: string | null) => void;
   openDevicesView: (view?: DevicesView) => void;
-  setSourcesSubTab: (subTab: SourcesSubTab) => void;
   setRouteFilterDeviceId: (deviceId: string | null) => void;
   openSourcesSubTab: (
-    subTab: SourcesSubTab,
+    _subTab?: "apps" | "routes",
     options?: { filterDeviceId?: string | null; expandProjects?: boolean }
   ) => void;
   openRoutesForDevice: (deviceId: string) => void;
@@ -86,7 +83,6 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   toasts: [],
   selectedConflictId: null,
   devicesView: "list",
-  sourcesSubTab: "apps",
   routeFilterDeviceId: null,
   sourcesOpenWizard: false,
   sourcesExpandProjects: false,
@@ -136,11 +132,9 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
       devicesView: view,
       activeModule: "devices"
     }),
-  setSourcesSubTab: (sourcesSubTab) => set({ sourcesSubTab }),
   setRouteFilterDeviceId: (routeFilterDeviceId) => set({ routeFilterDeviceId }),
-  openSourcesSubTab: (subTab, options) =>
+  openSourcesSubTab: (_subTab, options) =>
     set({
-      sourcesSubTab: subTab,
       routeFilterDeviceId: options?.filterDeviceId ?? null,
       sourcesOpenWizard: false,
       sourcesExpandProjects: Boolean(options?.expandProjects),
@@ -148,7 +142,6 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
     }),
   openRoutesForDevice: (deviceId) =>
     set({
-      sourcesSubTab: "routes",
       routeFilterDeviceId: deviceId,
       sourcesOpenWizard: false,
       sourcesExpandProjects: false,
@@ -156,7 +149,6 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
     }),
   openAddSessionWizard: () =>
     set({
-      sourcesSubTab: "apps",
       sourcesOpenWizard: true,
       sourcesExpandProjects: false,
       activeModule: "sources"
@@ -165,7 +157,6 @@ export const useConsoleStore = create<ConsoleState>((set) => ({
   consumeSourcesExpandProjects: () => set({ sourcesExpandProjects: false }),
   openAdapterScopeEditor: (adapterId) =>
     set({
-      sourcesSubTab: "apps",
       sourcesOpenWizard: false,
       sourcesScopeAdapterId: adapterId,
       activeModule: "sources"

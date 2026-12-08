@@ -3,6 +3,7 @@ import type {
   AdapterSyncScope,
   DeviceAppCatalog,
   DirectedFlowRule,
+  PeerSummary,
   SyncDirection,
   SyncRoute,
   SyncRouteUpsert
@@ -268,29 +269,6 @@ export function formatRouteWriteStrategy(route: SyncRoute, t: TranslateFn): stri
     : t("routes.writeShortOverwrite");
 }
 
-export function formatRouteBadge(
-  route: SyncRoute,
-  perspectiveDeviceId: string,
-  catalogs: DeviceAppCatalog[],
-  t: TranslateFn
-): string {
-  const arrow =
-    route.direction === "paused" ? "⏸" : route.direction === "bidirectional" ? "⇄" : "→";
-  const isSourcePerspective = route.source.deviceId === perspectiveDeviceId;
-  if (isSourcePerspective) {
-    const dev = resolveDeviceName(route.target.deviceId, catalogs);
-    const dest = formatRouteTargetSummary(route, catalogs, t);
-    const strategy = formatRouteWriteStrategy(route, t);
-    return route.target.targetKind === "library"
-      ? `${arrow} ${dev} · ${dest}`
-      : `${arrow} ${dev} · ${dest} · ${strategy}`;
-  }
-  const srcDev = resolveDeviceName(route.source.deviceId, catalogs);
-  const srcApp = resolveAppName(route.source.deviceId, route.source.adapterId, catalogs);
-  const strategy = formatRouteWriteStrategy(route, t);
-  return `${arrow} ${srcDev} · ${srcApp} · ${strategy}`;
-}
-
 export function toRouteUpsert(
   route: SyncRoute,
   overrides: Partial<SyncRouteUpsert> = {}
@@ -348,3 +326,215 @@ export function computePeerEdgeDirection(
   }
   return sends ? "send_only" : "receive_only";
 }
+
+export interface SyncFlowGroup {
+  key: string;
+  sourceDeviceId: string;
+  sourceDeviceName: string;
+  sourcePlatform: string;
+  isSourceLocal: boolean;
+  adapterId: string;
+  appDisplayName: string;
+  sessionCount: number;
+  singleWorkspaceId: string | null;
+  singleWorkspaceName: string | null;
+  customRoutes: SyncRoute[];
+  hasDefaultFlow: boolean;
+  defaultFlowTargetDeviceId: string | null;
+}
+
+export function buildSyncFlowGroups(
+  routes: SyncRoute[],
+  catalogs: DeviceAppCatalog[],
+  peers: PeerSummary[],
+  localDeviceId: string,
+  filterDeviceId?: string | null
+): SyncFlowGroup[] {
+  const effectiveLocalId = localDeviceId || catalogs.find((c) => c.isLocal)?.deviceId || "";
+  const nonDeletedRoutes = routes.filter((r) => !r.deleted);
+  const filteredRoutes = filterDeviceId
+    ? nonDeletedRoutes.filter(
+        (r) => r.source.deviceId === filterDeviceId || r.target.deviceId === filterDeviceId
+      )
+    : nonDeletedRoutes;
+
+  const activePeers = peers.filter((p) => p.policy?.direction !== "paused");
+  const relevantPeers =
+    filterDeviceId && filterDeviceId !== effectiveLocalId
+      ? activePeers.filter((p) => p.id === filterDeviceId)
+      : activePeers;
+
+  const groups: SyncFlowGroup[] = [];
+  const handledRouteIds = new Set<string>();
+
+  for (const cat of catalogs) {
+    const isLocalCat = cat.isLocal || (Boolean(effectiveLocalId) && cat.deviceId === effectiveLocalId);
+
+    for (const app of cat.apps) {
+      const key = `${cat.deviceId}::${app.adapterId}`;
+      const appRoutes = filteredRoutes.filter(
+        (r) => r.source.deviceId === cat.deviceId && r.source.adapterId === app.adapterId
+      );
+      for (const r of appRoutes) {
+        handledRouteIds.add(r.routeId);
+      }
+
+      let hasDefaultFlow = false;
+      let defaultFlowTargetDeviceId: string | null = null;
+
+      if (isLocalCat) {
+        const uncoveredOutboundPeers = relevantPeers.filter(
+          (p) =>
+            p.policy?.direction !== "receive_only" &&
+            !filteredRoutes.some(
+              (r) =>
+                (r.source.deviceId === p.id || r.target.deviceId === p.id) &&
+                routeMatchesApp(r, cat.deviceId, app.adapterId)
+            )
+        );
+        if (uncoveredOutboundPeers.length > 0) {
+          hasDefaultFlow = true;
+          defaultFlowTargetDeviceId = uncoveredOutboundPeers[0].id;
+        }
+      } else {
+        const coveredByCustom = filteredRoutes.some((r) =>
+          routeMatchesApp(r, cat.deviceId, app.adapterId)
+        );
+        const matchesFilter =
+          !filterDeviceId ||
+          filterDeviceId === effectiveLocalId ||
+          cat.deviceId === filterDeviceId;
+        if (!coveredByCustom && matchesFilter) {
+          const peer = peers.find((p) => p.id === cat.deviceId);
+          if (
+            peer &&
+            peer.policy?.direction !== "paused" &&
+            peer.policy?.direction !== "send_only"
+          ) {
+            hasDefaultFlow = true;
+            defaultFlowTargetDeviceId = effectiveLocalId || null;
+          }
+        }
+      }
+
+      if (appRoutes.length > 0 || hasDefaultFlow) {
+        const singleWs = app.workspaces.length === 1 ? app.workspaces[0] : null;
+        groups.push({
+          key,
+          sourceDeviceId: cat.deviceId,
+          sourceDeviceName: cat.deviceName,
+          sourcePlatform: cat.platform,
+          isSourceLocal: isLocalCat,
+          adapterId: app.adapterId,
+          appDisplayName: app.displayName,
+          sessionCount: app.sessionCount,
+          singleWorkspaceId: singleWs?.workspaceId ?? null,
+          singleWorkspaceName: singleWs?.workspaceName ?? null,
+          customRoutes: appRoutes,
+          hasDefaultFlow,
+          defaultFlowTargetDeviceId
+        });
+      }
+    }
+  }
+
+  const remainingRoutes = filteredRoutes.filter((r) => !handledRouteIds.has(r.routeId));
+  const extraGroupMap = new Map<string, SyncFlowGroup>();
+  for (const route of remainingRoutes) {
+    const key = `${route.source.deviceId}::${route.source.adapterId}`;
+    const existing = extraGroupMap.get(key);
+    if (existing) {
+      existing.customRoutes.push(route);
+      continue;
+    }
+    const srcCat = catalogs.find((c) => c.deviceId === route.source.deviceId);
+    const isSourceLocal =
+      Boolean(srcCat?.isLocal) ||
+      (Boolean(effectiveLocalId) && route.source.deviceId === effectiveLocalId);
+    const group: SyncFlowGroup = {
+      key,
+      sourceDeviceId: route.source.deviceId,
+      sourceDeviceName: resolveDeviceName(route.source.deviceId, catalogs),
+      sourcePlatform: srcCat?.platform ?? "unknown",
+      isSourceLocal,
+      adapterId: route.source.adapterId,
+      appDisplayName: resolveAppName(route.source.deviceId, route.source.adapterId, catalogs),
+      sessionCount: 0,
+      singleWorkspaceId: null,
+      singleWorkspaceName: null,
+      customRoutes: [route],
+      hasDefaultFlow: false,
+      defaultFlowTargetDeviceId: null
+    };
+    extraGroupMap.set(key, group);
+    groups.push(group);
+  }
+
+  return groups;
+}
+
+export function countActiveSyncFlows(
+  routes: SyncRoute[],
+  catalogs: DeviceAppCatalog[],
+  peers: PeerSummary[],
+  localDeviceId: string,
+  filterDeviceId?: string | null
+): number {
+  const pausedPeerIds = new Set(
+    peers.filter((p) => p.policy?.direction === "paused").map((p) => p.id)
+  );
+  const groups = buildSyncFlowGroups(routes, catalogs, peers, localDeviceId, filterDeviceId);
+  let total = 0;
+  for (const group of groups) {
+    total += group.customRoutes.filter(
+      (r) =>
+        r.direction !== "paused" &&
+        !pausedPeerIds.has(r.source.deviceId) &&
+        !pausedPeerIds.has(r.target.deviceId)
+    ).length;
+    if (group.hasDefaultFlow) {
+      total += 1;
+    }
+  }
+  return total;
+}
+
+export function findRouteUnmappedWorkspaceId(
+  route: SyncRoute,
+  catalogs: DeviceAppCatalog[],
+  localDeviceId: string,
+  unmappedWorkspaceIds: string[]
+): string | null {
+  if (
+    route.deleted ||
+    route.direction === "paused" ||
+    !localDeviceId ||
+    route.target.deviceId !== localDeviceId ||
+    route.target.targetKind !== "adapter" ||
+    route.target.workspaceMode !== "auto_match" ||
+    unmappedWorkspaceIds.length === 0
+  ) {
+    return null;
+  }
+  const unmappedSet = new Set(unmappedWorkspaceIds);
+  if (route.source.scopeMode === "selected") {
+    for (const wsId of route.source.includeWorkspaces) {
+      if (unmappedSet.has(wsId)) {
+        return wsId;
+      }
+    }
+    return null;
+  }
+  const srcApp = catalogs
+    .find((c) => c.deviceId === route.source.deviceId)
+    ?.apps.find((a) => a.adapterId === route.source.adapterId);
+  if (srcApp) {
+    for (const ws of srcApp.workspaces) {
+      if (unmappedSet.has(ws.workspaceId)) {
+        return ws.workspaceId;
+      }
+    }
+  }
+  return null;
+}
+

@@ -55,6 +55,7 @@ export interface SyncRoutePreset {
   sourceWorkspaceId?: string;
   sourceStandalone?: boolean;
   targetDeviceId?: string;
+  defaultTargetKind?: RouteTargetKind;
 }
 
 export interface SyncRouteModalProps {
@@ -94,7 +95,9 @@ const INPUT_MONO_CLS =
   "h-11 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9";
 
 const serializePreset = (p?: SyncRoutePreset | null) =>
-  p ? `${p.sourceDeviceId ?? ""}|${p.sourceAdapterId ?? ""}|${p.sourceWorkspaceId ?? ""}|${p.sourceStandalone ? 1 : 0}|${p.targetDeviceId ?? ""}` : "";
+  p
+    ? `${p.sourceDeviceId ?? ""}|${p.sourceAdapterId ?? ""}|${p.sourceWorkspaceId ?? ""}|${p.sourceStandalone ? 1 : 0}|${p.targetDeviceId ?? ""}|${p.defaultTargetKind ?? ""}`
+    : "";
 
 function buildInitialDraft(
   catalogs: DeviceAppCatalog[],
@@ -158,7 +161,15 @@ function buildInitialDraft(
   const hasPresetScope = Boolean((preset?.sourceWorkspaceId || preset?.sourceStandalone) && effSrcAdapter);
   const tgtDev = preset?.targetDeviceId || (srcDev === defaultLocal?.deviceId ? defaultRemote?.deviceId : defaultLocal?.deviceId) || srcDev;
   const tgtCat = catalogs.find((c) => c.deviceId === tgtDev);
-  const firstTgtApp = tgtCat?.apps.find((a) => a.adapterId === effSrcAdapter)?.adapterId ?? tgtCat?.apps[0]?.adapterId ?? CUSTOM_ADAPTER;
+  const tgtMobile = isMobilePlatform(tgtCat?.platform);
+  const initTargetKind: RouteTargetKind =
+    !tgtMobile && preset?.defaultTargetKind === "adapter" ? "adapter" : "library";
+  const sameDevice = Boolean(srcDev) && srcDev === tgtDev;
+  const firstTgtApp = sameDevice
+    ? tgtCat?.apps.find((a) => a.adapterId !== effSrcAdapter)?.adapterId ?? CUSTOM_ADAPTER
+    : tgtCat?.apps.find((a) => a.adapterId === effSrcAdapter)?.adapterId ??
+      tgtCat?.apps[0]?.adapterId ??
+      CUSTOM_ADAPTER;
 
   return {
     sourceDeviceId: srcDev,
@@ -176,14 +187,14 @@ function buildInitialDraft(
         }
       : createAllFlowRule(),
     targetDeviceId: tgtDev,
-    targetKind: "library",
+    targetKind: initTargetKind,
     targetAdapterSelect: firstTgtApp,
-    customTargetAdapterId: firstTgtApp === CUSTOM_ADAPTER ? effSrcAdapter : "",
+    customTargetAdapterId: firstTgtApp === CUSTOM_ADAPTER && !sameDevice ? effSrcAdapter : "",
     workspaceMode: preset?.sourceStandalone ? "standalone" : "auto_match",
     targetWorkspacePath: "",
     newWorkspaceName: "",
     direction: "one_way",
-    writeMode: "library_only",
+    writeMode: initTargetKind === "adapter" ? "new_copy" : "library_only",
     overwriteStrategy: "baseline_device",
     baselineDeviceId: srcDev,
     aiConsolidateMode: "discuss_first",
@@ -366,6 +377,7 @@ export function SyncRouteModal({ open, editingRoute, preset, catalogs, localDevi
   const syncNowMutation = useSyncNowMutation();
 
   const [draft, setDraft] = useState<RouteDraft>(() => buildInitialDraft(catalogs, localDeviceId, editingRoute, preset));
+  const [sourceExpanded, setSourceExpanded] = useState<boolean>(() => !preset?.sourceAdapterId || Boolean(editingRoute));
   const patch = (next: Partial<RouteDraft>) => setDraft((prev) => ({ ...prev, ...next }));
 
   const latestPropsRef = useRef({ catalogs, editingRoute, preset });
@@ -374,6 +386,15 @@ export function SyncRouteModal({ open, editingRoute, preset, catalogs, localDevi
 
   const editingRouteId = editingRoute?.routeId ?? null;
   const presetKey = serializePreset(preset);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -385,6 +406,7 @@ export function SyncRouteModal({ open, editingRoute, preset, catalogs, localDevi
       initTrackerRef.current = { open: true, routeId: editingRouteId, presetKey };
       const latest = latestPropsRef.current;
       setDraft(buildInitialDraft(latest.catalogs, localDeviceId, latest.editingRoute, latest.preset));
+      setSourceExpanded(!latest.preset?.sourceAdapterId || Boolean(latest.editingRoute));
     }
   }, [editingRouteId, localDeviceId, open, presetKey]);
 
@@ -647,8 +669,25 @@ export function SyncRouteModal({ open, editingRoute, preset, catalogs, localDevi
 
         <div className="loom-scrollbar flex-1 space-y-6 overflow-y-auto px-4 py-5 sm:px-6">
           <section className="space-y-3">
-            <div className="text-xs font-semibold tracking-wide text-[var(--loom-text-muted)]">{t("routes.section1Title")}</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold tracking-wide text-[var(--loom-text-muted)]">{t("routes.section1Title")}</div>
+              {!sourceExpanded && (
+                <button
+                  type="button"
+                  onClick={() => setSourceExpanded(true)}
+                  className="text-xs font-medium text-[var(--loom-accent-text)] hover:underline"
+                >
+                  {t("common.edit")}
+                </button>
+              )}
+            </div>
 
+            {!sourceExpanded ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-3 py-2.5 text-xs text-[var(--loom-text)]">
+                <span className="font-medium">{srcDevName} · {srcAppName} · {scopeSummaryText}</span>
+              </div>
+            ) : (
+            <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1.5">
                 <span className="text-xs text-[var(--loom-text-muted)]">{t("routes.sourceDeviceLabel")}</span>
@@ -722,6 +761,8 @@ export function SyncRouteModal({ open, editingRoute, preset, catalogs, localDevi
                   </NoticeBox>
                 )}
               </div>
+            )}
+            </>
             )}
           </section>
 
