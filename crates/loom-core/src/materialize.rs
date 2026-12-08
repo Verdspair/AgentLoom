@@ -1159,7 +1159,7 @@ mod tests {
     fn native_materialize_preserves_nested_relative_path_and_rollback_subdir() {
         let tmp = tempfile::tempdir().unwrap();
         let src_agent_dir = tmp.path().join("agent-src");
-        fs::create_dir_all(src_agent_dir.join("sessions/sub")).unwrap();
+        fs::create_dir_all(src_agent_dir.join("sessions").join("sub")).unwrap();
         fs::write(
             src_agent_dir.join("sessions/sub/chat.jsonl"),
             concat!(
@@ -1202,7 +1202,7 @@ mod tests {
         );
 
         let target_root = tmp.path().join("target-root");
-        let expected_subdir = target_root.join("sessions/sub");
+        let expected_subdir = target_root.join("sessions").join("sub");
         fs::create_dir_all(&expected_subdir).unwrap();
         let expected_file = expected_subdir.join("chat.jsonl");
         fs::write(&expected_file, "{\"preexisting\":true}\n").unwrap();
