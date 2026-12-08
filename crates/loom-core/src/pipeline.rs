@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use loom_adapter::{
@@ -24,6 +26,116 @@ use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
 
 pub const SYNC_BUNDLE_VERSION: u16 = 1;
 const MAX_RAW_SESSION_BYTES: usize = 4 * 1024 * 1024;
+const SESSION_MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
+const SESSION_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const SESSION_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const FALLBACK_LINE_PREVIEW_BYTES: usize = 4096;
+
+fn session_capture_limits() -> ScanLimits {
+    ScanLimits {
+        max_depth: 16,
+        max_files: 10_000,
+        max_total_bytes: SESSION_MAX_TOTAL_BYTES,
+        max_file_bytes: SESSION_MAX_FILE_BYTES,
+        max_record_bytes: SESSION_MAX_RECORD_BYTES,
+        max_records: 20_000,
+        max_duration: Duration::from_secs(10),
+    }
+}
+
+fn collect_resilient_jsonl_fallback(
+    abs_path: &Path,
+    source_id: &str,
+    path_ref: &PathRef,
+    file_meta: Option<&SessionFileMeta>,
+    prev_cursor: Option<&TextCursor>,
+) -> Option<(Vec<LogicalRecord>, TextCursor)> {
+    let meta = fs::metadata(abs_path).ok()?;
+    let file_len = meta.len();
+    let start_offset = prev_cursor
+        .filter(|c| c.offset <= file_len)
+        .map(|c| c.offset)
+        .unwrap_or(0);
+    if start_offset >= file_len {
+        return None;
+    }
+    let mut file = fs::File::open(abs_path).ok()?;
+    file.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut offset = start_offset;
+    let mut record_index = prev_cursor
+        .filter(|c| c.offset == start_offset)
+        .map(|c| c.record_index)
+        .unwrap_or(0);
+    let session_id = file_meta.map(|m| m.session_id.clone()).unwrap_or_else(|| {
+        sanitize_ref(
+            path_ref
+                .segments()
+                .last()
+                .map(String::as_str)
+                .unwrap_or("session"),
+        )
+    });
+    let mut records = Vec::new();
+
+    while records.len() < 4000 {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let line_offset = offset;
+        offset = offset.saturating_add(n as u64);
+        let trimmed = String::from_utf8_lossy(&buf);
+        let clean = trimmed.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let preview: String = if clean.len() > FALLBACK_LINE_PREVIEW_BYTES {
+            let mut end = FALLBACK_LINE_PREVIEW_BYTES.min(clean.len());
+            while end > 0 && !clean.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}... [truncated {} bytes]", &clean[..end], clean.len())
+        } else {
+            clean.to_string()
+        };
+        let digest = sha256_prefixed(preview.as_bytes());
+        let record_id = format!("rec_{}_{}", record_index, &digest[7..15]);
+        records.push(LogicalRecord {
+            record_id,
+            source_id: source_id.to_string(),
+            session_id: session_id.clone(),
+            role: None,
+            text: preview,
+            timestamp: file_meta.map(|m| m.updated_at.clone()),
+            parent_session_id: None,
+            task_id: None,
+            artifact_id: None,
+            content_digest: digest,
+        });
+        record_index += 1;
+        let _ = line_offset;
+    }
+    if records.is_empty() {
+        return None;
+    }
+    let next_cursor = TextCursor {
+        source_id: source_id.to_string(),
+        path_ref: path_ref.clone(),
+        file_identity: format!("fallback:{file_len}"),
+        generation: prev_cursor.map(|c| c.generation).unwrap_or(0),
+        offset,
+        record_index,
+        prefix_digest: sha256_prefixed(b"fallback"),
+        prefix_len: 0,
+        context_digest: sha256_prefixed(b"fallback"),
+        context_len: 0,
+        observed_shapes: BTreeMap::new(),
+    };
+    Some((records, next_cursor))
+}
 
 fn default_bundle_version() -> u16 {
     SYNC_BUNDLE_VERSION
@@ -123,7 +235,7 @@ impl SyncPipeline {
             .ok_or_else(|| CoreError::NotFound(format!("active adapter {adapter_id} not found")))?;
         let parsed = parse_adapter_yaml(&entry.config_yaml)?;
         let sync_scope = engine.adapter_scope(adapter_id).cloned();
-        let limits = ScanLimits::default();
+        let limits = session_capture_limits();
         let mut cursors = load_cursors(engine.data_dir())?;
         let materialized_ledger = load_materialized_ledger(engine.data_dir())?;
         let mut all_records: Vec<LogicalRecord> = Vec::new();
@@ -159,7 +271,13 @@ impl SyncPipeline {
                             .unwrap_or_else(|| "session.jsonl".to_string());
                         let path_ref = PathRef::new(text_spec.root_id.clone(), rel_segments)?;
                         let prev_cursor = cursors.get(&cursor_key);
-                        if let Ok((mut capture, next_cursor)) = TextLogBlock::collect(
+                        let is_jsonl = abs_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+                            || matches!(text_spec.encoding, loom_adapter::TextEncoding::Jsonl)
+                            || file_meta.is_some();
+                        let collected = match TextLogBlock::collect(
                             &abs_path,
                             &path_ref,
                             source_id,
@@ -167,25 +285,30 @@ impl SyncPipeline {
                             &limits,
                             prev_cursor,
                         ) {
+                            Ok((capture, next_cursor)) => Some((capture.records, next_cursor)),
+                            Err(_) if is_jsonl => collect_resilient_jsonl_fallback(
+                                &abs_path,
+                                source_id,
+                                &path_ref,
+                                file_meta.as_ref(),
+                                prev_cursor,
+                            ),
+                            Err(_) => None,
+                        };
+                        if let Some((mut records, next_cursor)) = collected {
                             cursors.insert(cursor_key, next_cursor);
-                            let is_jsonl = abs_path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
-                                || matches!(text_spec.encoding, loom_adapter::TextEncoding::Jsonl)
-                                || file_meta.is_some();
                             let captured_session_key = if let Some(fm) = file_meta {
                                 let sid = fm.session_id.clone();
-                                for rec in &mut capture.records {
+                                for rec in &mut records {
                                     rec.session_id = sid.clone();
                                 }
                                 session_meta_map.insert(sid.clone(), fm);
                                 Some(sid)
                             } else {
-                                capture.records.first().map(|r| r.session_id.clone())
+                                records.first().map(|r| r.session_id.clone())
                             };
                             if is_jsonl
-                                && !capture.records.is_empty()
+                                && !records.is_empty()
                                 && let Some(sid) = captured_session_key
                             {
                                 raw_session_sources.insert(
@@ -193,7 +316,7 @@ impl SyncPipeline {
                                     (rel_filename, path_ref.segments().to_vec(), abs_path.clone()),
                                 );
                             }
-                            all_records.extend(capture.records);
+                            all_records.extend(records);
                         }
                     }
                 }
@@ -1278,5 +1401,67 @@ sources:
         assert!(bounded.starts_with("{\"type\":\"session\",\"id\":\"s-hdr\"}\n"));
         assert!(bounded.contains("latest safe turn"));
         assert!(!bounded.contains("first safe turn"));
+    }
+
+    #[test]
+    fn capture_adapter_handles_large_jsonl_lines_over_64kib_and_extreme_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("loom-data");
+        let sessions_dir = tmp.path().join("agent-sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+
+        let big_payload = "x".repeat(700_000);
+        let session_path = sessions_dir.join("sess-large.jsonl");
+        let line1 = serde_json::json!({
+            "type": "session",
+            "id": "sess-large",
+            "cwd": "/tmp/proj-big",
+            "timestamp": "2026-12-08T12:00:00.000Z"
+        });
+        let line2 = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "content": big_payload,
+            "timestamp": "2026-12-08T12:01:00.000Z"
+        });
+        fs::write(&session_path, format!("{line1}\n{line2}\n")).unwrap();
+
+        let mut engine = LoomEngine::open(&data_dir).unwrap();
+        let yaml = r#"version: 1
+kind: Adapter
+id: demo-large
+roots:
+  data-large: agentData
+sources:
+  session-log:
+    kind: textLog
+    encoding: utf8-lines
+    rootId: data-large
+    glob:
+      - '**'
+      - '*.jsonl'
+options:
+  handoffEnabled: true
+"#;
+        engine.bind_root(
+            "data-large",
+            RootBinding {
+                kind: RootKind::AgentData,
+                local_directory: sessions_dir,
+            },
+        );
+        engine.activate_adapter_yaml(yaml).unwrap();
+
+        let cap = SyncPipeline::capture_adapter(
+            &mut engine,
+            "default-workspace",
+            "demo-large",
+            "dev-test",
+            WorkspaceSyncMode::HistoryOnly,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cap.captured_records, 2);
+        assert!(cap.outbox_bundle_id.is_some());
     }
 }

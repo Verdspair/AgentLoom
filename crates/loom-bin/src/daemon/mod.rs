@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use chrono::DateTime;
 use chrono::Utc;
@@ -735,6 +736,7 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
             get(settings::get_settings).put(settings::put_settings),
         )
         .route("/api/v1/events/ws", get(settings::ws_events))
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
 

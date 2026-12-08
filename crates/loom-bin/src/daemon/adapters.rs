@@ -11,6 +11,7 @@ use loom_adapter::{
     adapter_schema_json, inspect_directory, parse_adapter_yaml,
 };
 use loom_core::engine::{AdapterSyncScope, DryRunLayerOptions};
+use loom_core::env_coord::WorkspaceSyncMode;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::format_utc_millis;
 use serde::Deserialize;
@@ -21,6 +22,26 @@ use super::AppState;
 use super::policies;
 use crate::local_preview::{discover_local_apps, preview_app_scope};
 use crate::state_io::normalize_user_path;
+
+fn capture_adapter_immediately(rt: &mut super::DaemonRuntime, adapter_id: &str) {
+    let (active_ws_id, active_ws_dir) = super::resolve_primary_workspace(rt);
+    let dev_id = rt.profile.device_id.clone();
+    let mode = rt
+        .workspace_modes
+        .get(&active_ws_id)
+        .copied()
+        .unwrap_or(WorkspaceSyncMode::HistoryOnly);
+    let _ = SyncPipeline::capture_adapter(
+        &mut rt.engine,
+        &active_ws_id,
+        adapter_id,
+        &dev_id,
+        mode,
+        active_ws_dir.as_deref(),
+    );
+    let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
+    rt.bundle_index_cache = None;
+}
 
 fn derive_slug_from_dir(dir: &Path) -> String {
     let raw = dir
@@ -294,6 +315,7 @@ pub(super) async fn post_adapters_save(
                             include_standalone: scope_in.include_standalone,
                         },
                     );
+                    capture_adapter_immediately(&mut rt, &entry.adapter_id);
                     let _ =
                         SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
                     scope_updated = true;
@@ -310,6 +332,7 @@ pub(super) async fn post_adapters_save(
                         &local_name,
                         existing,
                     );
+                    capture_adapter_immediately(&mut rt, &entry.adapter_id);
                     scope_updated = true;
                 }
                 (
@@ -422,6 +445,7 @@ pub(super) async fn put_adapter_scope(
             .set_synced_adapter_scope(&local_id, &local_id, &local_name, scope.clone())
         {
             Ok(()) => {
+                capture_adapter_immediately(&mut rt, &adapter_id);
                 let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
                 Ok(scope)
             }
