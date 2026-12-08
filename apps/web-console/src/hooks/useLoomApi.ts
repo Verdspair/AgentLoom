@@ -4,6 +4,7 @@ import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
   AdapterSyncScope,
+  ConsolidateWorkspaceRequest,
   LoomEventFrame,
   MaterializeSessionRequest,
   PeerPolicyUpdateRequest,
@@ -26,6 +27,7 @@ export const queryKeys = {
   adapters: ["loom", "adapters"] as const,
   workspaces: ["loom", "workspaces"] as const,
   workspaceEnvDiff: (workspaceId: string) => ["loom", "workspace-env-diff", workspaceId] as const,
+  workspaceMultiDevice: (workspaceId: string) => ["loom", "workspace-multi-device", workspaceId] as const,
   conflicts: ["loom", "conflicts"] as const,
   network: ["loom", "network"] as const,
   settings: ["loom", "settings"] as const
@@ -272,6 +274,9 @@ export function useMaterializeSessionMutation() {
     }) => loomTransport.materializeSession(sessionId, req),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.conflicts });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "workspace-multi-device"] });
     }
   });
 }
@@ -335,12 +340,6 @@ export function useSaveAdapterMutation() {
   });
 }
 
-export function useInspectAdapterMutation() {
-  return useMutation({
-    mutationFn: (directoryPath: string) => loomTransport.inspectAdapterDir(directoryPath)
-  });
-}
-
 export function useValidateAdapterMutation() {
   return useMutation({
     mutationFn: ({
@@ -397,6 +396,10 @@ export function useUpdateWorkspaceMappingMutation() {
     }) => loomTransport.updateWorkspaceMapping(workspaceId, deviceId, physicalRoot),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.workspaces, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conflicts });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "workspace-multi-device"] });
     }
   });
 }
@@ -430,6 +433,34 @@ export function usePrepareWorkspaceEnvMutation() {
       loomTransport.prepareWorkspaceEnv(workspaceId, envId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+    }
+  });
+}
+
+export function useWorkspaceMultiDeviceQuery(workspaceId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.workspaceMultiDevice(workspaceId ?? "none"),
+    queryFn: () => loomTransport.getWorkspaceMultiDeviceContext(workspaceId!),
+    enabled: Boolean(workspaceId)
+  });
+}
+
+export function useConsolidateWorkspaceMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      workspaceId,
+      req
+    }: {
+      workspaceId: string;
+      req: ConsolidateWorkspaceRequest;
+    }) => loomTransport.consolidateWorkspace(workspaceId, req),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conflicts });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+      void queryClient.invalidateQueries({ queryKey: ["loom", "workspace-multi-device"] });
     }
   });
 }

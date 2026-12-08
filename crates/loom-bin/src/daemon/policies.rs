@@ -6,7 +6,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::policy::{
-    CatalogSummaryResponse, DirectedFlowRule, MeshPolicyStore, PairPolicyUpdate, SyncDirection,
+    CatalogSummaryResponse, DeliveryPolicy, DirectedFlowRule, MeshPolicyStore, PairPolicyUpdate,
+    SyncDirection,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,12 +120,19 @@ pub(super) async fn post_peer_policies(
     let (changed, digest, merged) = {
         let mut rt = state.runtime.lock().expect("runtime mutex");
         let local_id = rt.profile.device_id.clone();
+        let before_pairs = rt.engine.mesh_policies().pair_policies.clone();
         let changed = rt
             .engine
             .merge_remote_policies(&local_id, &incoming)
             .unwrap_or(false);
         if changed {
             let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+            let after_pairs = rt.engine.mesh_policies().pair_policies.clone();
+            let changed_peers =
+                super::delivery::changed_peer_ids_for_local(&local_id, &before_pairs, &after_pairs);
+            for peer_id in changed_peers {
+                super::delivery::replay_auto_delivery_for_peer(&mut rt, &peer_id);
+            }
         }
         let store = rt.engine.mesh_policies().clone();
         let digest = store.policy_digest();
@@ -188,6 +196,8 @@ pub(super) struct UpdatePeerPolicyPayload {
     pub outbound: DirectedFlowRule,
     #[serde(default = "default_relay_true")]
     pub relay_enabled: bool,
+    #[serde(default)]
+    pub delivery: DeliveryPolicy,
 }
 
 fn default_relay_true() -> bool {
@@ -212,6 +222,7 @@ pub(super) async fn put_peer_policy(
                 inbound: body.inbound,
                 outbound: body.outbound,
                 relay_enabled: body.relay_enabled,
+                delivery: body.delivery,
             },
         );
         if let Err(err) = rt.engine.persist_mesh_policies() {
@@ -221,6 +232,7 @@ pub(super) async fn put_peer_policy(
             );
         }
         let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+        super::delivery::replay_auto_delivery_for_peer(&mut rt, &peer_id);
         rt.engine.event_bus.publish(
             loom_core::event_bus::LoomEventKind::ConfigChanged,
             None,

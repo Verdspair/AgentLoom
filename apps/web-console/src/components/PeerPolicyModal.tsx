@@ -9,9 +9,12 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
+  useAdaptersQuery,
+  useHealthQuery,
   useLocalCatalogSummaryQuery,
   usePeerCatalogSummaryQuery,
   usePeerPolicyQuery,
+  usePeersQuery,
   useSyncNowMutation,
   useUpdatePeerPolicyMutation
 } from "../hooks/useLoomApi";
@@ -20,11 +23,17 @@ import { localizeDaemonMessage, useI18n } from "../lib/i18n";
 import { useConsoleStore } from "../store/consoleStore";
 import type {
   CatalogSummaryApp,
+  DeliveryPolicy,
   DirectedFlowRule,
   PeerPolicyUpdateRequest,
   PeerSummary,
   SyncDirection
 } from "../types/loom";
+import {
+  DeliveryPolicySection,
+  cloneDeliveryPolicy,
+  defaultDeliveryPolicy
+} from "./DeliveryPolicySection";
 import { ActionButton, InfoTooltip } from "./StatusPrimitives";
 import { SyncScopePicker } from "./SyncScopePicker";
 
@@ -113,6 +122,9 @@ export function PeerPolicyModal({
   const pushToast = useConsoleStore((s) => s.pushToast);
 
   const peerId = open && peer ? peer.id : null;
+  const { data: health } = useHealthQuery();
+  const { data: peersData } = usePeersQuery();
+  const { data: localAdapters } = useAdaptersQuery();
   const { data: policyData } = usePeerPolicyQuery(peerId);
   const { data: remoteCatalog, isLoading: remoteCatalogLoading } =
     usePeerCatalogSummaryQuery(peerId);
@@ -125,6 +137,7 @@ export function PeerPolicyModal({
   const [inboundRule, setInboundRule] = useState<DirectedFlowRule>(() => defaultFlowRule(true));
   const [outboundRule, setOutboundRule] = useState<DirectedFlowRule>(() => defaultFlowRule(true));
   const [relayEnabled, setRelayEnabled] = useState(true);
+  const [delivery, setDelivery] = useState<DeliveryPolicy>(() => defaultDeliveryPolicy());
   const [activeTab, setActiveTab] = useState<"receive" | "send">("receive");
   const [dirty, setDirty] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -144,6 +157,7 @@ export function PeerPolicyModal({
       setInboundRule(defaultFlowRule(true));
       setOutboundRule(defaultFlowRule(true));
       setRelayEnabled(true);
+      setDelivery(defaultDeliveryPolicy());
       return;
     }
     setDirection(source.direction);
@@ -160,6 +174,7 @@ export function PeerPolicyModal({
       )
     );
     setRelayEnabled(source.relayEnabled);
+    setDelivery(cloneDeliveryPolicy(source.delivery));
   }, [dirty, open, peer, policyData]);
 
   useEffect(() => {
@@ -179,10 +194,31 @@ export function PeerPolicyModal({
     return null;
   }
 
-  const resolvedLocalName = localDeviceName || t("devices.localDeviceFallback");
+  const resolvedLocalName = localDeviceName || health?.deviceName || t("devices.localDeviceFallback");
+  const localDeviceId = health?.deviceId ?? "";
   const remoteApps = remoteCatalog?.apps ?? [];
   const localApps = localCatalog?.apps ?? [];
+  const localAdapterList = localAdapters?.adapters ?? [];
   const stamp = policyData?.stamp ?? peer.policy?.stamp;
+
+  const baselineOptions: Array<{ id: string; label: string }> = [];
+  const seenDeviceIds = new Set<string>();
+  const addBaselineOption = (id: string | undefined | null, label: string) => {
+    const trimmed = id?.trim();
+    if (!trimmed || seenDeviceIds.has(trimmed)) {
+      return;
+    }
+    seenDeviceIds.add(trimmed);
+    baselineOptions.push({ id: trimmed, label });
+  };
+  addBaselineOption(localDeviceId, resolvedLocalName);
+  addBaselineOption(peer.id, peer.name);
+  for (const item of peersData?.peers ?? []) {
+    addBaselineOption(item.id, item.name);
+  }
+  addBaselineOption(delivery.baselineDeviceId, delivery.baselineDeviceId ?? "");
+
+  const defaultBaselineDeviceId = peer.id || localDeviceId || null;
 
   const visibleScope: "receive" | "send" | null =
     direction === "paused"
@@ -222,17 +258,41 @@ export function PeerPolicyModal({
     setDirty(true);
   };
 
+  const handleDeliveryChange = (next: DeliveryPolicy) => {
+    setDelivery(next);
+    setDirty(true);
+  };
+
   const handleResetDefault = () => {
     setDirection("bidirectional");
     setInboundRule(defaultFlowRule(true));
     setOutboundRule(defaultFlowRule(true));
     setRelayEnabled(true);
+    setDelivery(defaultDeliveryPolicy());
     setActiveTab("receive");
     setDirty(true);
   };
 
   const handleSave = async () => {
     setIsSaving(true);
+    const cleanedAdapterMap: Record<string, string> = {};
+    for (const [remoteId, targetId] of Object.entries(delivery.adapterTargetMap)) {
+      const trimmed = targetId.trim();
+      if (trimmed.length > 0) {
+        cleanedAdapterMap[remoteId] = trimmed;
+      }
+    }
+    const normalizedDelivery: DeliveryPolicy = {
+      mode: delivery.mode,
+      overwriteStrategy: delivery.overwriteStrategy,
+      baselineDeviceId:
+        delivery.mode === "overwrite" && delivery.overwriteStrategy === "baseline_device"
+          ? delivery.baselineDeviceId || defaultBaselineDeviceId
+          : delivery.baselineDeviceId ?? null,
+      aiConsolidateMode: delivery.aiConsolidateMode,
+      missingWorkspaceAction: delivery.missingWorkspaceAction,
+      adapterTargetMap: cleanedAdapterMap
+    };
     const req: PeerPolicyUpdateRequest = {
       direction,
       inbound: {
@@ -243,7 +303,8 @@ export function PeerPolicyModal({
         ...outboundRule,
         enabled: direction === "bidirectional" || direction === "send_only"
       },
-      relayEnabled
+      relayEnabled,
+      delivery: normalizedDelivery
     };
     try {
       await updatePeerPolicy.mutateAsync({ peerId: peer.id, req });
@@ -568,6 +629,17 @@ export function PeerPolicyModal({
                 </div>
               )}
             </section>
+          )}
+
+          {direction !== "paused" && (
+            <DeliveryPolicySection
+              delivery={delivery}
+              baselineOptions={baselineOptions}
+              defaultBaselineDeviceId={defaultBaselineDeviceId}
+              remoteApps={remoteApps}
+              localAdapters={localAdapterList}
+              onChange={handleDeliveryChange}
+            />
           )}
 
           <section>

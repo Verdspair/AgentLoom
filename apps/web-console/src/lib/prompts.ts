@@ -15,7 +15,8 @@ const AGENT_SETUP_PROMPT_ZH = [
   "3. 确认后直接配好并启动同步：",
   "   - 如需自定义规则可先读取 GET /api/v1/adapters/schema，并调用 POST /api/v1/adapters/validate 校验通过；",
   "   - 调用 POST /api/v1/adapters/save 提交 configYaml、agentDataDir、displayName 与 syncScope（mode: \"all\" 或 \"selected\" + includeWorkspaces / includeSessions / includeStandalone）；",
-  "   - 若我对不同设备有单/双向（bidirectional / receive_only / send_only / paused）或按设备过滤（应用/工作区/会话）需求，调用 GET /api/v1/peers/{id}/catalog-summary 预览后，通过 PUT /api/v1/peers/{id}/policy 下发策略（策略会自动同步至对方并以最新改动为准）；",
+  "   - 若我对不同设备有单/双向（bidirectional / receive_only / send_only / paused）、按设备过滤（应用/工作区/会话）或目标落盘方式（delivery: library_only / new_copy / overwrite，支持 baseline_device 与 ai_consolidate）需求，调用 GET /api/v1/peers/{id}/catalog-summary 预览后，通过 PUT /api/v1/peers/{id}/policy 下发策略（策略会自动同步至对方并以最新改动为准）；",
+  "   - 若需要整理多台设备在同一工作区的全部进度并按本机环境校准，可调用 GET /api/v1/workspaces/{id}/multi-device-context 汇总，与我讨论确认后再调用 POST /api/v1/workspaces/{id}/consolidate 安全落盘（写前自动快照）；",
   "   - 最后调用 POST /api/v1/sync/now 立即开始同步并向我汇报结果。"
 ].join("\n");
 
@@ -34,7 +35,8 @@ const AGENT_SETUP_PROMPT_EN = [
   "3. Apply and start syncing directly after I confirm:",
   "   - Reference GET /api/v1/adapters/schema if writing custom YAML, and verify via POST /api/v1/adapters/validate;",
   "   - Call POST /api/v1/adapters/save with configYaml, agentDataDir, displayName, and syncScope (mode: \"all\" or \"selected\" plus includeWorkspaces / includeSessions / includeStandalone);",
-  "   - If I need per-device direction (bidirectional / receive_only / send_only / paused) or per-peer app/workspace/session filtering, inspect GET /api/v1/peers/{id}/catalog-summary and save via PUT /api/v1/peers/{id}/policy (policies sync across peers using last-write-wins);",
+  "   - If I need per-device direction (bidirectional / receive_only / send_only / paused), 4-level filtering, or local delivery rules (delivery: library_only / new_copy / overwrite with baseline_device or ai_consolidate), inspect GET /api/v1/peers/{id}/catalog-summary and save via PUT /api/v1/peers/{id}/policy (policies sync via LWW);",
+  "   - To consolidate multi-device progress for a workspace and adapt it to my local environment, inspect GET /api/v1/workspaces/{id}/multi-device-context, discuss the plan with me, and apply via POST /api/v1/workspaces/{id}/consolidate (auto pre-write snapshot);",
   "   - Finally call POST /api/v1/sync/now to start syncing immediately and report back."
 ].join("\n");
 

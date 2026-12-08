@@ -125,6 +125,9 @@ impl CatalogIndex {
                  payload_json TEXT NOT NULL,
                  PRIMARY KEY (workspace_id, checkpoint_ref, kind, record_id)
              );
+             CREATE INDEX IF NOT EXISTS idx_uhl_records_record_id ON uhl_records(record_id);
+             CREATE INDEX IF NOT EXISTS idx_uhl_records_checkpoint_ref ON uhl_records(checkpoint_ref);
+             CREATE INDEX IF NOT EXISTS idx_uhl_records_session_ref ON uhl_records(json_extract(payload_json, '$.sessionRef'));
              CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
                  record_id UNINDEXED,
                  kind UNINDEXED,
@@ -374,6 +377,40 @@ impl CatalogIndex {
                 })
             },
         )?;
+        for r in rows {
+            hits.push(r?);
+        }
+        Ok(hits)
+    }
+
+    pub fn find_by_record_or_session_ref(&self, query_id: &str) -> Result<Vec<SearchHit>> {
+        let trimmed = query_id.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT r.record_id, r.kind, r.workspace_id, r.checkpoint_ref, r.adapter_id, r.device_id, r.summary, b.published_at
+             FROM uhl_records r
+             LEFT JOIN uhl_batches b
+               ON r.workspace_id = b.workspace_id AND r.checkpoint_ref = b.checkpoint_ref
+             WHERE r.record_id = ?1
+                OR r.checkpoint_ref = ?1
+                OR json_extract(r.payload_json, '$.sessionRef') = ?1
+             ORDER BY COALESCE(b.published_at, '') DESC, r.checkpoint_ref DESC, r.record_id ASC",
+        )?;
+        let rows = stmt.query_map(params![trimmed], |row| {
+            Ok(SearchHit {
+                record_id: row.get(0)?,
+                kind: row.get(1)?,
+                workspace_id: row.get(2)?,
+                checkpoint_ref: row.get(3)?,
+                adapter_id: row.get(4)?,
+                device_id: row.get(5)?,
+                summary: row.get(6)?,
+                published_at: row.get(7)?,
+            })
+        })?;
+        let mut hits = Vec::new();
         for r in rows {
             hits.push(r?);
         }
@@ -854,5 +891,68 @@ mod tests {
             .search("websocket", Some("demo-app"), None, 10)
             .unwrap();
         assert_eq!(rebuilt_hits, hits);
+    }
+
+    #[test]
+    fn find_by_record_or_session_ref_handles_over_100_rows_without_cap() {
+        let mut catalog = CatalogIndex::open_in_memory().unwrap();
+        let base_time = DateTime::parse_from_rfc3339("2026-12-01T00:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut target_record_id = String::new();
+        for idx in 0..110i64 {
+            let cp = format!("cp-{idx:03}");
+            let sref = format!("sess-{idx:03}");
+            let rec = seal_uhl_record(json!({
+                "kind": "SessionDigest",
+                "version": "1.0",
+                "workspaceId": "demo-app",
+                "checkpointRef": cp,
+                "derivation": {"recipeId": "demo", "recipeVersion": "1.0.0", "policyRef": "pol-1"},
+                "completeness": "complete",
+                "provenance": [{"sourceRef": "src-1", "origin": "observed", "completeness": "complete"}],
+                "sessionRef": sref,
+                "branchHeads": [],
+                "goal": {
+                    "text": format!("Goal {idx}"),
+                    "provenance": {"sourceRef": "src-1", "origin": "observed", "completeness": "complete"}
+                },
+                "decisions": [],
+                "taskRefs": [],
+                "evidence": [],
+                "unresolved": [],
+                "privacyLabels": ["workspace"]
+            }))
+            .unwrap();
+            if idx == 0 {
+                target_record_id = rec.get("id").and_then(Value::as_str).unwrap().to_string();
+            }
+            let batch = UhlBatch {
+                workspace_id: "demo-app".into(),
+                checkpoint_ref: format!("cp-{idx:03}"),
+                records: vec![rec],
+            };
+            let meta = BatchPublishMeta {
+                adapter_id: "demo-cli".into(),
+                device_id: format!("dev-{idx:03}"),
+                published_at: base_time + chrono::Duration::seconds(idx),
+            };
+            catalog.publish_uhl_batch(&batch, &meta).unwrap();
+        }
+
+        let by_session = catalog.find_by_record_or_session_ref("sess-000").unwrap();
+        assert_eq!(by_session.len(), 1);
+        assert_eq!(by_session[0].record_id, target_record_id);
+        assert_eq!(by_session[0].device_id, "dev-000");
+
+        let by_record = catalog
+            .find_by_record_or_session_ref(&target_record_id)
+            .unwrap();
+        assert_eq!(by_record.len(), 1);
+        assert_eq!(by_record[0].checkpoint_ref, "cp-000");
+
+        let by_cp = catalog.find_by_record_or_session_ref("cp-000").unwrap();
+        assert_eq!(by_cp.len(), 1);
+        assert_eq!(by_cp[0].record_id, target_record_id);
     }
 }

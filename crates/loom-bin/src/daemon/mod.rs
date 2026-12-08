@@ -1,4 +1,6 @@
 mod adapters;
+mod consolidate;
+mod delivery;
 mod peers;
 mod policies;
 mod sessions;
@@ -113,6 +115,7 @@ pub(super) struct DaemonRuntime {
     pub last_diagnostic_target: String,
     pub last_diagnostic_steps: Vec<Value>,
     pub last_roam_scan_at: Option<DateTime<Utc>>,
+    pub(self) bundle_index_cache: Option<(Vec<String>, delivery::BundleMetadataIndex)>,
 }
 
 impl DaemonRuntime {
@@ -178,6 +181,7 @@ impl AppState {
             last_diagnostic_target,
             last_diagnostic_steps: Vec::new(),
             last_roam_scan_at: None,
+            bundle_index_cache: None,
         };
         Ok(Self {
             runtime: Arc::new(Mutex::new(runtime)),
@@ -213,6 +217,7 @@ impl AppState {
                 }
             }
             let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
+            delivery::retry_queued_deliveries(&mut rt);
             let known_bundle_ids = rt.engine.store.list_all_bundle_ids().unwrap_or_default();
             let peers = rt.peers.clone();
             (captured, known_bundle_ids, peers)
@@ -279,6 +284,7 @@ impl AppState {
                     && let Ok(remote_store) = serde_json::from_value::<MeshPolicyStore>(remote_val)
                 {
                     let mut rt = self.runtime.lock().expect("runtime mutex");
+                    let before_pairs = rt.engine.mesh_policies().pair_policies.clone();
                     if rt
                         .engine
                         .merge_remote_policies(&local_device_id, &remote_store)
@@ -288,6 +294,15 @@ impl AppState {
                             &mut rt.engine,
                             &local_device_id,
                         );
+                        let after_pairs = rt.engine.mesh_policies().pair_policies.clone();
+                        let changed_peers = delivery::changed_peer_ids_for_local(
+                            &local_device_id,
+                            &before_pairs,
+                            &after_pairs,
+                        );
+                        for changed_peer_id in changed_peers {
+                            delivery::replay_auto_delivery_for_peer(&mut rt, &changed_peer_id);
+                        }
                     }
                 }
                 let updated_local_val = {
@@ -412,12 +427,13 @@ impl AppState {
                             .await
                     {
                         let mut rt = self.runtime.lock().expect("runtime mutex");
-                        if let Ok((Some(_), _)) = SyncPipeline::ingest_bundle_bytes_with_policy(
+                        if let Ok((Some(bundle), _)) = SyncPipeline::ingest_bundle_bytes_with_policy(
                             &mut rt.engine,
                             &local_device_id,
                             &peer.id,
                             &bytes,
                         ) {
+                            delivery::apply_auto_delivery_for_bundle(&mut rt, &peer.id, &bundle);
                             stats.pulled_bundles += 1;
                             total_pulled += 1;
                         }
@@ -603,6 +619,14 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         .route(
             "/api/v1/workspaces/{id}/env-prepare",
             post(workspaces::post_workspace_env_prepare),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/multi-device-context",
+            get(workspaces::get_workspace_multi_device_context),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/consolidate",
+            post(workspaces::post_workspace_consolidate),
         )
         .route("/api/v1/conflicts", get(settings::get_conflicts))
         .route(
@@ -1721,6 +1745,891 @@ sources:
         assert_eq!(mac_pol["direction"], "paused");
 
         srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_node_auto_delivery_wait_mapping_rewrite_no_echo_and_consolidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+
+        let win_repo = tmp.path().join("WinProjName");
+        std::fs::create_dir_all(win_repo.join(".git")).unwrap();
+        std::fs::write(
+            win_repo.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/alice/shared-repo.git\n",
+        )
+        .unwrap();
+
+        let mac_repo = tmp.path().join("MacDifferentName");
+        std::fs::create_dir_all(mac_repo.join(".git")).unwrap();
+        std::fs::write(
+            mac_repo.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:alice/shared-repo.git\n",
+        )
+        .unwrap();
+
+        let agent_a = tmp.path().join("agent-a");
+        let agent_b = tmp.path().join("agent-b");
+        std::fs::create_dir_all(&agent_a).unwrap();
+        std::fs::create_dir_all(&agent_b).unwrap();
+
+        let win_repo_str = win_repo.to_string_lossy().to_string();
+        let mac_repo_str = mac_repo.to_string_lossy().to_string();
+        let session_line = serde_json::to_string(&json!({
+            "session_id": "sess-shared-1",
+            "cwd": win_repo_str,
+            "role": "user",
+            "content": format!("Refactor parser inside {}/src/lib.rs", win_repo_str),
+            "timestamp": "2026-04-12T08:30:00.000Z"
+        }))
+        .unwrap();
+        std::fs::write(
+            agent_a.join("chat-shared.jsonl"),
+            format!("{session_line}\n"),
+        )
+        .unwrap();
+
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: data_a,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let dev_a = state_a.runtime.lock().unwrap().profile.device_id.clone();
+
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let dev_b = state_b.runtime.lock().unwrap().profile.device_id.clone();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let base_a = format!("http://{addr_a}");
+        let base_b = format!("http://{addr_b}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let adapter_yaml = "version: 1\nkind: Adapter\nid: shared-cli\nroots:\n  agentdata: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agentdata\n    glob:\n      - '**'\n      - '*.jsonl'\n";
+
+        let save_a = client
+            .post(format!("{base_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "displayName": "Shared CLI",
+                "configYaml": adapter_yaml,
+                "agentDataDir": agent_a.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_a.status(), reqwest::StatusCode::OK);
+
+        let save_b = client
+            .post(format!("{base_b}/api/v1/adapters/save"))
+            .json(&json!({
+                "displayName": "Shared CLI",
+                "configYaml": adapter_yaml,
+                "agentDataDir": agent_b.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_b.status(), reqwest::StatusCode::OK);
+
+        let add_peer_b = client
+            .post(format!("{base_b}/api/v1/peers"))
+            .json(&json!({ "baseUrl": base_a }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_peer_b.status(), reqwest::StatusCode::OK);
+
+        let add_peer_a = client
+            .post(format!("{base_a}/api/v1/peers"))
+            .json(&json!({ "baseUrl": base_b }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_peer_a.status(), reqwest::StatusCode::OK);
+
+        let put_pol = client
+            .put(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+            .json(&json!({
+                "direction": "bidirectional",
+                "inbound": { "enabled": true, "mode": "all" },
+                "outbound": { "enabled": true, "mode": "all" },
+                "relayEnabled": true,
+                "delivery": {
+                    "mode": "overwrite",
+                    "overwriteStrategy": "baseline_device",
+                    "baselineDeviceId": dev_a,
+                    "aiConsolidateMode": "discuss_first",
+                    "missingWorkspaceAction": "wait_mapping",
+                    "adapterTargetMap": {}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_pol.status(), reqwest::StatusCode::OK);
+
+        let sync_a = client
+            .post(format!("{base_a}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_a.status(), reqwest::StatusCode::OK);
+
+        let b_sessions_before: Vec<Value> = client
+            .get(format!("{base_b}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b_sessions_before.len(), 1);
+        assert_eq!(b_sessions_before[0]["workspaceId"], "shared-repo");
+        assert_eq!(b_sessions_before[0]["deliveryStatus"], "waiting_mapping");
+        assert_eq!(b_sessions_before[0]["hasRawNative"], true);
+        assert_eq!(
+            b_sessions_before[0]["repoFingerprint"],
+            "github.com/alice/shared-repo"
+        );
+        assert!(!agent_b.join("chat-shared.jsonl").exists());
+
+        let b_ws_before: Value = client
+            .get(format!("{base_b}/api/v1/workspaces"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_list = b_ws_before["workspaces"].as_array().unwrap();
+        let unmapped_ws = ws_list
+            .iter()
+            .find(|w| w["id"] == "shared-repo")
+            .expect("shared-repo surfaced in workspaces");
+        assert_eq!(unmapped_ws["missingLocalMapping"], true);
+        assert_eq!(
+            unmapped_ws["repoFingerprint"],
+            "github.com/alice/shared-repo"
+        );
+        assert!(
+            unmapped_ws["originDevices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d.as_str() == Some("alice-win"))
+        );
+
+        let map_res: Value = client
+            .put(format!("{base_b}/api/v1/workspaces/shared-repo/mapping"))
+            .json(&json!({
+                "deviceId": dev_b,
+                "physicalRoot": mac_repo_str
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mapped_ws = map_res["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == "shared-repo")
+            .unwrap();
+        assert_eq!(mapped_ws["missingLocalMapping"], false);
+
+        let delivered_file = agent_b.join("chat-shared.jsonl");
+        assert!(delivered_file.exists());
+        let delivered_text = std::fs::read_to_string(&delivered_file).unwrap();
+        assert!(delivered_text.contains("MacDifferentName"));
+        assert!(!delivered_text.contains("WinProjName"));
+
+        let b_sessions_after: Vec<Value> = client
+            .get(format!("{base_b}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(b_sessions_after[0]["deliveryStatus"], "written_native");
+        assert!(
+            b_sessions_after[0]["deliveryTargetPath"]
+                .as_str()
+                .unwrap()
+                .ends_with("chat-shared.jsonl")
+        );
+
+        let sync_b_echo: Value = client
+            .post(format!("{base_b}/api/v1/sync/now"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sync_b_echo["capturedRecords"], 0);
+
+        let ctx_resp = client
+            .get(format!(
+                "{base_b}/api/v1/workspaces/shared-repo/multi-device-context"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ctx_resp.status(), reqwest::StatusCode::OK);
+        let ctx_val: Value = ctx_resp.json().await.unwrap();
+        assert_eq!(ctx_val["workspaceId"], "shared-repo");
+        assert_eq!(ctx_val["repoFingerprint"], "github.com/alice/shared-repo");
+        assert!(
+            ctx_val["localWorkspacePath"]
+                .as_str()
+                .unwrap()
+                .contains("MacDifferentName")
+        );
+        assert!(!ctx_val["entries"].as_array().unwrap().is_empty());
+        assert!(!ctx_val["aiDiscussPromptZh"].as_str().unwrap().is_empty());
+        assert!(!ctx_val["aiDiscussPromptEn"].as_str().unwrap().is_empty());
+
+        let cons_resp = client
+            .post(format!(
+                "{base_b}/api/v1/workspaces/shared-repo/consolidate"
+            ))
+            .json(&json!({
+                "strategy": "ai_consolidate",
+                "aiMode": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cons_resp.status(), reqwest::StatusCode::OK);
+        let cons_val: Value = cons_resp.json().await.unwrap();
+        assert_eq!(cons_val["status"], "ok");
+        assert_eq!(cons_val["strategy"], "ai_consolidate");
+        let written_paths = cons_val["writtenPaths"].as_array().unwrap();
+        assert_eq!(written_paths.len(), 1);
+        assert!(Path::new(written_paths[0].as_str().unwrap()).exists());
+        assert_eq!(cons_val["snapshotIds"].as_array().unwrap().len(), 1);
+        assert!(!cons_val["summaryMarkdown"].as_str().unwrap().is_empty());
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn settings_disk_usage_scans_authority_and_rollback_vault_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("node-disk");
+        let state = AppState::open(&DaemonConfig {
+            data_dir: data_dir.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "disk-node".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let agent_dir = tmp.path().join("agent-disk");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        let padding = "x".repeat(20_000);
+        let line = serde_json::to_string(&json!({
+            "record_id": "rd1",
+            "session_id": "sess-disk-1",
+            "role": "user",
+            "message": { "text": format!("Inspect /Users/alice/diskproj/src/lib.rs {padding}") }
+        }))
+        .unwrap();
+        std::fs::write(agent_dir.join("sessions/chat.jsonl"), format!("{line}\n")).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: disk-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/v1/adapters/save"))
+                .json(&json!({
+                    "configYaml": yaml,
+                    "agentDataDir": agent_dir.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let sessions: Value = client
+            .get(format!("http://{addr}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = sessions[0]["id"].as_str().unwrap();
+
+        let out_dir = tmp.path().join("mat-out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("handoff.jsonl"), format!("{padding}\n")).unwrap();
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/v1/sessions/{sid}/materialize"))
+                .json(&json!({
+                    "targetDir": out_dir.to_string_lossy(),
+                    "filename": "handoff.jsonl"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let (sessions_bytes, snapshots_bytes, cache_bytes) =
+            settings::measure_disk_usage_bytes(&data_dir);
+        assert!(sessions_bytes > 0);
+        assert!(snapshots_bytes > 0);
+        assert!(cache_bytes > 0);
+
+        let conflicts: Value = client
+            .get(format!("http://{addr}/api/v1/conflicts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let usage = &conflicts["diskUsageByDevice"][0];
+        assert!(usage["sessionsMB"].as_f64().unwrap() > 0.0);
+        assert!(usage["snapshotsMB"].as_f64().unwrap() > 0.0);
+        assert!(usage["cacheMB"].as_f64().unwrap() > 0.0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_switch_from_library_only_to_new_copy_replays_synced_bundles_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+        let agent_a = tmp.path().join("agent-a");
+        let agent_b = tmp.path().join("agent-b");
+        std::fs::create_dir_all(&agent_a).unwrap();
+        std::fs::create_dir_all(&agent_b).unwrap();
+
+        let session_line = serde_json::to_string(&json!({
+            "session_id": "sess-replay-1",
+            "role": "user",
+            "content": "Discuss architecture trade-offs",
+            "timestamp": "2026-04-12T09:00:00.000Z"
+        }))
+        .unwrap();
+        std::fs::write(
+            agent_a.join("chat-replay.jsonl"),
+            format!("{session_line}\n"),
+        )
+        .unwrap();
+
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: data_a,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let dev_a = state_a.runtime.lock().unwrap().profile.device_id.clone();
+
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let base_a = format!("http://{addr_a}");
+        let base_b = format!("http://{addr_b}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let adapter_yaml = "version: 1\nkind: Adapter\nid: replay-cli\nroots:\n  agentdata: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agentdata\n    glob:\n      - '**'\n      - '*.jsonl'\n";
+
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Replay CLI",
+                    "configYaml": adapter_yaml,
+                    "agentDataDir": agent_a.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Replay CLI",
+                    "configYaml": adapter_yaml,
+                    "agentDataDir": agent_b.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/peers"))
+                .json(&json!({ "baseUrl": base_b }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert!(!agent_b.join("chat-replay.jsonl").exists());
+
+        let policy_body = json!({
+            "direction": "bidirectional",
+            "inbound": { "enabled": true, "mode": "all" },
+            "outbound": { "enabled": true, "mode": "all" },
+            "relayEnabled": true,
+            "delivery": {
+                "mode": "new_copy",
+                "overwriteStrategy": "baseline_device",
+                "baselineDeviceId": null,
+                "aiConsolidateMode": "discuss_first",
+                "missingWorkspaceAction": "wait_mapping",
+                "adapterTargetMap": {}
+            }
+        });
+        assert_eq!(
+            client
+                .put(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+                .json(&policy_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let delivered = agent_b.join("chat-replay.jsonl");
+        assert!(delivered.exists());
+        assert_eq!(std::fs::read_dir(&agent_b).unwrap().count(), 1);
+
+        assert_eq!(
+            client
+                .put(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+                .json(&policy_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(std::fs::read_dir(&agent_b).unwrap().count(), 1);
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_delivery_ai_consolidate_auto_writes_consolidated_handoff_not_raw_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+        let repo_a = tmp.path().join("RepoWin");
+        let repo_b = tmp.path().join("RepoMac");
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::write(
+            repo_a.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/alice/ai-auto-repo.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+        std::fs::write(
+            repo_b.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/alice/ai-auto-repo.git\n",
+        )
+        .unwrap();
+
+        let agent_a = tmp.path().join("agent-a");
+        let agent_b = tmp.path().join("agent-b");
+        std::fs::create_dir_all(&agent_a).unwrap();
+        std::fs::create_dir_all(&agent_b).unwrap();
+
+        let line_a = serde_json::to_string(&json!({
+            "session_id": "sess-auto-1",
+            "cwd": repo_a.to_string_lossy(),
+            "role": "user",
+            "content": "Implemented parser step on device A",
+            "timestamp": "2026-04-12T10:00:00.000Z"
+        }))
+        .unwrap();
+        std::fs::write(agent_a.join("chat-auto.jsonl"), format!("{line_a}\n")).unwrap();
+
+        let original_b = "{\"session_id\":\"local-b\",\"role\":\"user\",\"content\":\"Keep local raw file intact\"}\n";
+        std::fs::write(agent_b.join("chat-auto.jsonl"), original_b).unwrap();
+
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: data_a,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let dev_a = state_a.runtime.lock().unwrap().profile.device_id.clone();
+
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let base_a = format!("http://{addr_a}");
+        let base_b = format!("http://{addr_b}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let adapter_yaml = "version: 1\nkind: Adapter\nid: auto-cli\nroots:\n  agentdata: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agentdata\n    glob:\n      - '**'\n      - '*.jsonl'\n";
+
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Auto CLI",
+                    "configYaml": adapter_yaml,
+                    "agentDataDir": agent_a.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_b}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Auto CLI",
+                    "configYaml": adapter_yaml,
+                    "agentDataDir": agent_b.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .put(format!("{base_b}/api/v1/workspaces/ai-auto-repo/mapping"))
+                .json(&json!({
+                    "deviceId": "",
+                    "physicalRoot": repo_b.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/peers"))
+                .json(&json!({ "baseUrl": base_b }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .put(format!("{base_b}/api/v1/peers/{dev_a}/policy"))
+                .json(&json!({
+                    "direction": "bidirectional",
+                    "inbound": { "enabled": true, "mode": "all" },
+                    "outbound": { "enabled": true, "mode": "all" },
+                    "relayEnabled": true,
+                    "delivery": {
+                        "mode": "overwrite",
+                        "overwriteStrategy": "ai_consolidate",
+                        "baselineDeviceId": null,
+                        "aiConsolidateMode": "auto",
+                        "missingWorkspaceAction": "wait_mapping",
+                        "adapterTargetMap": {}
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(agent_b.join("chat-auto.jsonl")).unwrap(),
+            original_b
+        );
+        let consolidated_path = repo_b
+            .join(".agentloom")
+            .join("handoffs")
+            .join("agentloom-consolidated-ai-auto-repo.md");
+        assert!(consolidated_path.exists());
+        let consolidated_md = std::fs::read_to_string(&consolidated_path).unwrap();
+        assert!(consolidated_md.contains("Consolidated Handoff: ai-auto-repo"));
+
+        let b_sessions: Vec<Value> = client
+            .get(format!("{base_b}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_sess = b_sessions
+            .iter()
+            .find(|s| s["deviceId"] == dev_a)
+            .expect("synced remote session");
+        assert_eq!(remote_sess["deliveryStatus"], "written_handoff");
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_mapping_preserves_name_and_other_devices_and_retries_queued_barrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_b = tmp.path().join("node-b");
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let local_dev_b = state_b.runtime.lock().unwrap().profile.device_id.clone();
+
+        {
+            let mut rt = state_b.runtime.lock().unwrap();
+            rt.workspaces.push(json!({
+                "id": "proj-alpha",
+                "name": "Alpha Display Name",
+                "rootId": "proj-alpha",
+                "defaultBranch": "develop",
+                "mappings": [{
+                    "deviceId": "dev-remote-1",
+                    "deviceName": "alice-win",
+                    "platform": "windows",
+                    "physicalRoot": "E:\\Projects\\Alpha",
+                    "verified": true
+                }],
+                "environments": []
+            }));
+        }
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let local_dir = tmp.path().join("AlphaLocal");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let mapped_resp: Value = client
+            .put(format!(
+                "http://{addr_b}/api/v1/workspaces/proj-alpha/mapping"
+            ))
+            .json(&json!({
+                "deviceId": "",
+                "physicalRoot": local_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws = mapped_resp["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == "proj-alpha")
+            .unwrap();
+        assert_eq!(ws["name"], "Alpha Display Name");
+        let mappings = ws["mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 2);
+        assert!(mappings.iter().any(|m| m["deviceId"] == "dev-remote-1"));
+        assert!(mappings.iter().any(|m| m["deviceId"] == local_dev_b));
+
+        delivery::record_pending_status(
+            &data_b,
+            "queued_running",
+            "cli-a",
+            "proj-alpha",
+            "sess-queued-1",
+            "dev-remote-1",
+            "sha256:abc",
+        );
+        let overview: Value = client
+            .get(format!("http://{addr_b}/api/v1/overview"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let queue = overview["pendingApplyQueue"].as_array().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["workspaceId"], "proj-alpha");
+        assert_eq!(queue[0]["sessionId"], "sess-queued-1");
+
+        let active_file = tmp.path().join("active.jsonl");
+        std::fs::write(&active_file, "{\"running\":true}\n").unwrap();
+        assert!(matches!(
+            delivery::check_write_barrier(&data_b, &active_file),
+            loom_core::apply::WriteBarrierStatus::TargetRunning { .. }
+        ));
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&active_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert!(matches!(
+            delivery::check_write_barrier(&data_b, &active_file),
+            loom_core::apply::WriteBarrierStatus::VerifiedStopped
+        ));
+
         srv_b.abort();
     }
 }

@@ -14,5 +14,3 @@ reqwest.workspace = true
 mdns-sd.workspace = true
 if-addrs.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true

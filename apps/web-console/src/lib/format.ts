@@ -22,15 +22,6 @@ export function formatMegabytes(mb: number): string {
   return `${mb.toFixed(0)} MB`;
 }
 
-export function shortDigest(digest: string, keep = 10): string {
-  if (digest.length <= keep + 10) {
-    return digest;
-  }
-  const prefix = digest.startsWith("sha256:") ? "sha256:" : "";
-  const body = prefix ? digest.slice(7) : digest;
-  return `${prefix}${body.slice(0, keep)}...`;
-}
-
 export function formatRelativeIso(iso: string, locale: RelativeTimeLocale = "zh-CN"): string {
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) {

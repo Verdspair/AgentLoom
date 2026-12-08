@@ -19,10 +19,11 @@
   - 正式版彻底移除静默回退假演示数据逻辑（仅显式 `forceDemo` / `?demo=1` 启用），拉顺前后端 RPC 与探测超时层级，新增诚实断连状态与重试机制。
   - 所有客户端收敛为 4 栏扁平导航（`会话` / `设备` / `同步内容` / `设置`，最多 1 层子视图）：会话页默认按「应用 → 工作区 / 独立会话 → 会话」三级树展示（支持按应用/按项目/按时间切换、归属面包屑、桌面端键盘导航与移动端全屏二级详情），顶部支持 `+ 添加` 直达向导；设备页合并为单页原地诊断 + 右上角「拓扑视图」与「手机扫码」；同步内容页升级为 2 步人性化向导（点击后通用结构寻找本机 AI 应用或选目录 → 镜像树形勾选「全部会话」或指定工作区/独立会话，采集层精准过滤），并支持随时调整同步范围；设置页按客户端形态裁剪为「常规 / 存储与安全」2 页；全站含桌面托盘菜单、诊断结果、相对时间、AI 提示词与本地 YAML 校验均实现纯原生 `zh-CN` / `en` 双语与不透明 `InfoTooltip`。
 
-- **阶段 5：全网同步的 LWW 单/双向策略引擎与大数量级视觉交互**
-  - 新增 `loom-core::policy`（`MeshPolicyStore`、规范设备对 `PairSyncPolicy`、4 级规则 `DirectedFlowRule`、`LwwStamp` 防时钟偏差裁决与恢复默认防复活机制），并通过 `PeerInfo.policyDigest` 实现平时 0 额外请求、变更即时同步的 LWW 全网收敛。
-  - 新增 `/api/v1/peer/policies`、`/api/v1/peer/catalog-summary` 与本机 `/api/v1/peers/{id}/policy` 策略接口；在推/拉/入站全链路真实执行单/双向、4 级范围与多跳中转拦截，并在策略变更后自动执行 `reconcile_catalog_with_policies` 毫秒级重整本机索引；旧版节点自动降级兼容。
-  - 前端抽离通用大数量级 `SyncScopePicker`（顶部摘要条、仅看已选、智能搜索、默认折到工作区层、竖向引导线），新增带可视化流向图与手机全屏适配的 `PeerPolicyModal`，升级 `TopologyCanvas` 实时展示单/双向箭头与暂停状态且支持点击配置，升级 `SessionsModule` 超 15 条智能折叠与过滤设备防迷茫提示。
+- **阶段 5：全网 LWW 同步与校准引擎（Sync & Align）与大数量级视觉交互**
+  - 新增 `loom-core::policy`（`MeshPolicyStore`、规范设备对 `PairSyncPolicy`、4 级规则 `DirectedFlowRule`、按方向隔离 `adapterTargetMap` 的 `DeliveryPolicy` 与 `LwwStamp` 防时钟偏差裁决），并通过 `PeerInfo.policyDigest` 实现平时 0 额外请求、变更即时收敛。
+  - 新增 Git `origin` 脱敏指纹自动跨目录合并（`session_meta.rs`）、有界凭据过滤的 `SyncBundle.raw_sessions`、保留相对子目录结构的原生 JSONL 写回（兼容 Windows 大小写路径改写）与 `materialized-ledger.json` 防回环账本。
+  - 新增 `/api/v1/peer/policies`、`/api/v1/peer/catalog-summary`、`/api/v1/policies`、`/api/v1/catalog/summary`、`/api/v1/peers/{id}/policy`、`/api/v1/peers/{id}/catalog-summary`、`/api/v1/adapters/{discover-apps,preview-scope,schema}`、`/api/v1/workspaces/{id}/{multi-device-context,consolidate}` 全套控制与 AI 协作接口；支持策略变更自动补发、`queued_running` 自动重试、未映射远端工作区浮现与绑定后即时补写。
+  - 前端抽离通用大数量级 `SyncScopePicker`、`DeliveryPolicySection` 与 `MaterializeAlignModal`，升级 `PeerPolicyModal`、`TopologyCanvas`（方向/暂停可视化并支持点击配置）、`SourcesModule`（未映射远端工作区一键绑定）与 `SessionsModule`（落盘状态胶囊 + 统一写回/多端基准覆盖/AI 商量与自动融合弹窗）。
 
 ## 后续阶段
 

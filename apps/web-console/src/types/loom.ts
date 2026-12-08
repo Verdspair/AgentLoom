@@ -87,6 +87,27 @@ export interface DirectedFlowRule {
   includeSessions: string[];
 }
 
+export type DeliveryMode = "library_only" | "new_copy" | "overwrite";
+export type OverwriteStrategy = "baseline_device" | "ai_consolidate";
+export type AiConsolidateMode = "discuss_first" | "auto";
+export type MissingWorkspaceAction = "wait_mapping" | "write_handoff";
+export type DeliveryStatus =
+  | "library_only"
+  | "written_native"
+  | "written_handoff"
+  | "waiting_mapping"
+  | "waiting_ai_review"
+  | "queued_running";
+
+export interface DeliveryPolicy {
+  mode: DeliveryMode;
+  overwriteStrategy: OverwriteStrategy;
+  baselineDeviceId?: string | null;
+  aiConsolidateMode: AiConsolidateMode;
+  missingWorkspaceAction: MissingWorkspaceAction;
+  adapterTargetMap: Record<string, string>;
+}
+
 export interface PeerPolicyView {
   peerId: string;
   pairKey: string;
@@ -94,6 +115,7 @@ export interface PeerPolicyView {
   inbound: DirectedFlowRule;
   outbound: DirectedFlowRule;
   relayEnabled: boolean;
+  delivery?: DeliveryPolicy;
   isCustom: boolean;
   stamp: LwwStamp;
 }
@@ -103,6 +125,7 @@ export interface PeerPolicyUpdateRequest {
   inbound: DirectedFlowRule;
   outbound: DirectedFlowRule;
   relayEnabled: boolean;
+  delivery?: DeliveryPolicy;
 }
 
 export interface CatalogSummarySession {
@@ -226,6 +249,13 @@ export interface SessionRecord {
   latestSnapshotId?: string;
   forkConflictId?: string;
   checkpointRef: string;
+  sessionRef?: string;
+  hasRawNative?: boolean;
+  sourceWorkspacePath?: string | null;
+  repoFingerprint?: string | null;
+  deliveryStatus?: DeliveryStatus;
+  deliveryTargetPath?: string | null;
+  multiDeviceCount?: number;
 }
 
 export interface OverviewResponse {
@@ -276,6 +306,70 @@ export interface MaterializeSessionRequest {
   filename?: string;
   rewriteFromPrefix?: string;
   rewriteToPrefix?: string;
+  format?: "uhl_handoff" | "native_jsonl";
+  overwriteMode?: "overwrite" | "new_copy";
+  targetAdapterId?: string;
+  preferredOriginDevice?: string;
+  customJsonl?: string;
+}
+
+export interface MultiDeviceSessionEntry {
+  deviceId: string;
+  deviceName: string;
+  adapterId: string;
+  agentLabel: string;
+  sessionRef: string;
+  recordId: string;
+  title: string;
+  summary: string;
+  highlights: string[];
+  updatedAt: string;
+  hasRawNative: boolean;
+  sourceWorkspacePath?: string | null;
+}
+
+export interface MultiDeviceContextResponse {
+  workspaceId: string;
+  workspaceName: string;
+  repoFingerprint?: string | null;
+  localDeviceId: string;
+  localDeviceName: string;
+  localWorkspacePath?: string | null;
+  devices: Array<{
+    deviceId: string;
+    deviceName: string;
+    workspacePath?: string | null;
+    sessionCount: number;
+    latestUpdatedAt: string;
+  }>;
+  entries: MultiDeviceSessionEntry[];
+  aiDiscussPromptZh: string;
+  aiDiscussPromptEn: string;
+}
+
+export interface ConsolidateWorkspaceRequest {
+  strategy: OverwriteStrategy;
+  baselineDeviceId?: string;
+  aiMode?: AiConsolidateMode;
+  targetDir?: string;
+  targetAdapterId?: string;
+  format?: "uhl_handoff" | "native_jsonl";
+  overwriteMode?: "overwrite" | "new_copy";
+  customMarkdown?: string;
+  customJsonl?: string;
+  sessionRef?: string;
+}
+
+export interface ConsolidateWorkspaceResponse {
+  status: string;
+  strategy: OverwriteStrategy;
+  usedModel?: string | null;
+  fallbackUsed: boolean;
+  summaryMarkdown?: string | null;
+  writtenPaths: string[];
+  snapshotIds: string[];
+  rewrittenPaths: number;
+  message?: string | null;
 }
 
 export interface MaterializeSessionResponse {
@@ -510,6 +604,9 @@ export interface WorkspaceRecord {
   rootId: string;
   defaultBranch: string;
   syncMode?: WorkspaceSyncMode;
+  repoFingerprint?: string | null;
+  missingLocalMapping?: boolean;
+  originDevices?: string[];
   mappings: WorkspacePathMapping[];
   environments: DeclarativeEnvItem[];
   lastCheckpointAt: string;

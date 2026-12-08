@@ -33,6 +33,7 @@ import {
   useDeleteAdapterMutation,
   useDiscoverLocalAppsMutation,
   useDryRunAdapterMutation,
+  useHealthQuery,
   usePeerAdapterTemplatesQuery,
   usePrepareWorkspaceEnvMutation,
   usePreviewAppScopeMutation,
@@ -200,6 +201,7 @@ export function SourcesModule() {
     }
   }, [sourcesOpenWizard, consumeSourcesOpenWizard]);
 
+  const { data: health } = useHealthQuery();
   const { data: adaptersData } = useAdaptersQuery();
   const { data: sharedTemplatesData } = usePeerAdapterTemplatesQuery();
   const { data: workspacesData } = useWorkspacesQuery();
@@ -223,6 +225,9 @@ export function SourcesModule() {
     (tpl) => !adapters.some((local) => local.id === tpl.id)
   );
   const workspaces = workspacesData?.workspaces ?? [];
+  const unmappedWorkspaces = workspaces.filter((ws) => ws.missingLocalMapping);
+  const mappedWorkspaces = workspaces.filter((ws) => !ws.missingLocalMapping);
+  const localDeviceId = health?.deviceId ?? "";
   const globalAssets = workspacesData?.globalAssets ?? [];
 
   const aiCollabPrompt = getAgentSetupPrompt(locale);
@@ -1744,11 +1749,118 @@ export function SourcesModule() {
 
         {activeTab === "projects" && (
           <div className="mx-auto w-full max-w-4xl space-y-5 px-4 py-5 sm:px-5 sm:py-6 lg:px-6">
+            {unmappedWorkspaces.length > 0 && (
+              <section className="overflow-hidden rounded-xl border border-[var(--loom-warn)]/35 bg-[var(--loom-surface)]">
+                <div className="flex items-center gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-warn-soft)]/55 px-4 py-3 sm:px-5">
+                  <StatusDot tone="warn" />
+                  <h2 className="min-w-0 truncate text-[13.5px] font-semibold text-[var(--loom-text)]">
+                    {t("sources.unmappedTitle", { count: unmappedWorkspaces.length })}
+                  </h2>
+                  <InfoTooltip text={t("sources.unmappedTip")} />
+                </div>
+
+                <div className="divide-y divide-[var(--loom-border)]">
+                  {unmappedWorkspaces.map((ws) => {
+                    const rowKey = `${ws.id}:${localDeviceId}`;
+                    const draftPath = mappingDrafts[rowKey] ?? "";
+                    const isSaving = savingMappingKey === rowKey;
+                    const originDevices =
+                      ws.originDevices && ws.originDevices.length > 0
+                        ? ws.originDevices
+                        : ws.mappings.map((m) => m.deviceName);
+                    return (
+                      <div key={ws.id} className="space-y-2.5 px-4 py-3.5 sm:px-5">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                          <span className="truncate text-[14px] font-semibold text-[var(--loom-text)]">
+                            {ws.name}
+                          </span>
+                          {ws.repoFingerprint && (
+                            <span
+                              title={ws.repoFingerprint}
+                              className="max-w-[180px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--loom-text-muted)]"
+                            >
+                              {ws.repoFingerprint}
+                            </span>
+                          )}
+                          {originDevices.length > 0 && (
+                            <span className="text-xs text-[var(--loom-text-muted)]">
+                              {t("sources.unmappedFrom", {
+                                devices: originDevices.join(", ")
+                              })}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                          <input
+                            type="text"
+                            value={draftPath}
+                            placeholder={t("common.chooseFolder")}
+                            onChange={(e) =>
+                              setMappingDrafts((prev) => ({
+                                ...prev,
+                                [rowKey]: e.target.value
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === "Enter" &&
+                                draftPath.trim().length > 0 &&
+                                !isSaving
+                              ) {
+                                void handleSaveMapping(ws.id, localDeviceId, draftPath);
+                              }
+                            }}
+                            className="h-11 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-8.5 sm:px-2.5"
+                          />
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {canPickDir && (
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                className="min-h-[44px] sm:min-h-[34px]"
+                                onClick={async () => {
+                                  const dir = await pickNativeDirectory(t("common.chooseFolder"));
+                                  if (dir) {
+                                    setMappingDrafts((prev) => ({
+                                      ...prev,
+                                      [rowKey]: dir
+                                    }));
+                                  }
+                                }}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                                <span>{t("common.pickDir")}</span>
+                              </ActionButton>
+                            )}
+                            <ActionButton
+                              size="sm"
+                              variant="primary"
+                              disabled={draftPath.trim().length === 0 || isSaving}
+                              className="min-h-[44px] sm:min-h-[34px]"
+                              onClick={() =>
+                                void handleSaveMapping(ws.id, localDeviceId, draftPath)
+                              }
+                            >
+                              <span>
+                                {isSaving ? t("common.saving") : t("sources.bindLocalDir")}
+                              </span>
+                            </ActionButton>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {workspaces.length === 0 ? (
               <EmptyState message={t("sources.noProjects")} />
-            ) : (
+            ) : mappedWorkspaces.length > 0 ? (
               <div className="space-y-3.5">
-                {workspaces.map((ws) => {
+                {mappedWorkspaces.map((ws) => {
                   const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
                   const isExpanded = Boolean(expandedWorkspaces[ws.id]);
                   return (
@@ -1757,13 +1869,21 @@ export function SourcesModule() {
                       className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]"
                     >
                       <div className="flex flex-col gap-3 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
-                        <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
                           <h2 className="truncate text-[15px] font-semibold text-[var(--loom-text)]">
                             {ws.name}
                           </h2>
                           <span className="shrink-0 font-mono text-xs text-[var(--loom-text-muted)]">
                             {ws.defaultBranch}
                           </span>
+                          {ws.repoFingerprint && (
+                            <span
+                              title={ws.repoFingerprint}
+                              className="max-w-[160px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--loom-text-muted)]"
+                            >
+                              {ws.repoFingerprint}
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
@@ -2003,7 +2123,7 @@ export function SourcesModule() {
                   );
                 })}
               </div>
-            )}
+            ) : null}
 
             <section className="overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
               <button

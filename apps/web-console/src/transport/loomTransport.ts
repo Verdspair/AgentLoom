@@ -5,6 +5,8 @@ import type {
   AppScopePreviewResponse,
   CatalogSummaryResponse,
   ConflictsResponse,
+  ConsolidateWorkspaceRequest,
+  ConsolidateWorkspaceResponse,
   ConnectionMode,
   DiscoverLocalAppsResponse,
   DiscoverPeersResponse,
@@ -21,6 +23,7 @@ import type {
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
+  MultiDeviceContextResponse,
   RefineSessionRequest,
   RefineSessionResponse,
   SaveAdapterResponse,
@@ -85,6 +88,8 @@ export const DAEMON_API_PATHS = {
   workspaceSyncMode: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/sync-mode`,
   workspaceEnvDiff: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/env-diff`,
   workspaceEnvPrepare: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/env-prepare`,
+  workspaceMultiDeviceContext: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/multi-device-context`,
+  workspaceConsolidate: (id: string) => `/api/v1/workspaces/${encodeURIComponent(id)}/consolidate`,
   conflicts: "/api/v1/conflicts",
   conflictResolve: (id: string) => `/api/v1/conflicts/${encodeURIComponent(id)}/resolve`,
   rollbackRestore: (snapshotId: string) => `/api/v1/rollback/${encodeURIComponent(snapshotId)}/restore`,
@@ -362,7 +367,7 @@ export class LoomTransport {
         }
       };
       socket.onclose = () => {
-        if (!closed && this.mode === "daemon-http") {
+        if (!closed && (this.mode === "daemon-http" || this.mode === "tauri-ipc")) {
           reconnectTimer = setTimeout(connect, 4000);
         }
       };
@@ -666,6 +671,27 @@ export class LoomTransport {
       DAEMON_API_PATHS.workspaceEnvPrepare(workspaceId),
       { envId },
       () => this.demo.prepareWorkspaceEnv(workspaceId, envId)
+    );
+  }
+
+  getWorkspaceMultiDeviceContext(workspaceId: string): Promise<MultiDeviceContextResponse> {
+    return this.requestWithFallback(
+      "GET",
+      DAEMON_API_PATHS.workspaceMultiDeviceContext(workspaceId),
+      undefined,
+      () => this.demo.getWorkspaceMultiDeviceContext(workspaceId)
+    );
+  }
+
+  consolidateWorkspace(
+    workspaceId: string,
+    req: ConsolidateWorkspaceRequest
+  ): Promise<ConsolidateWorkspaceResponse> {
+    return this.requestWithFallback(
+      "POST",
+      DAEMON_API_PATHS.workspaceConsolidate(workspaceId),
+      req,
+      () => this.demo.consolidateWorkspace(workspaceId, req)
     );
   }
 

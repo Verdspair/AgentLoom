@@ -23,9 +23,46 @@ use crate::store::{CaptureQuality, CheckpointManifest, sha256_prefixed};
 use crate::uhl::{UhlBatch, format_utc_millis, seal_uhl_record};
 
 pub const SYNC_BUNDLE_VERSION: u16 = 1;
+const MAX_RAW_SESSION_BYTES: usize = 4 * 1024 * 1024;
 
 fn default_bundle_version() -> u16 {
     SYNC_BUNDLE_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSessionPayload {
+    pub session_ref: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub repo_fingerprint: Option<String>,
+    pub relative_filename: String,
+    #[serde(default)]
+    pub relative_path: Vec<String>,
+    pub raw_jsonl: String,
+    #[serde(default)]
+    pub raw_truncated: bool,
+    pub content_digest: String,
+    #[serde(default)]
+    pub turn_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterializedLedgerEntry {
+    pub target_path: String,
+    pub session_ref: String,
+    pub origin_device: String,
+    pub adapter_id: String,
+    pub workspace_id: String,
+    pub content_digest: String,
+    pub file_bytes: u64,
+    pub format: String,
+    pub delivery_status: String,
+    pub written_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +80,8 @@ pub struct SyncBundle {
     pub uhl_batch: UhlBatch,
     #[serde(default)]
     pub env_fingerprint: Option<WorkspaceEnvFingerprint>,
+    #[serde(default)]
+    pub raw_sessions: Vec<RawSessionPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,8 +125,11 @@ impl SyncPipeline {
         let sync_scope = engine.adapter_scope(adapter_id).cloned();
         let limits = ScanLimits::default();
         let mut cursors = load_cursors(engine.data_dir())?;
+        let materialized_ledger = load_materialized_ledger(engine.data_dir())?;
         let mut all_records: Vec<LogicalRecord> = Vec::new();
         let mut session_meta_map: BTreeMap<String, SessionFileMeta> = BTreeMap::new();
+        let mut raw_session_sources: BTreeMap<String, (String, Vec<String>, PathBuf)> =
+            BTreeMap::new();
         let mut asset_count: usize = 0;
 
         for (source_id, spec) in &parsed.document.sources {
@@ -99,6 +141,9 @@ impl SyncPipeline {
                     let matched_files =
                         find_matching_files(&binding.local_directory, &text_spec.glob, &limits)?;
                     for (rel_segments, abs_path) in matched_files {
+                        if is_materialized_echo(&materialized_ledger, &abs_path) {
+                            continue;
+                        }
                         let file_meta = inspect_jsonl_session_file(&abs_path);
                         if let Some(ref fm) = file_meta
                             && let Some(ref scope) = sync_scope
@@ -108,6 +153,10 @@ impl SyncPipeline {
                         }
                         let cursor_key =
                             format!("{adapter_id}:{source_id}:{}", rel_segments.join("/"));
+                        let rel_filename = rel_segments
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "session.jsonl".to_string());
                         let path_ref = PathRef::new(text_spec.root_id.clone(), rel_segments)?;
                         let prev_cursor = cursors.get(&cursor_key);
                         if let Ok((mut capture, next_cursor)) = TextLogBlock::collect(
@@ -119,11 +168,30 @@ impl SyncPipeline {
                             prev_cursor,
                         ) {
                             cursors.insert(cursor_key, next_cursor);
-                            if let Some(fm) = file_meta {
+                            let is_jsonl = abs_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+                                || matches!(text_spec.encoding, loom_adapter::TextEncoding::Jsonl)
+                                || file_meta.is_some();
+                            let captured_session_key = if let Some(fm) = file_meta {
+                                let sid = fm.session_id.clone();
                                 for rec in &mut capture.records {
-                                    rec.session_id = fm.session_id.clone();
+                                    rec.session_id = sid.clone();
                                 }
-                                session_meta_map.insert(fm.session_id.clone(), fm);
+                                session_meta_map.insert(sid.clone(), fm);
+                                Some(sid)
+                            } else {
+                                capture.records.first().map(|r| r.session_id.clone())
+                            };
+                            if is_jsonl
+                                && !capture.records.is_empty()
+                                && let Some(sid) = captured_session_key
+                            {
+                                raw_session_sources.insert(
+                                    sid,
+                                    (rel_filename, path_ref.segments().to_vec(), abs_path.clone()),
+                                );
                             }
                             all_records.extend(capture.records);
                         }
@@ -243,6 +311,7 @@ impl SyncPipeline {
             let mut uhl_records = Vec::new();
             let mut frontier = Vec::new();
             let mut required_refs = Vec::new();
+            let mut raw_sessions = Vec::new();
 
             for (session_id, recs) in &ws_sessions {
                 let file_meta = session_meta_map.get(session_id);
@@ -342,6 +411,20 @@ impl SyncPipeline {
                         .to_string(),
                 );
                 uhl_records.push(digest_rec);
+                if let Some((rel_filename, rel_path, src_path)) =
+                    raw_session_sources.get(session_id)
+                    && let Ok(Some(raw_payload)) = build_raw_session_payload(
+                        src_path,
+                        rel_filename,
+                        rel_path,
+                        &ws_key,
+                        session_id,
+                        file_meta,
+                        recs.len(),
+                    )
+                {
+                    raw_sessions.push(raw_payload);
+                }
             }
 
             let env_fingerprint = if sync_mode != WorkspaceSyncMode::HistoryOnly {
@@ -392,6 +475,7 @@ impl SyncPipeline {
                 manifest,
                 uhl_batch,
                 env_fingerprint,
+                raw_sessions,
             };
             let bundle_bytes = serde_json::to_vec(&bundle)?;
             engine
@@ -735,7 +819,7 @@ fn find_matching_files(
     Ok(matches)
 }
 
-fn sanitize_ref(raw: &str) -> String {
+pub(crate) fn sanitize_ref(raw: &str) -> String {
     let mut out: String = raw
         .chars()
         .map(|c| {
@@ -783,6 +867,169 @@ fn save_ingested_set(data_dir: &Path, set: &BTreeSet<String>) -> Result<()> {
     fs::write(&tmp, serde_json::to_vec_pretty(set)?)?;
     fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+pub fn load_materialized_ledger(data_dir: &Path) -> Result<Vec<MaterializedLedgerEntry>> {
+    let path = data_dir.join("materialized-ledger.json");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+pub fn save_materialized_ledger(
+    data_dir: &Path,
+    entries: &[MaterializedLedgerEntry],
+) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("materialized-ledger.json");
+    let tmp = data_dir.join(format!(".materialized-ledger.tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec_pretty(entries)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn record_materialized_entry(data_dir: &Path, entry: MaterializedLedgerEntry) -> Result<()> {
+    let mut entries = load_materialized_ledger(data_dir)?;
+    let target_path = Path::new(&entry.target_path);
+    entries.retain(|existing| !ledger_paths_match(&existing.target_path, target_path));
+    entries.push(entry);
+    save_materialized_ledger(data_dir, &entries)
+}
+
+fn ledger_paths_match(recorded: &str, candidate: &Path) -> bool {
+    let rec_path = Path::new(recorded);
+    if rec_path == candidate {
+        return true;
+    }
+    match (fs::canonicalize(rec_path), fs::canonicalize(candidate)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_materialized_echo(entries: &[MaterializedLedgerEntry], abs_path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(abs_path) else {
+        return false;
+    };
+    let current_len = meta.len();
+    let matching: Vec<&MaterializedLedgerEntry> = entries
+        .iter()
+        .filter(|e| e.file_bytes == current_len && ledger_paths_match(&e.target_path, abs_path))
+        .collect();
+    if matching.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(abs_path) else {
+        return false;
+    };
+    let digest = sha256_prefixed(&bytes);
+    matching.iter().any(|e| e.content_digest == digest)
+}
+
+fn contains_credential_marker(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "authorization",
+        "cookie",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "password",
+        "private_key",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn build_bounded_raw_jsonl(input: &str, cap_bytes: usize) -> (String, bool) {
+    let filtered: Vec<&str> = input
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty() && !contains_credential_marker(l))
+        .collect();
+    if filtered.is_empty() {
+        return (String::new(), false);
+    }
+
+    let full_len: usize = filtered.iter().map(|l| l.len() + 1).sum();
+    if full_len <= cap_bytes {
+        let mut out = String::with_capacity(full_len);
+        for line in filtered {
+            out.push_str(line);
+            out.push('\n');
+        }
+        return (out, false);
+    }
+
+    let mut used = 0usize;
+    let mut header: Option<&str> = None;
+    let first = filtered[0];
+    if first.len() < cap_bytes {
+        header = Some(first);
+        used += first.len() + 1;
+    }
+
+    let mut tail_rev: Vec<&str> = Vec::new();
+    for &line in filtered[1..].iter().rev() {
+        let needed = line.len() + 1;
+        if used + needed > cap_bytes {
+            break;
+        }
+        used += needed;
+        tail_rev.push(line);
+    }
+    tail_rev.reverse();
+
+    let mut out = String::with_capacity(used);
+    if let Some(h) = header {
+        out.push_str(h);
+        out.push('\n');
+    }
+    for line in tail_rev {
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, true)
+}
+
+fn build_raw_session_payload(
+    abs_path: &Path,
+    relative_filename: &str,
+    relative_path: &[String],
+    ws_key: &str,
+    session_id: &str,
+    file_meta: Option<&SessionFileMeta>,
+    captured_turns: usize,
+) -> Result<Option<RawSessionPayload>> {
+    let bytes = fs::read(abs_path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (raw_jsonl, raw_truncated) = build_bounded_raw_jsonl(&text, MAX_RAW_SESSION_BYTES);
+    if raw_jsonl.is_empty() {
+        return Ok(None);
+    }
+    let content_digest = sha256_prefixed(raw_jsonl.as_bytes());
+    let workspace_name = file_meta
+        .map(|m| m.workspace_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ws_key.to_string());
+    let workspace_path = file_meta.and_then(|m| m.workspace_path.clone());
+    let repo_fingerprint = file_meta.and_then(|m| m.repo_fingerprint.clone());
+    let turn_count = file_meta.map(|m| m.turn_count).unwrap_or(captured_turns);
+
+    Ok(Some(RawSessionPayload {
+        session_ref: sanitize_ref(session_id),
+        workspace_id: ws_key.to_string(),
+        workspace_name,
+        workspace_path,
+        repo_fingerprint,
+        relative_filename: relative_filename.to_string(),
+        relative_path: relative_path.to_vec(),
+        raw_jsonl,
+        raw_truncated,
+        content_digest,
+        turn_count,
+    }))
 }
 
 #[cfg(test)]
@@ -990,5 +1237,46 @@ sources:
                 .iter()
                 .any(|h| h.summary.contains("Do not sync private app"))
         );
+    }
+
+    #[test]
+    fn raw_session_payload_strips_credentials_and_bounds_size_keeping_header_and_tail() {
+        let input = concat!(
+            "{\"type\":\"session\",\"id\":\"s-hdr\"}\n",
+            "{\"role\":\"user\",\"text\":\"Bearer Authorization header line\"}\n",
+            "{\"role\":\"user\",\"text\":\"Set-Cookie: sid=demo\"}\n",
+            "{\"role\":\"user\",\"text\":\"access_token=abc\"}\n",
+            "{\"role\":\"user\",\"text\":\"refresh_token=def\"}\n",
+            "{\"role\":\"user\",\"text\":\"api_key=ghi\"}\n",
+            "{\"role\":\"user\",\"text\":\"password=jkl\"}\n",
+            "{\"role\":\"user\",\"text\":\"private_key=mno\"}\n",
+            "{\"role\":\"user\",\"text\":\"first safe turn\"}\n",
+            "{\"role\":\"assistant\",\"text\":\"second safe turn\"}\n",
+            "{\"role\":\"user\",\"text\":\"latest safe turn\"}\n"
+        );
+        let (clean, truncated) = build_bounded_raw_jsonl(input, MAX_RAW_SESSION_BYTES);
+        assert!(!truncated);
+        assert!(clean.contains("s-hdr"));
+        assert!(clean.contains("first safe turn"));
+        assert!(clean.contains("latest safe turn"));
+        for forbidden in [
+            "Authorization",
+            "Cookie",
+            "access_token",
+            "refresh_token",
+            "api_key",
+            "password",
+            "private_key",
+        ] {
+            assert!(!clean.contains(forbidden));
+        }
+
+        let small_cap = 90;
+        let (bounded, was_truncated) = build_bounded_raw_jsonl(input, small_cap);
+        assert!(was_truncated);
+        assert!(bounded.len() <= small_cap);
+        assert!(bounded.starts_with("{\"type\":\"session\",\"id\":\"s-hdr\"}\n"));
+        assert!(bounded.contains("latest safe turn"));
+        assert!(!bounded.contains("first safe turn"));
     }
 }

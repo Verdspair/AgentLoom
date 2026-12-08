@@ -275,7 +275,16 @@ pub(super) async fn post_peer_bundle(
                 .map(|b| b.origin_device)
                 .unwrap_or_else(|_| "unknown-peer".to_string())
         });
-        SyncPipeline::ingest_bundle_bytes_with_policy(&mut rt.engine, &local_id, &sender_id, &body)
+        let res = SyncPipeline::ingest_bundle_bytes_with_policy(
+            &mut rt.engine,
+            &local_id,
+            &sender_id,
+            &body,
+        );
+        if let Ok((Some(ref bundle), _)) = res {
+            super::delivery::apply_auto_delivery_for_bundle(&mut rt, &sender_id, bundle);
+        }
+        res
     };
     match ingest_res {
         Ok((Some(bundle), _)) => {

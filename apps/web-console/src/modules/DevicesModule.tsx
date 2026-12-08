@@ -29,6 +29,7 @@ import {
   useAddPeerMutation,
   useDiagnoseNetworkMutation,
   useDiscoverLanPeersMutation,
+  useHealthQuery,
   useNetworkQuery,
   usePeersQuery,
   useRemovePeerMutation,
@@ -149,6 +150,7 @@ export function DevicesModule() {
   const [manualDiagSteps, setManualDiagSteps] = useState<DiagnosticStepResult[]>([]);
   const autoDiscoveredRef = useRef(false);
 
+  const { data: health } = useHealthQuery();
   const { data: network } = useNetworkQuery();
   const { data: peersData } = usePeersQuery();
   const addPeerMutation = useAddPeerMutation();
@@ -160,7 +162,31 @@ export function DevicesModule() {
   const peers = peersData?.peers ?? [];
   const devices = network?.devices ?? [];
   const edges = network?.edges ?? [];
+  const localDeviceId = health?.deviceId ?? network?.localDeviceId ?? "";
+  const localDeviceName =
+    health?.deviceName ?? network?.localDeviceName ?? t("devices.localDeviceFallback");
   const localListenAddr = network?.localListenAddr ?? "http://127.0.0.1:18790";
+
+  const resolveBaselineDeviceName = (
+    deviceId: string | null | undefined,
+    fallbackName: string
+  ) => {
+    if (!deviceId) {
+      return fallbackName;
+    }
+    if (localDeviceId && deviceId === localDeviceId) {
+      return localDeviceName;
+    }
+    const matchedPeer = peers.find((item) => item.id === deviceId);
+    if (matchedPeer) {
+      return matchedPeer.name;
+    }
+    const matchedDevice = devices.find((item) => item.deviceId === deviceId);
+    if (matchedDevice) {
+      return matchedDevice.deviceName;
+    }
+    return deviceId;
+  };
   const alternateLanUrls = (network?.localLanUrls ?? []).filter((u) => u !== localListenAddr);
   const activePolicyPeer = useMemo(
     () => peers.find((p) => p.id === policyPeerId) ?? null,
@@ -271,7 +297,8 @@ export function DevicesModule() {
       pushToast({
         tone: "danger",
         title: locale === "zh-CN" ? "移除失败" : "Remove failed",
-        detail: err instanceof Error ? err.message : t("common.retry")
+        detail:
+          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
       });
     }
   };
@@ -293,7 +320,7 @@ export function DevicesModule() {
         title: locale === "zh-CN" ? "发现失败" : "Discovery failed",
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请检查局域网连接"
               : "Check your LAN connection"
@@ -371,7 +398,8 @@ export function DevicesModule() {
       pushToast({
         tone: "danger",
         title: t("sessions.syncFailed"),
-        detail: err instanceof Error ? err.message : t("common.retry")
+        detail:
+          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
       });
     }
   };
@@ -635,6 +663,29 @@ export function DevicesModule() {
                                 cls: "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-muted)]"
                               }
                         : null;
+                    const delivery = policy?.delivery;
+                    const deliveryBadge =
+                      delivery && delivery.mode !== "library_only"
+                        ? delivery.mode === "new_copy"
+                          ? {
+                              label: t("delivery.badgeNewCopy"),
+                              cls: "border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)]"
+                            }
+                          : delivery.overwriteStrategy === "ai_consolidate"
+                            ? {
+                                label: t("delivery.badgeAi"),
+                                cls: "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
+                              }
+                            : {
+                                label: t("delivery.badgeBaseline", {
+                                  device: resolveBaselineDeviceName(
+                                    delivery.baselineDeviceId,
+                                    peer.name
+                                  )
+                                }),
+                                cls: "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
+                              }
+                        : null;
                     return (
                       <div key={peer.id}>
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -668,6 +719,13 @@ export function DevicesModule() {
                               {hasCustomScope && (
                                 <span className="inline-flex items-center rounded-md bg-[var(--loom-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
                                   {t("devices.customScopeBadge")}
+                                </span>
+                              )}
+                              {deliveryBadge && (
+                                <span
+                                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${deliveryBadge.cls}`}
+                                >
+                                  {deliveryBadge.label}
                                 </span>
                               )}
                             </div>

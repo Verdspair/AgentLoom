@@ -30,7 +30,21 @@ fn dir_bytes(path: &Path) -> u64 {
 }
 
 fn bytes_to_mb(bytes: u64) -> f64 {
-    ((bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0
+    if bytes == 0 {
+        return 0.0;
+    }
+    (((bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0).max(0.01)
+}
+
+pub(super) fn measure_disk_usage_bytes(data_dir: &Path) -> (u64, u64, u64) {
+    let authority_dir = data_dir.join("authority");
+    let sessions_bytes = dir_bytes(&data_dir.join("catalog.sqlite"))
+        + dir_bytes(&authority_dir.join("outbox"))
+        + dir_bytes(&authority_dir.join("inbox"));
+    let snapshots_bytes = dir_bytes(&data_dir.join("rollback-vault"));
+    let cache_bytes =
+        dir_bytes(&authority_dir.join("objects")) + dir_bytes(&authority_dir.join("manifests"));
+    (sessions_bytes, snapshots_bytes, cache_bytes)
 }
 
 pub(super) async fn get_conflicts(State(state): State<AppState>) -> Json<Value> {
@@ -58,12 +72,8 @@ pub(super) async fn get_conflicts(State(state): State<AppState>) -> Json<Value> 
         })
         .collect();
 
-    let data_dir = rt.engine.data_dir();
-    let sessions_bytes = dir_bytes(&data_dir.join("catalog.sqlite"))
-        + dir_bytes(&data_dir.join("outbox"))
-        + dir_bytes(&data_dir.join("inbox"));
-    let snapshots_bytes = dir_bytes(&data_dir.join("rollback"));
-    let cache_bytes = dir_bytes(&data_dir.join("objects")) + dir_bytes(&data_dir.join("manifests"));
+    let (sessions_bytes, snapshots_bytes, cache_bytes) =
+        measure_disk_usage_bytes(rt.engine.data_dir());
 
     Json(json!({
         "conflicts": rt.conflicts,
@@ -175,7 +185,8 @@ pub(super) async fn post_cleanup_execute(
     Json(body): Json<CleanupPayload>,
 ) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
-    let before_bytes = dir_bytes(&rt.engine.data_dir().join("rollback"));
+    let rollback_dir = rt.engine.data_dir().join("rollback-vault");
+    let before_bytes = dir_bytes(&rollback_dir);
     let targets: std::collections::BTreeSet<String> = rt
         .engine
         .rollback
@@ -187,7 +198,7 @@ pub(super) async fn post_cleanup_execute(
     for tid in targets {
         let _ = rt.engine.rollback.prune_target(&tid);
     }
-    let after_bytes = dir_bytes(&rt.engine.data_dir().join("rollback"));
+    let after_bytes = dir_bytes(&rollback_dir);
     let freed_bytes = before_bytes.saturating_sub(after_bytes);
     rt.engine.event_bus.publish(
         LoomEventKind::CleanupCompleted,

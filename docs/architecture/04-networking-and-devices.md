@@ -2,7 +2,7 @@
 
 > **现行修订说明**：网络传输已按 [ADR-0003](../adr/0003-radical-simplicity-no-keys-no-admin.md) 简化为无密钥局域网 HTTP/JSON 直连与可选 mDNS 发现（详见文末「同版本即装即通与跨版本兼容」章节）；早期 Syncthing/mTLS 拓扑图仅作历史背景参考。
 
-**状态：已接受（架构定版，尚未实现或实测）**  
+**状态：已按 ADR-0003 与 LWW 策略同步实现并通过 macOS / Windows 11 双端实机验证（下文第 1–8 节历史 mTLS/Syncthing 原稿仅作演进参考，现行实现以文末章节为准）**  
 **相关规范：**[同步与适配](02-sync-and-adapters.md) · [安全与管理员密钥](03-security-and-admin-key.md) · [相关 ADR](../adr/0001-key-decisions.md)
 
 ## 1. 默认拓扑：只在获准的局域网运行
@@ -149,15 +149,16 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
 ## 同版本即装即通与跨版本兼容
 
 ### 1. 同版本开箱即互通
-- 桌面启动器（macOS `AgentLoom.app` / Windows `AgentLoom.exe`）启动内置 `loom` Sidecar 时默认启用：
+- 桌面启动器（macOS / Windows / Linux）启动内置 `loom` Sidecar 时默认启用：
   - `--bind 0.0.0.0:18790`（局域网直接可连）；
   - `--enable-mdns`（同子网 Wi-Fi 下通过 `_agentloom._tcp.local.` 自动发现，携带 `id`/`ver`/`v` TXT 记录并在发现列表里自动过滤本机与 FakeIP）；
-  - `--enable-webui`（Release 打包启用 `embed-webui` 特性内嵌 `apps/web-console/dist`，手机/平板/其他电脑浏览器直访 `http://<本机局域网IP>:18790` 零安装可用）。
+  - `--enable-webui`（Release 打包启用 `embed-webui` 特性内嵌 `apps/web-console/dist`，手机/平板/其他电脑浏览器直访 `http://<本机局域网IP>:18790` 零安装可用）；
+  - `--device-name <本机主机名>` 与 `--sync-interval-secs 5`。
 - `loom-net::lan_ip` 自动枚举本机网卡并过滤回环（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`）与 Clash/Mihomo FakeIP（`198.18.0.0/15`），优先输出私有局域网 IPv4 作为可一键复制的真实局域网地址。
 - 用户粘贴 `192.0.2.10:18790` 或 `http://192.0.2.10:18790` 均可自动规范化；单向发起连接即在一次同步周期内完成双向 Push + Pull，跨子网家庭路由同样直接可用。
 
 ### 2. 跨版本向前与向后兼容
-- `/api/v1/peer/info` 与请求头（`X-AgentLoom-Protocol`、`X-AgentLoom-Version`）显式通告 `protocolVersion`、`minCompatibleProtocol`、`maxCompatibleProtocol` 与 `capabilities`。
+- `/api/v1/peer/info` 与请求头（`X-AgentLoom-Protocol`、`X-AgentLoom-Version`）显式通告 `protocolVersion`、`minCompatibleProtocol`、`maxCompatibleProtocol`、`capabilities` 与 `policyDigest`（用于平时 0 额外请求的 LWW 策略变更感知）。
 - 所有在线传输与本地状态 JSON 模型（`PeerInfo`、`SyncBundle`、`PeerConfig` 等）不使用 `deny_unknown_fields`，所有新增字段均带 `#[serde(default)]`：
   - 旧版本访问新版本时自动忽略未知扩展字段；
   - 新版本访问旧版本时对缺省字段平滑回退到协议 v1 默认值；
@@ -166,20 +167,21 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
 
 ### 3. 去中心化多跳同步（Gossip）
 - 所有节点地位完全平等，不依赖中心协调器或云端账号。
-- 对等同步列表同时汇总本地 `outbox/` 与已校验入库的 `inbox/` 同步包，支持 `A ↔ B ↔ C` 多跳接力扩散并基于不可变 `bundleId` 保证幂等收敛、零循环重推。
+- 对等同步列表同时汇总本地 `outbox/` 与已校验入库的 `inbox/` 同步包，支持 `A ↔ B ↔ C` 多跳接力扩散；受 `PairSyncPolicy`（方向、4 级范围与 `relayEnabled` 开关）与 `materialized-ledger.json` 防回环账本保护，并可通过 `/api/v1/peer/policies` 与 `/api/v1/peer/catalog-summary` 实现全网 LWW 策略同步与按需预过滤。
 
 
 ### 4. 零 SSH 互联与零手敲上手体验
 - 设备互联完全基于内置 mDNS（UDP `5353`）与局域网 HTTP/JSON（TCP `18790`），不依赖 SSH、云账号或第三方中转。
-- 新设备首页空状态自动执行一次静默 mDNS 发现，同 Wi-Fi 附近设备直接提供「一键连接」。
-- 对等节点暴露 `/api/v1/peer/adapter-templates`，仅共享不含本机目录路径与凭据的声明式 Adapter YAML，新设备可在「同步内容 → AI 工具」一键复用已连设备的配置规则。
-- 「设备」页整合为单页结构（本机地址、连接与发现、原地展开诊断，右上角提供「拓扑视图」与「手机扫码」弹窗，内嵌纯本地离线 SVG 二维码，零外部请求）；桌面端所有目录输入均集成原生「选择文件夹」弹窗（`tauri-plugin-dialog`）。
+- 新设备首页空状态自动执行一次静默三层局域网发现（`POST /api/v1/peers/discover`），附近设备直接提供「一键连接」。
+- 对等节点暴露 `/api/v1/peer/adapter-templates`、`/api/v1/peer/policies` 与 `/api/v1/peer/catalog-summary`，支持对等脱敏规则一键复用、单/双向与 4 级内容同步策略（含目标落盘模式）全网 LWW 自动同步。
+- 「设备」页整合为单页结构（本机地址、连接与发现、原地展开诊断、每设备「同步规则」弹窗，右上角提供支持点击配置方向的「拓扑视图」与「手机扫码」离线 SVG 二维码弹窗）；桌面端所有目录输入均集成原生「选择文件夹」弹窗（`tauri-plugin-dialog`）。
 
 
-### 5. 多层复合发现与非对称 NAT 双向在线感知
-- `/api/v1/peers/discover` 并行运行两层无配置发现（总耗时约 1.2–1.6 秒）：
-  1. **mDNS 局域网广播与发现（`_agentloom._tcp.local.`）**：显式广播 `detect_lan_ipv4s()` 过滤后的干净局域网地址，持续监听完整超时窗口，自动过滤本机与 FakeIP；
-  2. **有界并发主动局域网探测（`discover_active_subnet_peers`）**：同时探测本机所有物理私有 `/24` 网段与可达的常见上级光猫/主路由 `/24` 网段（仅在上级 `.1` 网关 `80/443/53` 端口 120ms 内可达时加入，最多 3 个上级网段），对开放 `18790` 端口的主机调用 `/api/v1/peer/info` 校验身份并自动过滤本机，彻底解决路由器屏蔽组播或双层路由跨子网导致「找不到设备」的问题。
+### 5. 三层复合发现与非对称 NAT 双向在线感知
+- `/api/v1/peers/discover` 并行运行三层无配置发现（总耗时约 1.2–1.6 秒）：
+  1. **UDP 局域网定向广播信标（`UDP 18791`）**：基于网卡真实掩码单包覆盖 `/24`~`/16` 二层大子网；
+  2. **mDNS 局域网广播与发现（`_agentloom._tcp.local.`）**：显式广播物理局域网地址，持续监听完整超时窗口，自动过滤本机与 FakeIP；
+  3. **有界并发主动局域网探测（`discover_active_subnet_peers`）**：同时探测本机物理私有 `/24` 网段与可达的常见上级光猫/主路由 `/24` 网段（带 TUN 劫持保护上限），彻底解决路由器屏蔽组播或双层路由跨子网问题。
 - **非对称 NAT 双向在线感知**：所有对等请求自动携带 `X-AgentLoom-Device-Id` / `Device-Name` / `Platform` / `Version` / `Listen-Url` 请求头，被连端自动记录入站活跃节点并在「设备列表」与「拓扑图」中同步展示在线状态，避免出现“只有一端显示已连接、另一端空白”的困惑。
 
 

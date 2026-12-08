@@ -10,6 +10,9 @@ import type {
   CatalogSummaryApp,
   CatalogSummaryResponse,
   ConflictsResponse,
+  ConsolidateWorkspaceRequest,
+  ConsolidateWorkspaceResponse,
+  DeliveryPolicy,
   DirectedFlowRule,
   DiscoverLocalAppsResponse,
   DiscoverPeersResponse,
@@ -27,6 +30,7 @@ import type {
   PeersResponse,
   MaterializeSessionRequest,
   MaterializeSessionResponse,
+  MultiDeviceContextResponse,
   RefineSessionRequest,
   RefineSessionResponse,
   SaveAdapterResponse,
@@ -79,6 +83,17 @@ function defaultFlowRule(): DirectedFlowRule {
     includeWorkspaces: [],
     includeStandaloneAdapters: [],
     includeSessions: []
+  };
+}
+
+function defaultDeliveryPolicy(): DeliveryPolicy {
+  return {
+    mode: "library_only",
+    overwriteStrategy: "baseline_device",
+    baselineDeviceId: null,
+    aiConsolidateMode: "discuss_first",
+    missingWorkspaceAction: "wait_mapping",
+    adapterTargetMap: {}
   };
 }
 
@@ -194,6 +209,7 @@ export class DemoLoomEngine {
       inbound: defaultFlowRule(),
       outbound: defaultFlowRule(),
       relayEnabled: true,
+      delivery: defaultDeliveryPolicy(),
       isCustom: false,
       stamp: {
         updatedAtMs: 0,
@@ -227,11 +243,20 @@ export class DemoLoomEngine {
       ...req.outbound,
       enabled: req.direction === "bidirectional" || req.direction === "send_only"
     };
+    const delivery = req.delivery ?? prev.delivery ?? defaultDeliveryPolicy();
+    const deliveryIsCustom =
+      delivery.mode !== "library_only" ||
+      delivery.overwriteStrategy !== "baseline_device" ||
+      Boolean(delivery.baselineDeviceId) ||
+      delivery.aiConsolidateMode !== "discuss_first" ||
+      delivery.missingWorkspaceAction !== "wait_mapping" ||
+      Object.keys(delivery.adapterTargetMap ?? {}).length > 0;
     const isCustom =
       req.direction !== "bidirectional" ||
       (inbound.enabled && inbound.mode === "selected") ||
       (outbound.enabled && outbound.mode === "selected") ||
-      !req.relayEnabled;
+      !req.relayEnabled ||
+      deliveryIsCustom;
     const next: PeerPolicyView = {
       peerId,
       pairKey: prev.pairKey,
@@ -239,6 +264,7 @@ export class DemoLoomEngine {
       inbound,
       outbound,
       relayEnabled: req.relayEnabled,
+      delivery,
       isCustom,
       stamp: {
         updatedAtMs: Math.max(Date.now(), prev.stamp.updatedAtMs + 1),
@@ -948,6 +974,85 @@ export class DemoLoomEngine {
         })),
         createdAt: nowIso
       }
+    };
+  }
+
+  getWorkspaceMultiDeviceContext(workspaceId: string): MultiDeviceContextResponse {
+    const ws = this.state.workspaces.workspaces.find((w) => w.id === workspaceId);
+    const matching = this.state.overview.sessions.filter((s) => s.workspaceId === workspaceId);
+    const byDevice = new Map<
+      string,
+      { deviceId: string; deviceName: string; workspacePath?: string | null; sessionCount: number; latestUpdatedAt: string }
+    >();
+    for (const s of matching) {
+      const mapping = ws?.mappings.find((m) => m.deviceId === s.deviceId);
+      const prev = byDevice.get(s.deviceId);
+      if (!prev) {
+        byDevice.set(s.deviceId, {
+          deviceId: s.deviceId,
+          deviceName: s.deviceName,
+          workspacePath: mapping?.physicalRoot ?? null,
+          sessionCount: 1,
+          latestUpdatedAt: s.updatedAt
+        });
+      } else {
+        prev.sessionCount += 1;
+        if (s.updatedAt > prev.latestUpdatedAt) {
+          prev.latestUpdatedAt = s.updatedAt;
+        }
+      }
+    }
+    const localMapping = ws?.mappings.find(
+      (m) => m.deviceId === this.state.overview.localDeviceId
+    );
+    const wsName = ws?.name ?? workspaceId;
+    return {
+      workspaceId,
+      workspaceName: wsName,
+      repoFingerprint: null,
+      localDeviceId: this.state.overview.localDeviceId,
+      localDeviceName: this.state.overview.localDeviceName,
+      localWorkspacePath: localMapping?.physicalRoot ?? null,
+      devices: Array.from(byDevice.values()),
+      entries: matching.map((s) => ({
+        deviceId: s.deviceId,
+        deviceName: s.deviceName,
+        adapterId: s.adapterId,
+        agentLabel: s.agentLabel,
+        sessionRef: s.id,
+        recordId: s.id,
+        title: s.title,
+        summary: s.summary,
+        highlights: [s.summary],
+        updatedAt: s.updatedAt,
+        hasRawNative: true,
+        sourceWorkspacePath:
+          ws?.mappings.find((m) => m.deviceId === s.deviceId)?.physicalRoot ?? null
+      })),
+      aiDiscussPromptZh: `请调用 GET http://127.0.0.1:18790/api/v1/workspaces/${workspaceId}/multi-device-context 查看「${wsName}」在各设备的全部会话进展、路径与环境差异，先与我讨论合并与取舍方案，我确认后再调用 POST /api/v1/workspaces/${workspaceId}/consolidate 写回本机。`,
+      aiDiscussPromptEn: `Call GET http://127.0.0.1:18790/api/v1/workspaces/${workspaceId}/multi-device-context to review all cross-device sessions, paths, and environment differences for "${wsName}". Discuss the consolidation plan with me first, then apply via POST /api/v1/workspaces/${workspaceId}/consolidate.`
+    };
+  }
+
+  consolidateWorkspace(
+    workspaceId: string,
+    req: ConsolidateWorkspaceRequest
+  ): ConsolidateWorkspaceResponse {
+    const targetDir =
+      req.targetDir?.trim() || `/Users/alice/projects/${workspaceId}/.agentloom/handoffs`;
+    const writtenPath = `${targetDir}/agentloom-consolidated-${workspaceId}.jsonl`;
+    return {
+      status: "ok",
+      strategy: req.strategy,
+      usedModel: req.strategy === "ai_consolidate" ? "local-deterministic" : null,
+      fallbackUsed: req.strategy === "ai_consolidate",
+      summaryMarkdown: `# ${workspaceId}
+
+Consolidated across devices (${req.strategy}).`,
+      writtenPaths: [writtenPath],
+      snapshotIds: [`snap_${Date.now().toString(36)}`],
+      rewrittenPaths: 1,
+      message: null
     };
   }
 

@@ -9,8 +9,8 @@ import {
   Cpu,
   Download,
   Folder,
-  FolderOpen,
   GitFork,
+  GitMerge,
   Link2,
   MessageSquare,
   MoreHorizontal,
@@ -23,10 +23,13 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  MaterializeAlignModal,
+  type MaterializeModalTab
+} from "../components/MaterializeAlignModal";
+import {
   ActionButton,
   CopyActionButton,
   EmptyState,
-  InfoTooltip,
   ModalDialog,
   SegmentedControl,
   StatusDot,
@@ -39,7 +42,6 @@ import {
   useConflictsQuery,
   useDiscoverLanPeersMutation,
   useHealthQuery,
-  useMaterializeSessionMutation,
   useOverviewQuery,
   usePeersQuery,
   useRefineSessionMutation,
@@ -54,7 +56,6 @@ import {
 import { detectClientRuntime } from "../lib/clientEnv";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
 import { localizeDaemonMessage, useI18n } from "../lib/i18n";
-import { canPickNativeDirectory, pickNativeDirectory } from "../lib/nativeDialog";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
@@ -187,12 +188,12 @@ export function SessionsModule() {
   const selectedConflictId = useConsoleStore((s) => s.selectedConflictId);
   const openConflictInSessions = useConsoleStore((s) => s.openConflictInSessions);
   const openDevicesView = useConsoleStore((s) => s.openDevicesView);
+  const openSourcesTab = useConsoleStore((s) => s.openSourcesTab);
   const openAddSessionWizard = useConsoleStore((s) => s.openAddSessionWizard);
   const openSettingsTab = useConsoleStore((s) => s.openSettingsTab);
   const pushToast = useConsoleStore((s) => s.pushToast);
 
   const clientRuntime = useMemo(() => detectClientRuntime(), []);
-  const canPickDir = clientRuntime.supportsNativeFolderPicker && canPickNativeDirectory();
 
   const [viewMode, setViewMode] = useState<SessionsView>("list");
   const [groupMode, setGroupMode] = useState<SessionGroupMode>("app");
@@ -216,11 +217,7 @@ export function SessionsModule() {
   const [approveOutbound, setApproveOutbound] = useState(false);
   const [refineResult, setRefineResult] = useState<RefineSessionResponse | null>(null);
   const [materializeOpen, setMaterializeOpen] = useState(false);
-  const [matTargetDir, setMatTargetDir] = useState("");
-  const [matFilename, setMatFilename] = useState("");
-  const [matRewriteFrom, setMatRewriteFrom] = useState("");
-  const [matRewriteTo, setMatRewriteTo] = useState("");
-  const [matWrittenPath, setMatWrittenPath] = useState<string | null>(null);
+  const [materializeTab, setMaterializeTab] = useState<MaterializeModalTab>("single");
   const [nearbyPeers, setNearbyPeers] = useState<DiscoveredLanPeer[]>([]);
   const autoDiscoveredRef = useRef(false);
 
@@ -250,7 +247,6 @@ export function SessionsModule() {
 
   const syncNowMutation = useSyncNowMutation();
   const refineMutation = useRefineSessionMutation();
-  const materializeMutation = useMaterializeSessionMutation();
   const discoverMutation = useDiscoverLanPeersMutation();
   const addPeerMutation = useAddPeerMutation();
   const restoreMutation = useRestoreSnapshotMutation();
@@ -908,26 +904,21 @@ export function SessionsModule() {
     try {
       await resolveConflictMutation.mutateAsync({ conflictId, strategy });
       pushToast({ tone: "success", title: t("settings.conflictResolved") });
-    } catch {
-      pushToast({ tone: "danger", title: t("settings.saveFailed") });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: t("settings.saveFailed"),
+        detail:
+          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
+      });
     }
   };
 
-  const handleOpenMaterializeModal = (session: SessionRecord) => {
-    const workspace = workspacesData?.workspaces.find((ws) => ws.id === session.workspaceId);
-    const localMapping = localDeviceId
-      ? workspace?.mappings.find((m) => m.deviceId === localDeviceId)
-      : undefined;
-    const sourceMapping =
-      session.deviceId !== localDeviceId
-        ? workspace?.mappings.find((m) => m.deviceId === session.deviceId)
-        : undefined;
-
-    setMatTargetDir(localMapping?.physicalRoot ?? "");
-    setMatRewriteTo(localMapping?.physicalRoot ?? "");
-    setMatRewriteFrom(sourceMapping?.physicalRoot ?? "");
-    setMatFilename("");
-    setMatWrittenPath(null);
+  const handleOpenMaterializeModal = (
+    session: SessionRecord,
+    initialTab: MaterializeModalTab = "single"
+  ) => {
+    setMaterializeTab(isStandaloneSession(session) ? "single" : initialTab);
     setMaterializeOpen(true);
   };
 
@@ -948,7 +939,7 @@ export function SessionsModule() {
         title: t("sessions.syncFailed"),
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请检查设备连接"
               : "Check device connections"
@@ -1057,35 +1048,6 @@ export function SessionsModule() {
     }
   };
 
-  const handleRunMaterialize = async () => {
-    if (!selectedSession) {
-      return;
-    }
-    try {
-      const res = await materializeMutation.mutateAsync({
-        sessionId: selectedSession.id,
-        req: {
-          targetDir: matTargetDir.trim() || undefined,
-          filename: matFilename.trim() || undefined,
-          rewriteFromPrefix: matRewriteFrom.trim() || undefined,
-          rewriteToPrefix: matRewriteTo.trim() || undefined
-        }
-      });
-      setMatWrittenPath(res.writtenPath);
-      pushToast({
-        tone: "success",
-        title: t("sessions.materializeSuccess"),
-        detail: res.writtenPath ?? undefined
-      });
-    } catch (err) {
-      pushToast({
-        tone: "danger",
-        title: t("sessions.materializeFailed"),
-        detail: err instanceof Error ? err.message : t("sessions.materializeFailedDetail")
-      });
-    }
-  };
-
   const handleRunRefine = async () => {
     if (!selectedSession || !handoffData) {
       return;
@@ -1106,7 +1068,7 @@ export function SessionsModule() {
         title: locale === "zh-CN" ? "提炼失败" : "Refinement failed",
         detail:
           err instanceof Error
-            ? err.message
+            ? localizeDaemonMessage(err.message, locale)
             : locale === "zh-CN"
               ? "请先确认预览内容"
               : "Confirm the preview first"
@@ -1129,7 +1091,8 @@ export function SessionsModule() {
       pushToast({
         tone: "danger",
         title: locale === "zh-CN" ? "恢复失败" : "Restore failed",
-        detail: err instanceof Error ? err.message : t("common.retry")
+        detail:
+          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
       });
     }
   };
@@ -1140,6 +1103,69 @@ export function SessionsModule() {
     setRefineOpen(true);
   };
 
+  const renderDeliveryStatusCapsule = (session: SessionRecord) => {
+    const status = session.deliveryStatus;
+    if (!status || status === "library_only") {
+      return null;
+    }
+    if (status === "written_native") {
+      return (
+        <span
+          title={session.deliveryTargetPath ?? undefined}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-success)]"
+        >
+          <Check className="h-3 w-3 shrink-0" />
+          <span>{t("delivery.statusWrittenNative")}</span>
+        </span>
+      );
+    }
+    if (status === "written_handoff") {
+      return (
+        <span
+          title={session.deliveryTargetPath ?? undefined}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-info)]"
+        >
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-info)]" />
+          <span>{t("delivery.statusWrittenHandoff")}</span>
+        </span>
+      );
+    }
+    if (status === "waiting_mapping") {
+      return (
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-warn-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-warn)]">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-warn)]" />
+            <span>{t("delivery.statusWaitingMapping")}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => openSourcesTab("projects")}
+            className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border border-[var(--loom-warn)]/35 bg-[var(--loom-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-warn)] transition-colors hover:bg-[var(--loom-warn-soft)] sm:min-h-[22px]"
+          >
+            {t("sessions.bindMissingDirBtn")}
+          </button>
+        </span>
+      );
+    }
+    if (status === "waiting_ai_review") {
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
+          <Sparkles className="h-3 w-3 shrink-0" />
+          <span>{t("delivery.statusWaitingAi")}</span>
+        </span>
+      );
+    }
+    if (status === "queued_running") {
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-info)]">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-info)]" />
+          <span>{t("delivery.statusQueuedRunning")}</span>
+        </span>
+      );
+    }
+    return null;
+  };
+
   const renderSessionDetail = (session: SessionRecord) => {
     const status = sessionStatusMeta(session.status, locale);
     const standalone = isStandaloneSession(session);
@@ -1147,6 +1173,8 @@ export function SessionsModule() {
     const showBranch = !standalone && session.branch.trim().length > 0;
     const isLocalDevice = Boolean(localDeviceId && session.deviceId === localDeviceId);
     const refinerEnabled = Boolean(settings?.refiner.enabled);
+    const showAlignAction =
+      !standalone && ((session.multiDeviceCount ?? 0) > 1 || peerCount > 0);
     const showMoreMenu = !refinerEnabled || Boolean(session.latestSnapshotId);
     const fullRecordContent = handoffData
       ? handoffFormat === "markdown"
@@ -1157,20 +1185,23 @@ export function SessionsModule() {
     return (
       <div className="space-y-6">
         <div>
-          <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
-            <span className="inline-flex items-center gap-1">
-              <Cpu className="h-3.5 w-3.5 shrink-0" />
-              <span>{session.agentLabel}</span>
-            </span>
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-border-strong)]" />
-            <span className="inline-flex items-center gap-1">
-              {standalone ? (
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>{scopeLabel}</span>
-            </span>
+          <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1">
+                <Cpu className="h-3.5 w-3.5 shrink-0" />
+                <span>{session.agentLabel}</span>
+              </span>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-border-strong)]" />
+              <span className="inline-flex items-center gap-1">
+                {standalone ? (
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Folder className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>{scopeLabel}</span>
+              </span>
+            </div>
+            {renderDeliveryStatusCapsule(session)}
           </div>
           <h2 className="text-[19px] font-semibold tracking-tight text-[var(--loom-text)]">
             {session.title}
@@ -1207,6 +1238,7 @@ export function SessionsModule() {
               variant="primary"
               disabled={!handoffData && !session.summary}
               onClick={() => void handleQuickCopyHandoff()}
+              className="min-h-[44px] sm:min-h-9"
             >
               {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
               <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
@@ -1217,7 +1249,7 @@ export function SessionsModule() {
               title={t("sessions.copyResourceUri")}
               aria-label={t("sessions.copyResourceUri")}
               onClick={() => void handleCopyResourceUri()}
-              className="px-2.5"
+              className="min-h-[44px] px-2.5 sm:min-h-9"
             >
               {copiedUri ? (
                 <Check className="h-3.5 w-3.5 text-[var(--loom-success)]" />
@@ -1229,11 +1261,23 @@ export function SessionsModule() {
 
           <ActionButton
             variant="secondary"
-            onClick={() => handleOpenMaterializeModal(session)}
+            onClick={() => handleOpenMaterializeModal(session, "single")}
+            className="min-h-[44px] sm:min-h-9"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{t("sessions.materialize")}</span>
           </ActionButton>
+
+          {showAlignAction && (
+            <ActionButton
+              variant="ghost"
+              onClick={() => handleOpenMaterializeModal(session, "align")}
+              className="min-h-[44px] border-[var(--loom-border)] sm:min-h-9"
+            >
+              <GitMerge className="h-3.5 w-3.5" />
+              <span>{t("sessions.alignAction")}</span>
+            </ActionButton>
+          )}
 
           {refinerEnabled && (
             <ActionButton variant="ghost" onClick={openRefineModal}>
@@ -2353,117 +2397,21 @@ export function SessionsModule() {
         )}
       </ModalDialog>
 
-      <ModalDialog
+      <MaterializeAlignModal
         open={materializeOpen && Boolean(selectedSession)}
-        title={t("sessions.materializeTitle")}
+        session={selectedSession}
+        initialTab={materializeTab}
+        isStandalone={selectedSession ? isStandaloneSession(selectedSession) : false}
+        scopeLabel={selectedScopeLabel}
+        localDeviceId={localDeviceId}
+        workspaces={workspacesData?.workspaces ?? []}
+        adapters={adaptersData?.adapters ?? []}
         onClose={() => setMaterializeOpen(false)}
-      >
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-1.5">
-              <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-                {t("sessions.materializeTargetDir")}
-              </label>
-              <InfoTooltip text={t("sessions.materializeTargetDirTip")} />
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={matTargetDir}
-                onChange={(e) => setMatTargetDir(e.target.value)}
-                placeholder={t("sessions.materializeTargetPlaceholder")}
-                className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-              {canPickDir && (
-                <ActionButton
-                  size="sm"
-                  variant="secondary"
-                  onClick={async () => {
-                    const dir = await pickNativeDirectory(t("sessions.materializeTargetDir"));
-                    if (dir) {
-                      setMatTargetDir(dir);
-                    }
-                  }}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>{t("common.choose")}</span>
-                </ActionButton>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-              {t("sessions.materializeFilename")}
-            </label>
-            <input
-              type="text"
-              value={matFilename}
-              onChange={(e) => setMatFilename(e.target.value)}
-              placeholder={t("sessions.materializeFilenamePlaceholder")}
-              className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <div className="flex min-h-4 items-center gap-1.5">
-                <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sessions.materializeFromPrefix")}
-                </label>
-                <InfoTooltip text={t("sessions.materializePathTip")} />
-              </div>
-              <input
-                type="text"
-                value={matRewriteFrom}
-                onChange={(e) => setMatRewriteFrom(e.target.value)}
-                placeholder="/Users/alice/project"
-                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <div className="flex min-h-4 items-center">
-                <label className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sessions.materializeToPrefix")}
-                </label>
-              </div>
-              <input
-                type="text"
-                value={matRewriteTo}
-                onChange={(e) => setMatRewriteTo(e.target.value)}
-                placeholder="E:\project"
-                className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2">
-            <ActionButton variant="ghost" onClick={() => setMaterializeOpen(false)}>
-              <span>{t("common.cancel")}</span>
-            </ActionButton>
-            <ActionButton
-              variant="primary"
-              disabled={materializeMutation.isPending}
-              onClick={() => void handleRunMaterialize()}
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>
-                {materializeMutation.isPending
-                  ? t("sessions.materializeSubmitting")
-                  : t("sessions.materializeSubmit")}
-              </span>
-            </ActionButton>
-          </div>
-
-          {matWrittenPath && (
-            <div className="rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] p-3 text-xs text-[var(--loom-text-secondary)]">
-              {t("sessions.materializeWrittenPrefix")}
-              <code className="font-mono text-[var(--loom-text)]">{matWrittenPath}</code>
-              {t("sessions.materializeWrittenSuffix")}
-            </div>
-          )}
-        </div>
-      </ModalDialog>
+        onOpenProjectMappings={() => {
+          setMaterializeOpen(false);
+          openSourcesTab("projects");
+        }}
+      />
 
       <ModalDialog
         open={refineOpen && Boolean(selectedSession)}

@@ -97,6 +97,13 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.updateWorkspaceSyncMode("demo-app", "diff_aware");
     await transport.getWorkspaceEnvDiff("demo-app");
     await transport.prepareWorkspaceEnv("demo-app", "env_uv");
+    await transport.getWorkspaceMultiDeviceContext("demo-app");
+    await transport.consolidateWorkspace("demo-app", {
+      strategy: "baseline_device",
+      baselineDeviceId: "dev_alice_mac",
+      format: "native_jsonl",
+      overwriteMode: "overwrite"
+    });
     await transport.getConflicts();
     await transport.resolveConflict("conf_1", "keep_both");
     await transport.restoreSnapshot("snap_1");
@@ -113,7 +120,7 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(39);
+    expect(calls).toHaveLength(41);
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();

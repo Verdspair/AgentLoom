@@ -175,6 +175,96 @@ impl DirectedFlowRule {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    #[default]
+    LibraryOnly,
+    NewCopy,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverwriteStrategy {
+    #[default]
+    BaselineDevice,
+    AiConsolidate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiConsolidateMode {
+    #[default]
+    DiscussFirst,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingWorkspaceAction {
+    #[default]
+    WaitMapping,
+    WriteHandoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryPolicy {
+    #[serde(default)]
+    pub mode: DeliveryMode,
+    #[serde(default)]
+    pub overwrite_strategy: OverwriteStrategy,
+    #[serde(default)]
+    pub baseline_device_id: Option<String>,
+    #[serde(default)]
+    pub ai_consolidate_mode: AiConsolidateMode,
+    #[serde(default)]
+    pub missing_workspace_action: MissingWorkspaceAction,
+    #[serde(default)]
+    pub adapter_target_map: BTreeMap<String, String>,
+}
+
+fn clean_adapter_target_map(map: &mut BTreeMap<String, String>) {
+    let cleaned: BTreeMap<String, String> = map
+        .iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                None
+            } else {
+                Some((kt.to_string(), vt.to_string()))
+            }
+        })
+        .collect();
+    *map = cleaned;
+}
+
+impl DeliveryPolicy {
+    pub fn normalize(&mut self) {
+        self.baseline_device_id = self
+            .baseline_device_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        clean_adapter_target_map(&mut self.adapter_target_map);
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.mode == DeliveryMode::LibraryOnly
+            && self.overwrite_strategy == OverwriteStrategy::BaselineDevice
+            && self
+                .baseline_device_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self.ai_consolidate_mode == AiConsolidateMode::DiscussFirst
+            && self.missing_workspace_action == MissingWorkspaceAction::WaitMapping
+            && self.adapter_target_map.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairSyncPolicy {
@@ -187,6 +277,12 @@ pub struct PairSyncPolicy {
     pub b_to_a: DirectedFlowRule,
     #[serde(default = "default_true")]
     pub relay_enabled: bool,
+    #[serde(default)]
+    pub delivery: DeliveryPolicy,
+    #[serde(default)]
+    pub a_adapter_target_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub b_adapter_target_map: BTreeMap<String, String>,
     #[serde(default)]
     pub stamp: LwwStamp,
 }
@@ -217,6 +313,9 @@ impl PairSyncPolicy {
             a_to_b: DirectedFlowRule::allow_all(),
             b_to_a: DirectedFlowRule::allow_all(),
             relay_enabled: true,
+            delivery: DeliveryPolicy::default(),
+            a_adapter_target_map: BTreeMap::new(),
+            b_adapter_target_map: BTreeMap::new(),
             stamp: LwwStamp::default(),
         }
     }
@@ -237,14 +336,28 @@ impl PairSyncPolicy {
         }
     }
 
+    pub fn adapter_target_map_for(&self, local_id: &str) -> &BTreeMap<String, String> {
+        if self.a_adapter_target_map.is_empty() && self.b_adapter_target_map.is_empty() {
+            return &self.delivery.adapter_target_map;
+        }
+        if local_id == self.device_a {
+            &self.a_adapter_target_map
+        } else {
+            &self.b_adapter_target_map
+        }
+    }
+
     pub fn view_for(&self, local_id: &str, peer_id: &str) -> PeerPolicyView {
         let outbound = self.outbound_for(local_id).clone();
         let inbound = self.inbound_for(local_id).clone();
         let direction = SyncDirection::from_flags(outbound.enabled, inbound.enabled);
+        let mut delivery = self.delivery.clone();
+        delivery.adapter_target_map = self.adapter_target_map_for(local_id).clone();
         let is_custom = direction != SyncDirection::Bidirectional
             || outbound.is_custom_scope()
             || inbound.is_custom_scope()
-            || !self.relay_enabled;
+            || !self.relay_enabled
+            || !delivery.is_default();
         PeerPolicyView {
             peer_id: peer_id.to_string(),
             pair_key: self.pair_key.clone(),
@@ -252,6 +365,7 @@ impl PairSyncPolicy {
             inbound,
             outbound,
             relay_enabled: self.relay_enabled,
+            delivery,
             is_custom,
             stamp: self.stamp.clone(),
         }
@@ -268,6 +382,8 @@ pub struct PairPolicyUpdate {
     pub outbound: DirectedFlowRule,
     #[serde(default = "default_true")]
     pub relay_enabled: bool,
+    #[serde(default)]
+    pub delivery: DeliveryPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +395,8 @@ pub struct PeerPolicyView {
     pub inbound: DirectedFlowRule,
     pub outbound: DirectedFlowRule,
     pub relay_enabled: bool,
+    #[serde(default)]
+    pub delivery: DeliveryPolicy,
     pub is_custom: bool,
     pub stamp: LwwStamp,
 }
@@ -331,18 +449,28 @@ impl MeshPolicyStore {
     ) -> PairSyncPolicy {
         let mut inbound = update.inbound;
         let mut outbound = update.outbound;
+        let mut delivery = update.delivery;
         inbound.enabled = update.direction.inbound_enabled();
         outbound.enabled = update.direction.outbound_enabled();
         inbound.normalize();
         outbound.normalize();
+        delivery.normalize();
 
         let (pair_key, device_a, device_b) = PairSyncPolicy::canonical_pair(local_id, peer_id);
-        let prev_stamp = self.pair_policies.get(&pair_key).map(|p| &p.stamp);
+        let prev = self.pair_policies.get(&pair_key);
+        let prev_stamp = prev.map(|p| &p.stamp);
         let stamp = LwwStamp::next_after(prev_stamp, local_id, local_name);
-        let (a_to_b, b_to_a) = if local_id == device_a {
-            (outbound, inbound)
+        let local_map = std::mem::take(&mut delivery.adapter_target_map);
+        let (a_to_b, b_to_a, a_adapter_target_map, b_adapter_target_map) = if local_id == device_a {
+            let other_map = prev
+                .map(|p| p.adapter_target_map_for(&device_b).clone())
+                .unwrap_or_default();
+            (outbound, inbound, local_map, other_map)
         } else {
-            (inbound, outbound)
+            let other_map = prev
+                .map(|p| p.adapter_target_map_for(&device_a).clone())
+                .unwrap_or_default();
+            (inbound, outbound, other_map, local_map)
         };
         let policy = PairSyncPolicy {
             pair_key: pair_key.clone(),
@@ -351,6 +479,9 @@ impl MeshPolicyStore {
             a_to_b,
             b_to_a,
             relay_enabled: update.relay_enabled,
+            delivery,
+            a_adapter_target_map,
+            b_adapter_target_map,
             stamp,
         };
         self.pair_policies.insert(pair_key, policy.clone());
@@ -397,6 +528,9 @@ impl MeshPolicyStore {
                 let mut normalized = incoming.clone();
                 normalized.a_to_b.normalize();
                 normalized.b_to_a.normalize();
+                normalized.delivery.normalize();
+                clean_adapter_target_map(&mut normalized.a_adapter_target_map);
+                clean_adapter_target_map(&mut normalized.b_adapter_target_map);
                 self.pair_policies.insert(key.clone(), normalized);
                 changed = true;
             }
@@ -573,6 +707,17 @@ mod tests {
                     include_sessions: vec!["tool-a::sess-solo-1".into()],
                 },
                 relay_enabled: false,
+                delivery: DeliveryPolicy {
+                    mode: DeliveryMode::Overwrite,
+                    overwrite_strategy: OverwriteStrategy::AiConsolidate,
+                    baseline_device_id: Some("dev-mac".into()),
+                    ai_consolidate_mode: AiConsolidateMode::Auto,
+                    missing_workspace_action: MissingWorkspaceAction::WriteHandoff,
+                    adapter_target_map: BTreeMap::from([(
+                        "tool-a".to_string(),
+                        "tool-b".to_string(),
+                    )]),
+                },
             },
         );
         assert_eq!(p1.stamp.revision, 1);
@@ -606,6 +751,33 @@ mod tests {
             true
         ));
 
+        assert_eq!(win_view.delivery.mode, DeliveryMode::Overwrite);
+        assert_eq!(
+            win_view.delivery.overwrite_strategy,
+            OverwriteStrategy::AiConsolidate
+        );
+        assert_eq!(
+            win_view.delivery.baseline_device_id.as_deref(),
+            Some("dev-mac")
+        );
+        assert_eq!(
+            win_view.delivery.ai_consolidate_mode,
+            AiConsolidateMode::Auto
+        );
+        assert_eq!(
+            win_view.delivery.missing_workspace_action,
+            MissingWorkspaceAction::WriteHandoff
+        );
+        assert!(win_view.delivery.adapter_target_map.is_empty());
+        assert_eq!(
+            win_store
+                .effective_pair("dev-mac", "dev-win")
+                .adapter_target_map_for("dev-mac")
+                .get("tool-a")
+                .map(String::as_str),
+            Some("tool-b")
+        );
+
         let p2 = win_store.upsert_pair_from_local_view(
             "dev-win",
             "Windows",
@@ -615,10 +787,12 @@ mod tests {
                 inbound: DirectedFlowRule::allow_all(),
                 outbound: DirectedFlowRule::allow_all(),
                 relay_enabled: true,
+                delivery: DeliveryPolicy::default(),
             },
         );
         assert_eq!(p2.stamp.revision, 2);
         assert!(p2.stamp.updated_at_ms > p1.stamp.updated_at_ms);
+        assert!(p2.delivery.adapter_target_map.is_empty());
 
         assert!(mac_store.merge_remote(&win_store));
         let mac_view = mac_store
@@ -626,7 +800,21 @@ mod tests {
             .view_for("dev-mac", "dev-win");
         assert_eq!(mac_view.direction, SyncDirection::Bidirectional);
         assert!(mac_view.relay_enabled);
-        assert!(!mac_view.is_custom);
+        assert_eq!(
+            mac_view
+                .delivery
+                .adapter_target_map
+                .get("tool-a")
+                .map(String::as_str),
+            Some("tool-b")
+        );
+        assert!(mac_view.is_custom);
+
+        let win_view_after = win_store
+            .effective_pair("dev-win", "dev-mac")
+            .view_for("dev-win", "dev-mac");
+        assert!(win_view_after.delivery.is_default());
+        assert!(!win_view_after.is_custom);
 
         let stale_mac = MeshPolicyStore {
             pair_policies: BTreeMap::from([(p1.pair_key.clone(), p1)]),
@@ -634,5 +822,167 @@ mod tests {
         };
         assert!(!win_store.merge_remote(&stale_mac));
         assert!(!mac_store.merge_remote(&stale_mac));
+    }
+
+    #[test]
+    fn per_direction_adapter_target_maps_coexist_across_lww_merge() {
+        let mut mac_store = MeshPolicyStore::default();
+        let mut win_store = MeshPolicyStore::default();
+
+        let p1 = mac_store.upsert_pair_from_local_view(
+            "dev-mac",
+            "Mac",
+            "dev-win",
+            PairPolicyUpdate {
+                direction: SyncDirection::Bidirectional,
+                inbound: DirectedFlowRule::allow_all(),
+                outbound: DirectedFlowRule::allow_all(),
+                relay_enabled: true,
+                delivery: DeliveryPolicy {
+                    adapter_target_map: BTreeMap::from([(
+                        "win-cli".to_string(),
+                        "mac-cli".to_string(),
+                    )]),
+                    ..DeliveryPolicy::default()
+                },
+            },
+        );
+        assert!(p1.delivery.adapter_target_map.is_empty());
+        assert_eq!(
+            p1.adapter_target_map_for("dev-mac")
+                .get("win-cli")
+                .map(String::as_str),
+            Some("mac-cli")
+        );
+        assert!(p1.adapter_target_map_for("dev-win").is_empty());
+
+        assert!(win_store.merge_remote(&mac_store));
+        let p2 = win_store.upsert_pair_from_local_view(
+            "dev-win",
+            "Windows",
+            "dev-mac",
+            PairPolicyUpdate {
+                direction: SyncDirection::Bidirectional,
+                inbound: DirectedFlowRule::allow_all(),
+                outbound: DirectedFlowRule::allow_all(),
+                relay_enabled: true,
+                delivery: DeliveryPolicy {
+                    adapter_target_map: BTreeMap::from([(
+                        "mac-cli".to_string(),
+                        "win-cli".to_string(),
+                    )]),
+                    ..DeliveryPolicy::default()
+                },
+            },
+        );
+        assert!(p2.delivery.adapter_target_map.is_empty());
+        assert!(mac_store.merge_remote(&win_store));
+
+        for store in [&mac_store, &win_store] {
+            let pair = store.effective_pair("dev-mac", "dev-win");
+            assert!(pair.delivery.adapter_target_map.is_empty());
+            let mac_view = pair.view_for("dev-mac", "dev-win");
+            let win_view = pair.view_for("dev-win", "dev-mac");
+            assert_eq!(
+                mac_view
+                    .delivery
+                    .adapter_target_map
+                    .get("win-cli")
+                    .map(String::as_str),
+                Some("mac-cli")
+            );
+            assert!(!mac_view.delivery.adapter_target_map.contains_key("mac-cli"));
+            assert!(mac_view.is_custom);
+            assert_eq!(
+                win_view
+                    .delivery
+                    .adapter_target_map
+                    .get("mac-cli")
+                    .map(String::as_str),
+                Some("win-cli")
+            );
+            assert!(!win_view.delivery.adapter_target_map.contains_key("win-cli"));
+            assert!(win_view.is_custom);
+        }
+
+        let legacy_map_json = r#"{
+            "pairKey": "dev-a::dev-b",
+            "deviceA": "dev-a",
+            "deviceB": "dev-b",
+            "relayEnabled": true,
+            "delivery": {
+                "adapterTargetMap": {
+                    "legacy-src": "legacy-dst"
+                }
+            }
+        }"#;
+        let legacy: PairSyncPolicy = serde_json::from_str(legacy_map_json).unwrap();
+        assert_eq!(
+            legacy
+                .view_for("dev-a", "dev-b")
+                .delivery
+                .adapter_target_map
+                .get("legacy-src")
+                .map(String::as_str),
+            Some("legacy-dst")
+        );
+        assert_eq!(
+            legacy
+                .view_for("dev-b", "dev-a")
+                .delivery
+                .adapter_target_map
+                .get("legacy-src")
+                .map(String::as_str),
+            Some("legacy-dst")
+        );
+        assert!(legacy.view_for("dev-a", "dev-b").is_custom);
+    }
+
+    #[test]
+    fn delivery_policy_defaults_cleanly_from_legacy_json_and_marks_custom() {
+        let legacy_json = r#"{
+            "pairKey": "dev-a::dev-b",
+            "deviceA": "dev-a",
+            "deviceB": "dev-b",
+            "relayEnabled": true
+        }"#;
+        let parsed: PairSyncPolicy = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.delivery.is_default());
+        assert_eq!(parsed.delivery.mode, DeliveryMode::LibraryOnly);
+        assert_eq!(
+            parsed.delivery.overwrite_strategy,
+            OverwriteStrategy::BaselineDevice
+        );
+        assert_eq!(
+            parsed.delivery.ai_consolidate_mode,
+            AiConsolidateMode::DiscussFirst
+        );
+        assert_eq!(
+            parsed.delivery.missing_workspace_action,
+            MissingWorkspaceAction::WaitMapping
+        );
+        assert!(!parsed.view_for("dev-a", "dev-b").is_custom);
+
+        let mut store = MeshPolicyStore::default();
+        store.upsert_pair_from_local_view(
+            "dev-a",
+            "Alpha",
+            "dev-b",
+            PairPolicyUpdate {
+                direction: SyncDirection::Bidirectional,
+                inbound: DirectedFlowRule::allow_all(),
+                outbound: DirectedFlowRule::allow_all(),
+                relay_enabled: true,
+                delivery: DeliveryPolicy {
+                    mode: DeliveryMode::NewCopy,
+                    ..DeliveryPolicy::default()
+                },
+            },
+        );
+        let view = store
+            .effective_pair("dev-a", "dev-b")
+            .view_for("dev-a", "dev-b");
+        assert!(view.is_custom);
+        assert_eq!(view.delivery.mode, DeliveryMode::NewCopy);
     }
 }
