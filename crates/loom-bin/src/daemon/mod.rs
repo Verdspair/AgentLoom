@@ -3343,9 +3343,15 @@ sources:
         let delivered_native = agent_a_mac.join("chat-alpha.jsonl");
         assert!(delivered_native.exists());
         let native_content = std::fs::read_to_string(&delivered_native).unwrap();
+        let first_line: Value =
+            serde_json::from_str(native_content.lines().next().expect("delivered jsonl line"))
+                .unwrap();
         let expected_mac_prefix = mac_alpha_ws.to_string_lossy().to_string();
-        assert!(native_content.contains(&expected_mac_prefix));
-        assert!(!native_content.contains(r"C:\Users\alice\work\proj-alpha"));
+        assert_eq!(
+            first_line["cwd"].as_str(),
+            Some(expected_mac_prefix.as_str())
+        );
+        assert!(!native_content.contains(r"C:\\Users\\alice\\work\\proj-alpha"));
         assert!(!agent_a_mac.join("chat-other.jsonl").exists());
 
         let mac_sessions: Value = client
