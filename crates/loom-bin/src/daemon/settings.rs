@@ -11,7 +11,7 @@ use loom_core::uhl::format_utc_millis;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AppState, measure_resources};
+use super::{AppState, MAX_SYNC_INTERVAL_SECS, measure_resources};
 
 fn dir_bytes(path: &Path) -> u64 {
     if !path.exists() {
@@ -230,6 +230,13 @@ pub(super) async fn get_settings(State(state): State<AppState>) -> Json<Value> {
                 "winner": "device",
                 "chain": [{"layer": "device", "value": rt.engine.rollback.retain_count()}],
                 "description": "Pre-write rollback snapshot retention count"
+            },
+            {
+                "pointer": "/sync/intervalSecs",
+                "effective": rt.sync_interval_secs,
+                "winner": "device",
+                "chain": [{"layer": "device", "value": rt.sync_interval_secs}],
+                "description": "Background sync interval in seconds (0 = manual only)"
             }
         ],
         "notificationTiers": {
@@ -260,6 +267,7 @@ pub(super) async fn get_settings(State(state): State<AppState>) -> Json<Value> {
             "closeWindowBehavior": rt.close_window_behavior,
             "linuxBrowserFallback": true
         },
+        "syncIntervalSecs": rt.sync_interval_secs,
         "resources": measure_resources()
     }))
 }
@@ -267,7 +275,21 @@ pub(super) async fn get_settings(State(state): State<AppState>) -> Json<Value> {
 pub(super) async fn put_settings(
     State(state): State<AppState>,
     Json(patch): Json<Value>,
-) -> Json<Value> {
+) -> impl IntoResponse {
+    let requested_sync_interval = match patch.get("syncIntervalSecs") {
+        None => None,
+        Some(raw) => match raw.as_u64() {
+            Some(secs) if secs <= MAX_SYNC_INTERVAL_SECS => Some(secs),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("syncIntervalSecs must be an integer between 0 and {MAX_SYNC_INTERVAL_SECS}")
+                    })),
+                );
+            }
+        },
+    };
     {
         let mut rt = state.runtime.lock().expect("runtime mutex");
         if let Some(refiner) = patch.get("refiner") {
@@ -292,9 +314,16 @@ pub(super) async fn put_settings(
                 rt.close_window_behavior = behavior.to_string();
             }
         }
+        if let Some(secs) = requested_sync_interval {
+            rt.sync_interval_secs = secs;
+            rt.persisted_sync_interval_secs = Some(secs);
+        }
         rt.persist_settings();
     }
-    get_settings(State(state)).await
+    if requested_sync_interval.is_some() {
+        state.sync_cadence_notify.notify_one();
+    }
+    (StatusCode::OK, get_settings(State(state)).await)
 }
 
 pub(super) async fn ws_events(

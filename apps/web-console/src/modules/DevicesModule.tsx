@@ -218,7 +218,7 @@ function PeerCard({
           <div className="flex min-w-0 items-center gap-2.5">
             <StatusDot tone={isPaused ? "neutral" : peer.online ? "success" : "neutral"} />
             <span className="truncate text-[15px] font-semibold tracking-tight text-[var(--loom-text)]">{peer.name}</span>
-            <span className="shrink-0 rounded-md bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--loom-text-secondary)]">
+            <span className="shrink-0 rounded-md bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
               {platformLabel(peer.platform, t)}
             </span>
           </div>
@@ -547,7 +547,7 @@ export function DevicesModule() {
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>{t("devices.backToPeers")}</span>
               </ActionButton>
-              <span className="text-xs text-[var(--loom-text-muted)]">{t("devices.topologyClickHint")}</span>
+              <InfoTooltip text={t("devices.topologyClickHint")} align="right" />
             </div>
             <TopologyCanvas
               devices={devices}
@@ -668,7 +668,7 @@ export function DevicesModule() {
                               <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium text-[var(--loom-text)]">
                                 <span>{item.instanceName.split(".")[0]}</span>
                                 {item.platform && (
-                                  <span className="rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[11px] font-normal text-[var(--loom-text-secondary)]">
+                                  <span className="rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-normal text-[var(--loom-text-secondary)]">
                                     {platformLabel(item.platform, t)}
                                   </span>
                                 )}

@@ -1418,6 +1418,9 @@ Consolidated across devices (${req.strategy}).`,
         ...patch.appearance
       };
     }
+    if (typeof patch.syncIntervalSecs === "number" && Number.isFinite(patch.syncIntervalSecs)) {
+      this.state.settings.syncIntervalSecs = Math.max(0, Math.round(patch.syncIntervalSecs));
+    }
     return clone(this.state.settings);
   }
 }

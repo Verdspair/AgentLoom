@@ -40,6 +40,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::embedded_webui;
 use crate::state_io::{DeviceProfile, load_or_create_device_profile, write_json_atomic};
 
+pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 30;
+pub const MAX_SYNC_INTERVAL_SECS: u64 = 3600;
+
 pub struct DaemonConfig {
     pub data_dir: PathBuf,
     pub bind_addr: SocketAddr,
@@ -61,6 +64,8 @@ pub(super) struct PersistedSettings {
     pub close_window_behavior: String,
     #[serde(default = "default_retain_snapshots")]
     pub rollback_retain_snapshots: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_interval_secs: Option<u64>,
 }
 
 fn default_theme() -> String {
@@ -82,6 +87,7 @@ impl Default for PersistedSettings {
             appearance_theme: default_theme(),
             close_window_behavior: default_close_behavior(),
             rollback_retain_snapshots: default_retain_snapshots(),
+            sync_interval_secs: None,
         }
     }
 }
@@ -114,6 +120,8 @@ pub(super) struct DaemonRuntime {
     pub refiner: RefinementConfig,
     pub appearance_theme: String,
     pub close_window_behavior: String,
+    pub sync_interval_secs: u64,
+    pub persisted_sync_interval_secs: Option<u64>,
     pub last_diagnostic_target: String,
     pub last_diagnostic_steps: Vec<Value>,
     pub last_roam_scan_at: Option<DateTime<Utc>>,
@@ -129,6 +137,7 @@ impl DaemonRuntime {
             appearance_theme: self.appearance_theme.clone(),
             close_window_behavior: self.close_window_behavior.clone(),
             rollback_retain_snapshots: self.engine.rollback.retain_count(),
+            sync_interval_secs: self.persisted_sync_interval_secs,
         };
         let _ = write_json_atomic(&self.engine.data_dir().join("settings.json"), &settings);
     }
@@ -138,6 +147,7 @@ impl DaemonRuntime {
 pub struct AppState {
     pub(super) runtime: Arc<Mutex<DaemonRuntime>>,
     pub(super) peer_client: Arc<PeerClient>,
+    pub sync_cadence_notify: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -155,6 +165,11 @@ impl AppState {
         engine
             .rollback
             .set_retain_count(persisted_settings.rollback_retain_snapshots.clamp(1, 100));
+        let persisted_sync_interval_secs = persisted_settings
+            .sync_interval_secs
+            .map(|secs| secs.min(MAX_SYNC_INTERVAL_SECS));
+        let sync_interval_secs = persisted_sync_interval_secs
+            .unwrap_or_else(|| config.sync_interval_secs.min(MAX_SYNC_INTERVAL_SECS));
 
         let last_diagnostic_target = peers
             .first()
@@ -182,6 +197,8 @@ impl AppState {
             refiner: persisted_settings.refiner,
             appearance_theme: persisted_settings.appearance_theme,
             close_window_behavior: persisted_settings.close_window_behavior,
+            sync_interval_secs,
+            persisted_sync_interval_secs,
             last_diagnostic_target,
             last_diagnostic_steps: Vec::new(),
             last_roam_scan_at: None,
@@ -195,6 +212,7 @@ impl AppState {
                 Duration::from_secs(5),
                 Some(local_identity),
             )),
+            sync_cadence_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -771,24 +789,49 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         UdpBeaconResponder::start(device_id, device_name, platform, config.bind_addr.port())
             .await
             .ok();
-    if config.sync_interval_secs > 0 {
-        let loop_state = state.clone();
-        let interval = Duration::from_secs(config.sync_interval_secs.max(1));
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let _ = loop_state.run_sync_cycle().await;
-            }
-        });
-    }
-    let router = build_router(state, config.enable_webui, config.webui_dist.as_deref());
+    let router = build_router(
+        state.clone(),
+        config.enable_webui,
+        config.webui_dist.as_deref(),
+    );
     let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
     let bound = listener.local_addr()?;
+    let sync_task = spawn_sync_loop(state);
     tracing::info!("loom daemon listening on http://{}", bound);
-    axum::serve(listener, router).await?;
+    let serve_result = axum::serve(listener, router).await;
+    sync_task.abort();
+    serve_result?;
     Ok(())
+}
+
+pub(super) fn spawn_sync_loop(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let notified = state.sync_cadence_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let interval_secs = {
+                let rt = state.runtime.lock().expect("runtime mutex");
+                rt.sync_interval_secs
+            };
+            if interval_secs == 0 {
+                notified.await;
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {
+                    let still_enabled = {
+                        let rt = state.runtime.lock().expect("runtime mutex");
+                        rt.sync_interval_secs > 0
+                    };
+                    if still_enabled {
+                        let _ = state.run_sync_cycle().await;
+                    }
+                }
+                _ = &mut notified => {}
+            }
+        }
+    })
 }
 
 pub(super) fn resolve_primary_workspace(rt: &DaemonRuntime) -> (String, Option<PathBuf>) {
@@ -3484,5 +3527,202 @@ sources:
 
         srv_win.abort();
         srv_mac.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_interval_settings_validation_persistence_and_dynamic_wakeup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("cadence-node");
+        let cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "cadence-mac".into(),
+            sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            enable_mdns: false,
+        };
+        let state = AppState::open(&cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let initial: Value = client
+            .get(format!("http://{addr}/api/v1/settings"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial["syncIntervalSecs"], 30);
+
+        let updated_300: Value = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 300}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_300["syncIntervalSecs"], 300);
+
+        let updated_30: Value = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 30}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_30["syncIntervalSecs"], 30);
+
+        let invalid_high = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 99999}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_high.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_neg = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": -5}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_neg.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_str = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": "fast"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_str.status(), StatusCode::BAD_REQUEST);
+
+        let after_invalid: Value = client
+            .get(format!("http://{addr}/api/v1/settings"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_invalid["syncIntervalSecs"], 30);
+
+        let updated_300_again: Value = client
+            .put(format!("http://{addr}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 300}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_300_again["syncIntervalSecs"], 300);
+        srv.abort();
+
+        let reloaded_300 = AppState::open(&cfg).unwrap();
+        assert_eq!(reloaded_300.runtime.lock().unwrap().sync_interval_secs, 300);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            axum::serve(listener2, build_router(reloaded_300, false, None))
+                .await
+                .unwrap();
+        });
+
+        let updated_zero: Value = client
+            .put(format!("http://{addr2}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 0}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_zero["syncIntervalSecs"], 0);
+        srv2.abort();
+
+        let reloaded_zero = AppState::open(&cfg).unwrap();
+        assert_eq!(reloaded_zero.runtime.lock().unwrap().sync_interval_secs, 0);
+        let sync_task = spawn_sync_loop(reloaded_zero.clone());
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let srv3 = tokio::spawn(async move {
+            axum::serve(listener3, build_router(reloaded_zero, false, None))
+                .await
+                .unwrap();
+        });
+
+        let agent_dir = tmp.path().join("cadence-agent");
+        std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"cad1\",\"session_id\":\"s-cad\",\"role\":\"user\",\"message\":{\"text\":\"Dynamic cadence wakeup\"}}\n",
+        )
+        .unwrap();
+        let yaml = "version: 1\nkind: Adapter\nid: cadence-cli\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n";
+        let save_res = client
+            .post(format!("http://{addr3}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml,
+                "agentDataDir": agent_dir.to_string_lossy()
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let before_wake: Value = client
+            .get(format!("http://{addr3}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before_wake.as_array().unwrap().len(), 0);
+
+        let wake_resp: Value = client
+            .put(format!("http://{addr3}/api/v1/settings"))
+            .json(&json!({"syncIntervalSecs": 1}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wake_resp["syncIntervalSecs"], 1);
+
+        let mut synced = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let sessions: Value = client
+                .get(format!("http://{addr3}/api/v1/sessions"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if sessions.as_array().is_some_and(|arr| arr.len() == 1) {
+                synced = true;
+                break;
+            }
+        }
+        assert!(synced);
+
+        sync_task.abort();
+        srv3.abort();
     }
 }

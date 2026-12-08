@@ -28,7 +28,8 @@ import {
   ActionButton,
   CopyActionButton,
   InfoTooltip,
-  ModalDialog
+  ModalDialog,
+  SegmentedControl
 } from "./StatusPrimitives";
 
 export type MaterializeModalTab = "single" | "align";
@@ -327,38 +328,19 @@ export function MaterializeAlignModal({
       {session && (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setActiveTab("single")}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                  effectiveTab === "single"
-                    ? "bg-[var(--loom-surface)] text-[var(--loom-text)] shadow-2xs"
-                    : "text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
-                }`}
-              >
-                <span>{t("sessions.materializeTabSingle")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={isStandalone}
-                aria-disabled={isStandalone}
-                onClick={() => {
-                  if (!isStandalone) {
-                    setActiveTab("align");
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-all ${
-                  isStandalone
-                    ? "cursor-not-allowed text-[var(--loom-text-muted)] opacity-45"
-                    : effectiveTab === "align"
-                      ? "cursor-pointer bg-[var(--loom-surface)] text-[var(--loom-text)] shadow-2xs"
-                      : "cursor-pointer text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
-                }`}
-              >
-                <span>{t("sessions.materializeTabAlign")}</span>
-              </button>
-            </div>
+            <SegmentedControl<MaterializeModalTab>
+              size="sm"
+              value={effectiveTab}
+              onChange={(next) => {
+                if (!(next === "align" && isStandalone)) {
+                  setActiveTab(next);
+                }
+              }}
+              options={[
+                { value: "single", label: t("sessions.materializeTabSingle") },
+                { value: "align", label: t("sessions.materializeTabAlign"), disabled: isStandalone }
+              ]}
+            />
             <span className="truncate text-xs text-[var(--loom-text-muted)]">
               {session.agentLabel} · {scopeLabel}
             </span>
@@ -366,75 +348,37 @@ export function MaterializeAlignModal({
 
           {effectiveTab === "single" ? (
             <div className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sessions.formatLabel")}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                    {t("sessions.formatLabel")}
+                  </div>
+                  <SegmentedControl<MaterializeFormat>
+                    size="sm"
+                    fullWidth
+                    value={matFormat}
+                    onChange={handleSelectMatFormat}
+                    options={[
+                      { value: "native_jsonl", label: t("sessions.formatNative") },
+                      { value: "uhl_handoff", label: t("sessions.formatHandoff") }
+                    ]}
+                  />
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => handleSelectMatFormat("native_jsonl")}
-                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                      matFormat === "native_jsonl"
-                        ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-text)]"
-                        : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)]"
-                    }`}
-                  >
-                    <span className="leading-snug">{t("sessions.formatNative")}</span>
-                    {matFormat === "native_jsonl" && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--loom-accent-text)]" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSelectMatFormat("uhl_handoff")}
-                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                      matFormat === "uhl_handoff"
-                        ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-text)]"
-                        : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)]"
-                    }`}
-                  >
-                    <span className="leading-snug">{t("sessions.formatHandoff")}</span>
-                    {matFormat === "uhl_handoff" && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--loom-accent-text)]" />
-                    )}
-                  </button>
-                </div>
-              </div>
 
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sessions.writeModeLabel")}
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => setMatOverwriteMode("new_copy")}
-                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                      matOverwriteMode === "new_copy"
-                        ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-text)]"
-                        : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)]"
-                    }`}
-                  >
-                    <span className="leading-snug">{t("sessions.writeModeNewCopy")}</span>
-                    {matOverwriteMode === "new_copy" && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--loom-accent-text)]" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMatOverwriteMode("overwrite")}
-                    className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors ${
-                      matOverwriteMode === "overwrite"
-                        ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-text)]"
-                        : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface-subtle)]"
-                    }`}
-                  >
-                    <span className="leading-snug">{t("sessions.writeModeOverwrite")}</span>
-                    {matOverwriteMode === "overwrite" && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--loom-accent-text)]" />
-                    )}
-                  </button>
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-[var(--loom-text-muted)]">
+                    {t("sessions.writeModeLabel")}
+                  </div>
+                  <SegmentedControl<MaterializeOverwriteMode>
+                    size="sm"
+                    fullWidth
+                    value={matOverwriteMode}
+                    onChange={setMatOverwriteMode}
+                    options={[
+                      { value: "new_copy", label: t("sessions.writeModeNewCopy") },
+                      { value: "overwrite", label: t("sessions.writeModeOverwrite") }
+                    ]}
+                  />
                 </div>
               </div>
 
@@ -556,7 +500,7 @@ export function MaterializeAlignModal({
                     {t("sessions.materializeWrittenSuffix")}
                   </div>
                   {(matResult.snapshotId || matResult.rewrittenPaths > 0) && (
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--loom-text-muted)]">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
                       {matResult.snapshotId && (
                         <span className="font-mono">{matResult.snapshotId}</span>
                       )}
@@ -598,8 +542,8 @@ export function MaterializeAlignModal({
                     </div>
                   )}
 
-                  <div className="space-y-2.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 p-3.5">
-                    <div className="text-xs font-medium text-[var(--loom-text-secondary)]">
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-[var(--loom-text-muted)]">
                       {t("sessions.alignDevicesSummary", {
                         count: multiDeviceCtx?.devices.length ?? 0
                       })}
@@ -617,12 +561,12 @@ export function MaterializeAlignModal({
                                 <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-[var(--loom-text)]">
                                   <span className="truncate">{device.deviceName}</span>
                                   {isLocal && (
-                                    <span className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+                                    <span className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
                                       {t("sessions.localDeviceBadge")}
                                     </span>
                                   )}
                                 </div>
-                                <div className="truncate font-mono text-[11px] text-[var(--loom-text-muted)]">
+                                <div className="truncate font-mono text-xs text-[var(--loom-text-muted)]">
                                   {device.workspacePath
                                     ? device.workspacePath
                                     : locale === "zh-CN"
@@ -646,7 +590,7 @@ export function MaterializeAlignModal({
                     )}
                   </div>
 
-                  <div className="space-y-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4">
+                  <div className="space-y-2.5 border-t border-[var(--loom-border)] pt-4">
                     <div className="flex items-center gap-2">
                       <Sparkles className="h-4 w-4 shrink-0 text-[var(--loom-accent-text)]" />
                       <span className="text-[13.5px] font-medium text-[var(--loom-text)]">
@@ -690,7 +634,7 @@ export function MaterializeAlignModal({
                     </div>
                   </div>
 
-                  <div className="space-y-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4">
+                  <div className="space-y-2.5 border-t border-[var(--loom-border)] pt-4">
                     <div className="flex items-center gap-2">
                       <GitMerge className="h-4 w-4 shrink-0 text-[var(--loom-text-secondary)]" />
                       <span className="text-[13.5px] font-medium text-[var(--loom-text)]">
@@ -736,7 +680,7 @@ export function MaterializeAlignModal({
                           <Check className="h-3.5 w-3.5 shrink-0" />
                           <span>{t("sessions.alignSuccess")}</span>
                         </span>
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--loom-text-muted)]">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--loom-text-muted)]">
                           <span>
                             {locale === "zh-CN"
                               ? `快照 ${alignResult.snapshotIds.length} 份`
@@ -757,7 +701,7 @@ export function MaterializeAlignModal({
                           {alignResult.writtenPaths.map((writtenPath) => (
                             <div
                               key={writtenPath}
-                              className="break-all rounded-md bg-[var(--loom-surface)]/80 px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--loom-text)]"
+                              className="break-all rounded-md bg-[var(--loom-surface)]/80 px-2.5 py-1.5 font-mono text-xs text-[var(--loom-text)]"
                             >
                               {writtenPath}
                             </div>
@@ -766,7 +710,7 @@ export function MaterializeAlignModal({
                       )}
 
                       {alignResult.summaryMarkdown && (
-                        <pre className="loom-scrollbar max-h-40 overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap text-[var(--loom-text-secondary)]">
+                        <pre className="loom-scrollbar max-h-40 overflow-auto rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--loom-text-secondary)]">
                           {alignResult.summaryMarkdown}
                         </pre>
                       )}

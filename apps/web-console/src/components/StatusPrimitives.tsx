@@ -97,30 +97,43 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
-  size = "md"
+  size = "md",
+  fullWidth = false,
+  className = ""
 }: {
-  options: Array<{ value: T; label: string; count?: number }>;
+  options: Array<{ value: T; label: string; count?: number; disabled?: boolean }>;
   value: T;
   onChange: (next: T) => void;
   size?: "sm" | "md";
+  fullWidth?: boolean;
+  className?: string;
 }) {
   const pad = size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-[13px]";
   return (
-    <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] p-0.5">
+    <div
+      className={`${fullWidth ? "flex w-full" : "inline-flex"} flex-wrap items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] p-0.5 ${className}`}
+    >
       {options.map((opt) => {
         const active = opt.value === value;
         return (
           <button
             key={opt.value}
             type="button"
-            onClick={() => onChange(opt.value)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md font-medium transition-all ${pad} ${
-              active
-                ? "bg-[var(--loom-surface)] text-[var(--loom-text)] shadow-2xs"
-                : "text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
+            disabled={opt.disabled}
+            onClick={() => {
+              if (!opt.disabled) {
+                onChange(opt.value);
+              }
+            }}
+            className={`${fullWidth ? "min-h-[44px] flex-1 justify-center sm:min-h-[32px]" : ""} inline-flex items-center gap-1.5 rounded-md font-medium transition-all ${pad} ${
+              opt.disabled
+                ? "cursor-not-allowed text-[var(--loom-text-muted)] opacity-45"
+                : active
+                  ? "cursor-pointer bg-[var(--loom-surface)] text-[var(--loom-text)] ring-1 ring-[var(--loom-border-strong)] shadow-xs"
+                  : "cursor-pointer text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
             }`}
           >
-            <span>{opt.label}</span>
+            <span className="truncate">{opt.label}</span>
             {opt.count !== undefined && opt.count > 0 && (
               <span className="text-xs text-[var(--loom-text-muted)]">{opt.count}</span>
             )}

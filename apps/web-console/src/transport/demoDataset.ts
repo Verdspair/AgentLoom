@@ -923,6 +923,7 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         closeWindowBehavior: "destroy_webview_keep_tray",
         linuxBrowserFallback: false
       },
+      syncIntervalSecs: 30,
       resources: {
         coreDaemonMiB: 11.4,
         coreDaemonCpuPct: 0.2,

@@ -33,7 +33,7 @@ enum Commands {
         webui_dist: Option<PathBuf>,
         #[arg(long, default_value = "local-device")]
         device_name: String,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = daemon::DEFAULT_SYNC_INTERVAL_SECS)]
         sync_interval_secs: u64,
         #[arg(long)]
         enable_mdns: bool,

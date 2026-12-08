@@ -1127,7 +1127,7 @@ export function SessionsModule() {
       return (
         <span
           title={session.deliveryTargetPath ?? undefined}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-success-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-success)]"
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-success-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-success)]"
         >
           <Check className="h-3 w-3 shrink-0" />
           <span>{t("delivery.statusWrittenNative")}</span>
@@ -1138,7 +1138,7 @@ export function SessionsModule() {
       return (
         <span
           title={session.deliveryTargetPath ?? undefined}
-          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-info)]"
+          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-info)]"
         >
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-info)]" />
           <span>{t("delivery.statusWrittenHandoff")}</span>
@@ -1148,14 +1148,14 @@ export function SessionsModule() {
     if (status === "waiting_mapping") {
       return (
         <span className="inline-flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-warn-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-warn)]">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-warn-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-warn)]">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-warn)]" />
             <span>{t("delivery.statusWaitingMapping")}</span>
           </span>
           <button
             type="button"
             onClick={() => openSourcesSubTab("apps", { expandProjects: true })}
-            className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border border-[var(--loom-warn)]/35 bg-[var(--loom-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-warn)] transition-colors hover:bg-[var(--loom-warn-soft)] sm:min-h-[22px]"
+            className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border border-[var(--loom-warn)]/35 bg-[var(--loom-surface)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-warn)] transition-colors hover:bg-[var(--loom-warn-soft)] sm:min-h-[22px]"
           >
             {t("sessions.bindMissingDirBtn")}
           </button>
@@ -1164,7 +1164,7 @@ export function SessionsModule() {
     }
     if (status === "waiting_ai_review") {
       return (
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-accent-text)]">
           <Sparkles className="h-3 w-3 shrink-0" />
           <span>{t("delivery.statusWaitingAi")}</span>
         </span>
@@ -1172,7 +1172,7 @@ export function SessionsModule() {
     }
     if (status === "queued_running") {
       return (
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-info)]">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--loom-info-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-info)]">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-info)]" />
           <span>{t("delivery.statusQueuedRunning")}</span>
         </span>
@@ -1233,7 +1233,7 @@ export function SessionsModule() {
             <span className="inline-flex items-center gap-1.5">
               <span>{session.deviceName}</span>
               {isLocalDevice && (
-                <span className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--loom-text-secondary)]">
+                <span className="rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
                   {t("sessions.localDeviceBadge")}
                 </span>
               )}
@@ -1508,7 +1508,7 @@ export function SessionsModule() {
           <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
             <span className="truncate">{session.deviceName}</span>
             {isLocal && (
-              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
                 {t("sessions.localDeviceBadge")}
               </span>
             )}
@@ -1517,7 +1517,7 @@ export function SessionsModule() {
             {showBranch && (
               <>
                 <span className="shrink-0">·</span>
-                <span className="truncate font-mono text-[11px]">{session.branch}</span>
+                <span className="truncate font-mono text-xs">{session.branch}</span>
               </>
             )}
           </div>
@@ -1527,7 +1527,7 @@ export function SessionsModule() {
               {session.agentLabel} · {session.deviceName}
             </span>
             {isLocal && (
-              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
                 {t("sessions.localDeviceBadge")}
               </span>
             )}
@@ -1540,7 +1540,7 @@ export function SessionsModule() {
               {session.agentLabel} · {scopeLabel} · {session.deviceName}
             </span>
             {isLocal && (
-              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--loom-text-secondary)]">
+              <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
                 {t("sessions.localDeviceBadge")}
               </span>
             )}
@@ -1648,7 +1648,7 @@ export function SessionsModule() {
                     className="h-8 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] pr-12 pl-8 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:bg-[var(--loom-surface)] focus:outline-none"
                   />
                   {!clientRuntime.isMobileClient && !globalQuery && (
-                    <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-[var(--loom-border)] bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--loom-text-muted)] sm:inline-flex">
+                    <kbd className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border border-[var(--loom-border)] bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)] sm:inline-flex">
                       {shortcutLabel}
                     </kbd>
                   )}
@@ -2023,7 +2023,7 @@ export function SessionsModule() {
                                   {app.label}
                                 </span>
                               </div>
-                              <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--loom-text-muted)]">
+                              <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-xs font-medium tabular-nums text-[var(--loom-text-muted)]">
                                 {app.totalCount}
                               </span>
                             </button>
@@ -2051,7 +2051,7 @@ export function SessionsModule() {
                                             {ws.name}
                                           </span>
                                         </div>
-                                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--loom-text-muted)]">
+                                        <span className="shrink-0 text-xs tabular-nums text-[var(--loom-text-muted)]">
                                           {ws.sessions.length}
                                         </span>
                                       </button>
@@ -2089,7 +2089,7 @@ export function SessionsModule() {
                                             {t("sessions.standaloneGroup")}
                                           </span>
                                         </div>
-                                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--loom-text-muted)]">
+                                        <span className="shrink-0 text-xs tabular-nums text-[var(--loom-text-muted)]">
                                           {app.standaloneSessions.length}
                                         </span>
                                       </button>
@@ -2135,7 +2135,7 @@ export function SessionsModule() {
                                     {group.name}
                                   </span>
                                 </div>
-                                <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--loom-text-muted)]">
+                                <span className="shrink-0 rounded-full bg-[var(--loom-surface)] px-2 py-0.5 text-xs font-medium tabular-nums text-[var(--loom-text-muted)]">
                                   {group.sessions.length}
                                 </span>
                               </button>
@@ -2152,7 +2152,7 @@ export function SessionsModule() {
                         })
                       : timeGroups.map((group) => (
                           <div key={group.key}>
-                            <div className="sticky top-0 z-10 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 py-1.5 text-[11px] font-medium text-[var(--loom-text-muted)] backdrop-blur-xs sm:px-5">
+                            <div className="sticky top-0 z-10 border-b border-[var(--loom-border)] bg-[var(--loom-surface)]/95 px-4 py-1.5 text-xs font-medium text-[var(--loom-text-muted)] backdrop-blur-xs sm:px-5">
                               {group.label}
                             </div>
                             {group.items.map((session) => renderSessionRow(session, "time"))}
@@ -2160,7 +2160,7 @@ export function SessionsModule() {
                         ))}
 
                   {hasAutoCollapsedGroups && (
-                    <div className="px-4 py-3 text-center text-[11.5px] text-[var(--loom-text-muted)] sm:px-5">
+                    <div className="px-4 py-3 text-center text-xs text-[var(--loom-text-muted)] sm:px-5">
                       {t("sessions.collapsedWorkspacesHint")}
                     </div>
                   )}
@@ -2324,7 +2324,7 @@ export function SessionsModule() {
                     >
                       <StatusDot tone={conflict.status === "open" ? "warn" : "success"} />
                       <span>{conflict.workspaceName}</span>
-                      <span className="font-mono text-[11px] text-[var(--loom-text-muted)]">
+                      <span className="font-mono text-xs text-[var(--loom-text-muted)]">
                         {conflict.branch}
                       </span>
                     </button>

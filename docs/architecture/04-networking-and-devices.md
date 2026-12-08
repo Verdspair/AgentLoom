@@ -153,7 +153,7 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
   - `--bind 0.0.0.0:18790`（局域网直接可连）；
   - `--enable-mdns`（同子网 Wi-Fi 下通过 `_agentloom._tcp.local.` 自动发现，携带 `id`/`ver`/`v` TXT 记录并在发现列表里自动过滤本机与 FakeIP）；
   - `--enable-webui`（Release 打包启用 `embed-webui` 特性内嵌 `apps/web-console/dist`，手机/平板/其他电脑浏览器直访 `http://<本机局域网IP>:18790` 零安装可用）；
-  - `--device-name <本机主机名>` 与 `--sync-interval-secs 5`。
+  - `--device-name <本机主机名>` 与 `--sync-interval-secs 30`（支持在「设置 → 常规」动态切换 30 秒 / 5 分钟 / 仅手动）。
 - `loom-net::lan_ip` 自动枚举本机网卡并过滤回环（`127.0.0.0/8`）、链路本地（`169.254.0.0/16`）与 Clash/Mihomo FakeIP（`198.18.0.0/15`），优先输出私有局域网 IPv4 作为可一键复制的真实局域网地址。
 - 用户粘贴 `192.0.2.10:18790` 或 `http://192.0.2.10:18790` 均可自动规范化；单向发起连接即在一次同步周期内完成双向 Push + Pull，跨子网家庭路由同样直接可用。
 

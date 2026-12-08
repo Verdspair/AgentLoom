@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildInitialRouteDraft,
+  buildRouteDraftTarget,
   createAllFlowRule,
   isInvalidFolderName,
+  pickDefaultTargetApp,
   routeMatchesApp,
   routeMatchesStandalone,
   routeMatchesWorkspace,
@@ -229,5 +232,117 @@ describe("DemoLoomEngine simplified zero-admin workflows", () => {
     expect(routeMatchesWorkspace(specificRoute, "dev-b", "demo-ide", "ws-target")).toBe(true);
     expect(routeMatchesWorkspace(specificRoute, "dev-b", "demo-ide", "ws-1")).toBe(false);
     expect(routeMatchesStandalone(specificRoute, "dev-b", "demo-ide")).toBe(false);
+  });
+
+  it("defaults syncIntervalSecs to 30 and persists updates via updateSettings", () => {
+    const engine = new DemoLoomEngine();
+    expect(engine.getSettings().syncIntervalSecs).toBe(30);
+
+    const powerSave = engine.updateSettings({ syncIntervalSecs: 300 });
+    expect(powerSave.syncIntervalSecs).toBe(300);
+
+    const manual = engine.updateSettings({ syncIntervalSecs: 0 });
+    expect(manual.syncIntervalSecs).toBe(0);
+    expect(engine.getSettings().syncIntervalSecs).toBe(0);
+  });
+
+  it("initializes route drafts app-first without forcing raw manual IDs when target has 0 apps", () => {
+    const catalogs = [
+      {
+        deviceId: "dev_win",
+        deviceName: "win-box",
+        isLocal: false,
+        online: true,
+        platform: "windows",
+        totalSessions: 2,
+        cachedOffline: false,
+        apps: [
+          {
+            adapterId: "demo-cli",
+            displayName: "Demo CLI",
+            sessionCount: 2,
+            latestUpdatedAt: new Date().toISOString(),
+            workspaces: [],
+            standaloneSessions: []
+          }
+        ]
+      },
+      {
+        deviceId: "dev_mac",
+        deviceName: "mac-local",
+        isLocal: true,
+        online: true,
+        platform: "macos",
+        totalSessions: 0,
+        cachedOffline: false,
+        apps: []
+      },
+      {
+        deviceId: "dev_ios",
+        deviceName: "phone",
+        isLocal: false,
+        online: true,
+        platform: "ios",
+        totalSessions: 0,
+        cachedOffline: false,
+        apps: []
+      }
+    ];
+
+    const emptyTargetDraft = buildInitialRouteDraft(catalogs, "dev_mac", null, {
+      sourceDeviceId: "dev_win",
+      sourceAdapterId: "demo-cli",
+      targetDeviceId: "dev_mac",
+      defaultTargetKind: "adapter"
+    });
+    expect(emptyTargetDraft.targetKind).toBe("adapter");
+    expect(emptyTargetDraft.targetAdapterId).toBe("");
+    expect(emptyTargetDraft.manualTargetAdapter).toBe(false);
+    expect(emptyTargetDraft.customTargetAdapterId).toBe("");
+
+    const mobileDraft = buildInitialRouteDraft(catalogs, "dev_mac", null, {
+      sourceDeviceId: "dev_win",
+      sourceAdapterId: "demo-cli",
+      targetDeviceId: "dev_ios",
+      defaultTargetKind: "adapter"
+    });
+    expect(mobileDraft.targetKind).toBe("library");
+    expect(mobileDraft.direction).toBe("one_way");
+
+    expect(pickDefaultTargetApp(catalogs[0], true, "demo-cli")).toBe("");
+    expect(pickDefaultTargetApp(catalogs[0], false, "other-app")).toBe("demo-cli");
+
+    const editing: SyncRoute = {
+      routeId: "r_preserve",
+      name: null,
+      source: {
+        deviceId: "dev_win",
+        adapterId: "demo-cli",
+        scopeMode: "all",
+        includeWorkspaces: [],
+        includeStandalone: true,
+        includeSessions: []
+      },
+      target: {
+        deviceId: "dev_mac",
+        targetKind: "adapter",
+        targetAdapterId: "demo-cli",
+        workspaceMode: "specific_dir",
+        targetWorkspaceId: "ws_keep_me",
+        targetWorkspacePath: "/Users/alice/app",
+        newWorkspaceName: null
+      },
+      direction: "one_way",
+      writeMode: "new_copy",
+      overwriteStrategy: "baseline_device",
+      baselineDeviceId: null,
+      aiConsolidateMode: "discuss_first",
+      missingWorkspaceAction: "wait_mapping",
+      deleted: false,
+      stamp: { updatedAtMs: 1, revision: 1, updatedBy: "dev_mac", updatedByName: "mac-local" }
+    };
+    const editDraft = buildInitialRouteDraft(catalogs, "dev_mac", editing);
+    const builtTarget = buildRouteDraftTarget(editDraft, "demo-cli", editing);
+    expect(builtTarget.targetWorkspaceId).toBe("ws_keep_me");
   });
 });

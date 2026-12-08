@@ -415,13 +415,13 @@ export function SourcesModule() {
                         </span>
 
                         {zeroSelected ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--loom-warn-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--loom-warn)]">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--loom-warn-soft)] px-2 py-0.5 text-xs font-medium text-[var(--loom-warn)]">
                             <AlertTriangle className="h-3 w-3 shrink-0" />
                             <span>{t("sources.zeroSelectionBadge")}</span>
                           </span>
                         ) : (
                           <span
-                            className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                               isAllScope
                                 ? "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)]"
                                 : "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
@@ -536,6 +536,21 @@ export function SourcesModule() {
         </div>
       </div>
 
+      <SyncRouteModal
+        open={routeModalOpen}
+        editingRoute={editingRoute}
+        preset={routePreset}
+        catalogs={deviceCatalogs}
+        localDeviceId={localDeviceId}
+        onRequestAddLocalApp={() => openWizard({ kind: "add" })}
+        disableEscape={Boolean(wizardInitial)}
+        onClose={() => {
+          setRouteModalOpen(false);
+          setEditingRoute(null);
+          setRoutePreset(null);
+        }}
+      />
+
       {wizardInitial && (
         <AgentSetupWizard
           key={wizardKey}
@@ -545,19 +560,6 @@ export function SourcesModule() {
           onClose={handleCloseWizard}
         />
       )}
-
-      <SyncRouteModal
-        open={routeModalOpen}
-        editingRoute={editingRoute}
-        preset={routePreset}
-        catalogs={deviceCatalogs}
-        localDeviceId={localDeviceId}
-        onClose={() => {
-          setRouteModalOpen(false);
-          setEditingRoute(null);
-          setRoutePreset(null);
-        }}
-      />
     </div>
   );
 }

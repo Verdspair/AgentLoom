@@ -272,7 +272,7 @@ fn ensure_bundled_daemon_started(app: &tauri::AppHandle) {
         "--device-name",
         &host_name,
         "--sync-interval-secs",
-        "5",
+        "30",
     ];
 
     let spawned = app

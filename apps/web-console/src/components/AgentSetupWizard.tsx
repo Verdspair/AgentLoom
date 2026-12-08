@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   ArrowLeft,
-  Bot,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -732,7 +731,7 @@ export function AgentSetupWizard({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/45 p-0 backdrop-blur-[2px] sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -777,25 +776,13 @@ export function AgentSetupWizard({
           </div>
 
           {step === "pick_method" && (
-            <div className="-mx-1 flex items-center gap-1 overflow-x-auto px-1 pb-0.5">
-              {methodTabs.map((tab) => {
-                const active = activeMethodTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setMethodTab(tab.id)}
-                    className={`min-h-[44px] shrink-0 cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors sm:min-h-[34px] ${
-                      active
-                        ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                        : "border-transparent bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)] hover:text-[var(--loom-text)]"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              size="sm"
+              fullWidth
+              value={activeMethodTab}
+              onChange={setMethodTab}
+              options={methodTabs.map((tab) => ({ value: tab.id, label: tab.label }))}
+            />
           )}
         </div>
 
@@ -822,13 +809,10 @@ export function AgentSetupWizard({
                       : t("sources.findLocalApps")}
                   </span>
                 </ActionButton>
+                <InfoTooltip text={t("sources.findLocalAppsTip")} />
               </div>
 
-              {discoveredApps === null ? (
-                <p className="text-xs leading-relaxed text-[var(--loom-text-muted)]">
-                  {t("sources.findLocalAppsTip")}
-                </p>
-              ) : discoveredApps.length === 0 ? (
+              {discoveredApps === null ? null : discoveredApps.length === 0 ? (
                 <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3.5 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
                   {t("sources.noLocalAppsFound")}
                 </div>
@@ -865,7 +849,7 @@ export function AgentSetupWizard({
                                   <div className="truncate text-[13.5px] font-semibold text-[var(--loom-text)]">
                                     {app.displayName}
                                   </div>
-                                  <div className="truncate font-mono text-[11px] text-[var(--loom-text-muted)]">
+                                  <div className="truncate font-mono text-xs text-[var(--loom-text-muted)]">
                                     {app.dataDir}
                                   </div>
                                 </div>
@@ -900,7 +884,7 @@ export function AgentSetupWizard({
                               {app.sampleWorkspaces.map((wsName) => (
                                 <span
                                   key={wsName}
-                                  className="max-w-full truncate rounded-md bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-[11px] text-[var(--loom-text-muted)]"
+                                  className="max-w-full truncate rounded-md bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-xs text-[var(--loom-text-muted)]"
                                 >
                                   {wsName}
                                 </span>
@@ -917,10 +901,11 @@ export function AgentSetupWizard({
           )}
 
           {step === "pick_method" && activeMethodTab === "reuse" && (
-            <div className="space-y-3">
-              <p className="text-xs leading-relaxed text-[var(--loom-text-muted)]">
-                {t("sources.sharedTip")}
-              </p>
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+                <span>{t("sync.wizardTabReuse", { count: sharedTemplates.length })}</span>
+                <InfoTooltip text={t("sources.sharedTip")} />
+              </div>
               <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
                 {sharedTemplates.map((tpl) => (
                   <div
@@ -954,11 +939,6 @@ export function AgentSetupWizard({
 
           {step === "pick_method" && activeMethodTab === "ai" && (
             <div className="space-y-4">
-              <div className="flex items-start gap-2.5 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
-                <Bot className="mt-0.5 h-4 w-4 shrink-0 text-[var(--loom-text-muted)]" />
-                <span>{t("sources.aiAssistTip")}</span>
-              </div>
-
               <div className="flex flex-wrap items-center gap-2">
                 <CopyActionButton
                   variant="primary"
@@ -978,6 +958,7 @@ export function AgentSetupWizard({
                     {showPromptPreview ? t("sources.aiAssistHide") : t("sources.aiAssistPreview")}
                   </span>
                 </ActionButton>
+                <InfoTooltip text={t("sources.aiAssistTip")} />
               </div>
 
               {showPromptPreview && (
@@ -1099,7 +1080,7 @@ export function AgentSetupWizard({
                   />
                 </label>
                 <div className="min-w-0 sm:max-w-xs sm:text-right">
-                  <div className="text-[11px] font-medium text-[var(--loom-text-muted)]">
+                  <div className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sources.dataDirLabel")}
                   </div>
                   <div
@@ -1111,47 +1092,27 @@ export function AgentSetupWizard({
                 </div>
               </div>
 
-              <div className="space-y-2.5">
-                <div className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sources.syncPolicyLabel")}
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+                  <span>{t("sources.syncPolicyLabel")}</span>
+                  <InfoTooltip
+                    text={
+                      wizardFlowRule.mode === "all"
+                        ? t("sources.syncPolicyAllTip")
+                        : t("sources.syncPolicySelectedTip")
+                    }
+                  />
                 </div>
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  {(
-                    [
-                      {
-                        mode: "all" as const,
-                        label: t("sources.syncPolicyAll"),
-                        tip: t("sources.syncPolicyAllTip")
-                      },
-                      {
-                        mode: "selected" as const,
-                        label: t("sources.syncPolicySelected"),
-                        tip: t("sources.syncPolicySelectedTip")
-                      }
-                    ]
-                  ).map((opt) => (
-                    <label
-                      key={opt.mode}
-                      className={`flex min-h-[44px] cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                        wizardFlowRule.mode === opt.mode
-                          ? "border-[var(--loom-accent)] bg-[var(--loom-selection)]"
-                          : "border-[var(--loom-border)] bg-[var(--loom-surface)] hover:bg-[var(--loom-surface-hover)]"
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="adapter-sync-policy"
-                        checked={wizardFlowRule.mode === opt.mode}
-                        onChange={() => handleSelectPolicy(opt.mode)}
-                        className="accent-[var(--loom-accent)]"
-                      />
-                      <span className="min-w-0 flex-1 text-[13px] font-medium text-[var(--loom-text)]">
-                        {opt.label}
-                      </span>
-                      <InfoTooltip text={opt.tip} />
-                    </label>
-                  ))}
-                </div>
+                <SegmentedControl<"all" | "selected">
+                  size="sm"
+                  fullWidth
+                  value={wizardFlowRule.mode}
+                  onChange={handleSelectPolicy}
+                  options={[
+                    { value: "all", label: t("sources.syncPolicyAll") },
+                    { value: "selected", label: t("sources.syncPolicySelected") }
+                  ]}
+                />
               </div>
 
               <div className="space-y-2.5">
@@ -1181,13 +1142,10 @@ export function AgentSetupWizard({
               </div>
 
               {scopePreview.deniedCategories.length > 0 && (
-                <div className="flex items-center gap-2 rounded-lg bg-[var(--loom-surface-subtle)]/60 px-3 py-2 text-xs text-[var(--loom-text-muted)]">
-                  <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--loom-success)]" />
-                  <span>
-                    {locale === "en"
-                      ? "Login credentials, tokens, cookies, and active SQLite lock files were automatically excluded."
-                      : "已自动跳过登录凭据、Token、Cookie 与活跃的 SQLite 锁文件，不会离开本机。"}
-                  </span>
+                <div className="inline-flex items-center gap-1.5 text-xs text-[var(--loom-text-muted)]">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--loom-success)]" />
+                  <span>{t("sources.privacyExcludedBadge")}</span>
+                  <InfoTooltip text={t("sources.privacyExcludedTip")} />
                 </div>
               )}
             </div>

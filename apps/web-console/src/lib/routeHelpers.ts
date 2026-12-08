@@ -1,12 +1,21 @@
 import type { MessageKey } from "./i18n";
 import type {
   AdapterSyncScope,
+  AiConsolidateMode,
+  CatalogSummaryApp,
+  DeliveryMode,
   DeviceAppCatalog,
   DirectedFlowRule,
+  MissingWorkspaceAction,
+  OverwriteStrategy,
   PeerSummary,
+  RouteDirection,
+  RouteScopeMode,
+  RouteTargetKind,
   SyncDirection,
   SyncRoute,
-  SyncRouteUpsert
+  SyncRouteUpsert,
+  WorkspaceTargetMode
 } from "../types/loom";
 
 type TranslateFn = (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -538,3 +547,354 @@ export function findRouteUnmappedWorkspaceId(
   return null;
 }
 
+
+export interface SyncRoutePreset {
+  sourceDeviceId?: string;
+  sourceAdapterId?: string;
+  sourceWorkspaceId?: string;
+  sourceStandalone?: boolean;
+  targetDeviceId?: string;
+  defaultTargetKind?: RouteTargetKind;
+}
+
+export interface RouteDraft {
+  sourceDeviceId: string;
+  sourceAdapterId: string;
+  manualSourceAdapter: boolean;
+  customSourceAdapterId: string;
+  scopeMode: RouteScopeMode;
+  scopeRule: DirectedFlowRule;
+  targetDeviceId: string;
+  targetKind: RouteTargetKind;
+  targetAdapterId: string;
+  manualTargetAdapter: boolean;
+  customTargetAdapterId: string;
+  workspaceMode: WorkspaceTargetMode;
+  targetWorkspacePath: string;
+  newWorkspaceName: string;
+  direction: RouteDirection;
+  writeMode: DeliveryMode;
+  overwriteStrategy: OverwriteStrategy;
+  baselineDeviceId: string;
+  aiConsolidateMode: AiConsolidateMode;
+  missingWorkspaceAction: MissingWorkspaceAction;
+}
+
+export function serializeRoutePreset(p?: SyncRoutePreset | null): string {
+  return p
+    ? `${p.sourceDeviceId ?? ""}|${p.sourceAdapterId ?? ""}|${p.sourceWorkspaceId ?? ""}|${p.sourceStandalone ? 1 : 0}|${p.targetDeviceId ?? ""}|${p.defaultTargetKind ?? ""}`
+    : "";
+}
+
+export function pickDefaultTargetApp(
+  targetCat: DeviceAppCatalog | undefined,
+  sameDevice: boolean,
+  sourceAdapter: string
+): string {
+  const apps = targetCat?.apps ?? [];
+  if (apps.length === 0) {
+    return "";
+  }
+  if (sameDevice) {
+    return apps.find((a) => a.adapterId !== sourceAdapter)?.adapterId ?? "";
+  }
+  return apps.find((a) => a.adapterId === sourceAdapter)?.adapterId ?? apps[0]?.adapterId ?? "";
+}
+
+export function buildInitialRouteDraft(
+  catalogs: DeviceAppCatalog[],
+  localDeviceId: string,
+  editingRoute: SyncRoute | null,
+  preset?: SyncRoutePreset | null
+): RouteDraft {
+  const defaultLocal =
+    catalogs.find((c) => c.deviceId === localDeviceId) ?? catalogs.find((c) => c.isLocal) ?? catalogs[0];
+  const defaultRemote = catalogs.find((c) => c.deviceId !== defaultLocal?.deviceId) ?? defaultLocal;
+
+  if (editingRoute) {
+    const srcDev = editingRoute.source.deviceId;
+    const srcCat = catalogs.find((c) => c.deviceId === srcDev);
+    const srcKnown = Boolean(srcCat?.apps.some((a) => a.adapterId === editingRoute.source.adapterId));
+    const tgtDev = editingRoute.target.deviceId;
+    const tgtCat = catalogs.find((c) => c.deviceId === tgtDev);
+    const tgtMobile = isMobilePlatform(tgtCat?.platform);
+    const resolvedKind: RouteTargetKind = tgtMobile ? "library" : editingRoute.target.targetKind;
+    const tgtAdapter = editingRoute.target.targetAdapterId ?? "";
+    const tgtKnown = Boolean(tgtAdapter && tgtCat?.apps.some((a) => a.adapterId === tgtAdapter));
+    const disallowBidir = srcDev === tgtDev || tgtMobile || resolvedKind === "library";
+
+    return {
+      sourceDeviceId: srcDev,
+      sourceAdapterId: srcKnown ? editingRoute.source.adapterId : "",
+      manualSourceAdapter: !srcKnown && Boolean(editingRoute.source.adapterId),
+      customSourceAdapterId: srcKnown ? "" : editingRoute.source.adapterId,
+      scopeMode: editingRoute.source.scopeMode,
+      scopeRule:
+        editingRoute.source.scopeMode === "selected"
+          ? {
+              enabled: true,
+              mode: "selected",
+              includeAdapters: [],
+              includeWorkspaces: editingRoute.source.includeWorkspaces.map((id) =>
+                withPrefix(editingRoute.source.adapterId, id)
+              ),
+              includeStandaloneAdapters: editingRoute.source.includeStandalone
+                ? [editingRoute.source.adapterId]
+                : [],
+              includeSessions: editingRoute.source.includeSessions.map((id) =>
+                withPrefix(editingRoute.source.adapterId, id)
+              )
+            }
+          : createAllFlowRule(),
+      targetDeviceId: tgtDev,
+      targetKind: resolvedKind,
+      targetAdapterId: tgtKnown
+        ? tgtAdapter
+        : tgtAdapter
+          ? ""
+          : pickDefaultTargetApp(tgtCat, srcDev === tgtDev, editingRoute.source.adapterId),
+      manualTargetAdapter: Boolean(tgtAdapter && !tgtKnown),
+      customTargetAdapterId: tgtAdapter && !tgtKnown ? tgtAdapter : "",
+      workspaceMode: editingRoute.target.workspaceMode,
+      targetWorkspacePath: editingRoute.target.targetWorkspacePath ?? "",
+      newWorkspaceName: editingRoute.target.newWorkspaceName ?? "",
+      direction:
+        disallowBidir && editingRoute.direction === "bidirectional"
+          ? "one_way"
+          : editingRoute.direction,
+      writeMode:
+        resolvedKind === "library"
+          ? "library_only"
+          : editingRoute.writeMode === "library_only"
+            ? "new_copy"
+            : editingRoute.writeMode,
+      overwriteStrategy: editingRoute.overwriteStrategy,
+      baselineDeviceId: editingRoute.baselineDeviceId ?? srcDev,
+      aiConsolidateMode: editingRoute.aiConsolidateMode,
+      missingWorkspaceAction: editingRoute.missingWorkspaceAction
+    };
+  }
+
+  const srcDev = preset?.sourceDeviceId || defaultLocal?.deviceId || "";
+  const srcCat = catalogs.find((c) => c.deviceId === srcDev) ?? defaultLocal;
+  const initSrcAdapter = preset?.sourceAdapterId || srcCat?.apps[0]?.adapterId || "";
+  const srcKnown = Boolean(initSrcAdapter && srcCat?.apps.some((a) => a.adapterId === initSrcAdapter));
+  const hasPresetScope = Boolean((preset?.sourceWorkspaceId || preset?.sourceStandalone) && initSrcAdapter);
+  const tgtDev =
+    preset?.targetDeviceId ||
+    (srcDev === defaultLocal?.deviceId ? defaultRemote?.deviceId : defaultLocal?.deviceId) ||
+    srcDev;
+  const tgtCat = catalogs.find((c) => c.deviceId === tgtDev);
+  const tgtMobile = isMobilePlatform(tgtCat?.platform);
+  const initTargetKind: RouteTargetKind =
+    !tgtMobile && preset?.defaultTargetKind === "adapter" ? "adapter" : "library";
+  const sameDevice = Boolean(srcDev) && srcDev === tgtDev;
+
+  return {
+    sourceDeviceId: srcDev,
+    sourceAdapterId: srcKnown ? initSrcAdapter : "",
+    manualSourceAdapter: Boolean(initSrcAdapter && !srcKnown),
+    customSourceAdapterId: srcKnown ? "" : initSrcAdapter,
+    scopeMode: hasPresetScope ? "selected" : "all",
+    scopeRule: hasPresetScope
+      ? {
+          enabled: true,
+          mode: "selected",
+          includeAdapters: [],
+          includeWorkspaces: preset?.sourceWorkspaceId
+            ? [withPrefix(initSrcAdapter, preset.sourceWorkspaceId)]
+            : [],
+          includeStandaloneAdapters: preset?.sourceStandalone ? [initSrcAdapter] : [],
+          includeSessions: []
+        }
+      : createAllFlowRule(),
+    targetDeviceId: tgtDev,
+    targetKind: initTargetKind,
+    targetAdapterId: pickDefaultTargetApp(tgtCat, sameDevice, initSrcAdapter),
+    manualTargetAdapter: false,
+    customTargetAdapterId: "",
+    workspaceMode: preset?.sourceStandalone ? "standalone" : "auto_match",
+    targetWorkspacePath: "",
+    newWorkspaceName: "",
+    direction: "one_way",
+    writeMode: initTargetKind === "adapter" ? "new_copy" : "library_only",
+    overwriteStrategy: "baseline_device",
+    baselineDeviceId: srcDev,
+    aiConsolidateMode: "discuss_first",
+    missingWorkspaceAction: "wait_mapping"
+  };
+}
+
+export function resolveRouteDraftScope(
+  scopeMode: RouteScopeMode,
+  scopeRule: DirectedFlowRule,
+  effSourceAdapter: string,
+  sourceApp: CatalogSummaryApp | null
+) {
+  if (scopeMode !== "selected") {
+    return { includeWorkspaces: [] as string[], includeStandalone: true, includeSessions: [] as string[], total: 1 };
+  }
+  if (scopeRule.includeAdapters.includes(effSourceAdapter) && sourceApp) {
+    const wsIds = sourceApp.workspaces.map((ws) => ws.workspaceId);
+    const hasStandalone = sourceApp.standaloneSessions.length > 0;
+    return {
+      includeWorkspaces: wsIds,
+      includeStandalone: hasStandalone,
+      includeSessions: [] as string[],
+      total: wsIds.length + (hasStandalone ? 1 : 0)
+    };
+  }
+  const wsIds = scopeRule.includeWorkspaces.map((id) => stripPrefix(effSourceAdapter, id));
+  const sessIds = scopeRule.includeSessions.map((id) => stripPrefix(effSourceAdapter, id));
+  const incStandalone = scopeRule.includeStandaloneAdapters.includes(effSourceAdapter);
+  return {
+    includeWorkspaces: wsIds,
+    includeStandalone: incStandalone,
+    includeSessions: sessIds,
+    total: wsIds.length + sessIds.length + (incStandalone ? 1 : 0)
+  };
+}
+
+export function buildRouteDraftTarget(
+  draft: RouteDraft,
+  effTargetAdapter: string,
+  editingRoute: SyncRoute | null
+): SyncRoute["target"] {
+  const trimmedPath = draft.targetWorkspacePath.trim();
+  const trimmedNewName = draft.newWorkspaceName.trim();
+  const prevTarget = editingRoute?.target;
+  const prevEffAdapter = prevTarget ? prevTarget.targetAdapterId || editingRoute.source.adapterId : "";
+  const preservedWorkspaceId =
+    draft.targetKind === "adapter" &&
+    prevTarget?.targetKind === "adapter" &&
+    prevTarget.deviceId === draft.targetDeviceId &&
+    prevEffAdapter === effTargetAdapter &&
+    prevTarget.workspaceMode === draft.workspaceMode &&
+    ((draft.workspaceMode === "specific_dir" && (prevTarget.targetWorkspacePath ?? "").trim() === trimmedPath) ||
+      (draft.workspaceMode === "new_dir" &&
+        (prevTarget.targetWorkspacePath ?? "").trim() === trimmedPath &&
+        (prevTarget.newWorkspaceName ?? "").trim() === trimmedNewName))
+      ? (prevTarget.targetWorkspaceId ?? null)
+      : null;
+
+  return {
+    deviceId: draft.targetDeviceId,
+    targetKind: draft.targetKind,
+    targetAdapterId: draft.targetKind === "adapter" ? effTargetAdapter || null : null,
+    workspaceMode: draft.targetKind === "library" ? "auto_match" : draft.workspaceMode,
+    targetWorkspaceId: preservedWorkspaceId,
+    targetWorkspacePath:
+      draft.targetKind === "adapter" &&
+      (draft.workspaceMode === "specific_dir" || draft.workspaceMode === "new_dir")
+        ? trimmedPath || null
+        : null,
+    newWorkspaceName:
+      draft.targetKind === "adapter" && draft.workspaceMode === "new_dir" ? trimmedNewName || null : null
+  };
+}
+
+export function applySourceDeviceChange(
+  draft: RouteDraft,
+  nextDeviceId: string,
+  catalogs: DeviceAppCatalog[]
+): RouteDraft {
+  const nextCat = catalogs.find((c) => c.deviceId === nextDeviceId);
+  return {
+    ...draft,
+    sourceDeviceId: nextDeviceId,
+    sourceAdapterId: nextCat?.apps[0]?.adapterId ?? "",
+    manualSourceAdapter: false,
+    customSourceAdapterId: "",
+    scopeMode: "all",
+    scopeRule: createAllFlowRule(),
+    direction:
+      nextDeviceId === draft.targetDeviceId && draft.direction === "bidirectional"
+        ? "one_way"
+        : draft.direction,
+    baselineDeviceId:
+      draft.baselineDeviceId === draft.sourceDeviceId ? nextDeviceId : draft.baselineDeviceId
+  };
+}
+
+export function applyTargetDeviceChange(
+  draft: RouteDraft,
+  nextDeviceId: string,
+  effSourceAdapter: string,
+  catalogs: DeviceAppCatalog[]
+): RouteDraft {
+  const nextCat = catalogs.find((c) => c.deviceId === nextDeviceId);
+  const mobile = isMobilePlatform(nextCat?.platform);
+  const nextKind: RouteTargetKind = mobile ? "library" : draft.targetKind;
+  const sameDev = nextDeviceId === draft.sourceDeviceId;
+  const disallowBidir = sameDev || mobile || nextKind === "library";
+  return {
+    ...draft,
+    targetDeviceId: nextDeviceId,
+    targetKind: nextKind,
+    writeMode: mobile ? "library_only" : draft.writeMode,
+    direction:
+      disallowBidir && draft.direction === "bidirectional" ? "one_way" : draft.direction,
+    targetAdapterId: pickDefaultTargetApp(nextCat, sameDev, effSourceAdapter),
+    manualTargetAdapter: false,
+    customTargetAdapterId: "",
+    baselineDeviceId:
+      draft.baselineDeviceId !== draft.sourceDeviceId && draft.baselineDeviceId !== nextDeviceId
+        ? draft.sourceDeviceId
+        : draft.baselineDeviceId
+  };
+}
+
+export function applyScopeModeChange(
+  draft: RouteDraft,
+  nextMode: RouteScopeMode,
+  sourceApp: CatalogSummaryApp | null
+): RouteDraft {
+  if (nextMode === "all") {
+    return { ...draft, scopeMode: "all", scopeRule: createAllFlowRule() };
+  }
+  return {
+    ...draft,
+    scopeMode: "selected",
+    scopeRule: {
+      enabled: true,
+      mode: "selected",
+      includeAdapters: [],
+      includeWorkspaces: sourceApp
+        ? sourceApp.workspaces.map((ws) => withPrefix(sourceApp.adapterId, ws.workspaceId))
+        : [],
+      includeStandaloneAdapters:
+        sourceApp && sourceApp.standaloneSessions.length > 0 ? [sourceApp.adapterId] : [],
+      includeSessions: []
+    }
+  };
+}
+
+export function buildRouteUpsertPayload(
+  draft: RouteDraft,
+  draftSource: SyncRoute["source"],
+  draftTarget: SyncRoute["target"],
+  canBidirectional: boolean,
+  editingRoute: SyncRoute | null
+): SyncRouteUpsert {
+  const effectiveWriteMode: DeliveryMode =
+    draft.targetKind === "library"
+      ? "library_only"
+      : draft.writeMode === "library_only"
+        ? "new_copy"
+        : draft.writeMode;
+  return {
+    name: editingRoute?.name ?? null,
+    source: draftSource,
+    target: draftTarget,
+    direction:
+      !canBidirectional && draft.direction === "bidirectional" ? "one_way" : draft.direction,
+    writeMode: effectiveWriteMode,
+    overwriteStrategy: draft.overwriteStrategy,
+    baselineDeviceId:
+      effectiveWriteMode === "overwrite" && draft.overwriteStrategy === "baseline_device"
+        ? draft.baselineDeviceId || draft.sourceDeviceId
+        : null,
+    aiConsolidateMode: draft.aiConsolidateMode,
+    missingWorkspaceAction: draft.missingWorkspaceAction
+  };
+}

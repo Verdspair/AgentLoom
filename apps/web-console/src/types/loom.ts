@@ -939,6 +939,7 @@ export interface SettingsResponse {
     closeWindowBehavior: "destroy_webview_keep_tray" | "minimize_to_tray";
     linuxBrowserFallback: boolean;
   };
+  syncIntervalSecs?: number;
   resources: ResourceBreakdown;
 }
 

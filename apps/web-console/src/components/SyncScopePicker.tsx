@@ -583,7 +583,7 @@ export function SyncScopePicker({
               <button
                 type="button"
                 onClick={() => setFilterMode("all")}
-                className={`cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`cursor-pointer rounded px-2 py-0.5 text-xs font-medium transition-colors ${
                   filterMode === "all"
                     ? "bg-[var(--loom-selection)] text-[var(--loom-text)]"
                     : "text-[var(--loom-text-muted)] hover:text-[var(--loom-text)]"
@@ -594,7 +594,7 @@ export function SyncScopePicker({
               <button
                 type="button"
                 onClick={() => setFilterMode("selected")}
-                className={`cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`cursor-pointer rounded px-2 py-0.5 text-xs font-medium transition-colors ${
                   filterMode === "selected"
                     ? "bg-[var(--loom-selection)] text-[var(--loom-text)]"
                     : "text-[var(--loom-text-muted)] hover:text-[var(--loom-text)]"
@@ -608,14 +608,14 @@ export function SyncScopePicker({
           <button
             type="button"
             onClick={handleSelectAll}
-            className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface)] hover:text-[var(--loom-text)]"
+            className="cursor-pointer rounded px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)] hover:bg-[var(--loom-surface)] hover:text-[var(--loom-text)]"
           >
             {t("picker.selectAll")}
           </button>
           <button
             type="button"
             onClick={handleClearAll}
-            className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface)] hover:text-[var(--loom-text)]"
+            className="cursor-pointer rounded px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-muted)] hover:bg-[var(--loom-surface)] hover:text-[var(--loom-text)]"
           >
             {t("picker.clearAll")}
           </button>
@@ -680,7 +680,7 @@ export function SyncScopePicker({
                         </span>
                       </button>
                     </div>
-                    <span className="shrink-0 rounded-md bg-[var(--loom-surface)] px-2 py-0.5 text-[11px] text-[var(--loom-text-muted)]">
+                    <span className="shrink-0 rounded-md bg-[var(--loom-surface)] px-2 py-0.5 text-xs text-[var(--loom-text-muted)]">
                       {t("picker.appSelectedRatio", {
                         selected: appState.selectedSessions,
                         total: fullApp.sessionCount
@@ -774,7 +774,7 @@ export function SyncScopePicker({
                                         {sess.title}
                                       </span>
                                     </span>
-                                    <span className="shrink-0 text-[11px] text-[var(--loom-text-muted)]">
+                                    <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
                                       {formatRelativeIso(sess.updatedAt, locale)}
                                     </span>
                                   </label>
@@ -868,7 +868,7 @@ export function SyncScopePicker({
                                         {sess.title}
                                       </span>
                                     </span>
-                                    <span className="shrink-0 text-[11px] text-[var(--loom-text-muted)]">
+                                    <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
                                       {formatRelativeIso(sess.updatedAt, locale)}
                                     </span>
                                   </label>

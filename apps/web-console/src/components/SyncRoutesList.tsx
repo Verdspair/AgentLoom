@@ -26,7 +26,7 @@ import {
   resolveDeviceName
 } from "../lib/routeHelpers";
 import type { DeviceAppCatalog, PeerSummary, SyncRoute } from "../types/loom";
-import { ActionButton } from "./StatusPrimitives";
+import { ActionButton, InfoTooltip } from "./StatusPrimitives";
 import type { SyncRoutePreset } from "./SyncRouteModal";
 
 export interface SyncRoutesListProps {
@@ -140,11 +140,12 @@ export function SyncRoutesList({
               return (
                 <div
                   key={group.key}
-                  className="space-y-2.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4"
+                  className="flex flex-col gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="inline-flex shrink-0 items-center rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
-                      {t("sync.defaultFlowBadge")}
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-accent-text)]">
+                      <span>{t("sync.defaultFlowBadge")}</span>
+                      <InfoTooltip text={t("sync.defaultFlowDesc")} />
                     </span>
 
                     <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 font-medium text-[var(--loom-text)]">
@@ -163,12 +164,7 @@ export function SyncRoutesList({
                     </span>
                   </div>
 
-                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                    <p className="text-xs leading-relaxed text-[var(--loom-text-muted)]">
-                      {t("sync.defaultFlowDesc")}
-                    </p>
-
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       <ActionButton
                         size="sm"
                         variant="secondary"
@@ -204,7 +200,6 @@ export function SyncRoutesList({
                         <Plus className="h-3.5 w-3.5" />
                         <span>{t("sync.addAnotherTargetBtn")}</span>
                       </ActionButton>
-                    </div>
                   </div>
                 </div>
               );
@@ -306,7 +301,7 @@ export function SyncRoutesList({
 
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                                 paused
                                   ? "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-muted)]"
                                   : "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
@@ -316,7 +311,7 @@ export function SyncRoutesList({
                             </span>
 
                             {missingWsId && (
-                              <span className="inline-flex flex-wrap items-center gap-1.5 rounded-full bg-[var(--loom-warn-soft)] px-2.5 py-0.5 text-[11px] text-[var(--loom-warn)]">
+                              <span className="inline-flex flex-wrap items-center gap-1.5 rounded-full bg-[var(--loom-warn-soft)] px-2.5 py-0.5 text-xs text-[var(--loom-warn)]">
                                 <AlertTriangle className="h-3 w-3 shrink-0" />
                                 <span>{t("sync.routeMissingDirInline")}</span>
                                 <button

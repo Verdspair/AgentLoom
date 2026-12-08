@@ -111,6 +111,24 @@ export function SettingsModule() {
       : `v${health.daemonVersion}`
     : "--";
   const deviceIdDisplay = settings?.inspectContext.deviceId ?? health?.deviceId ?? "--";
+  const syncFrequencyValue: "30" | "300" | "0" =
+    settings?.syncIntervalSecs === 0
+      ? "0"
+      : settings?.syncIntervalSecs !== undefined && settings.syncIntervalSecs >= 180
+        ? "300"
+        : "30";
+
+  const handleSyncFrequencyChange = async (raw: "30" | "300" | "0") => {
+    if (!settings) {
+      return;
+    }
+    try {
+      await updateSettingsMutation.mutateAsync({ syncIntervalSecs: Number(raw) });
+      pushToast({ tone: "success", title: t("settings.savedSuccess") });
+    } catch {
+      pushToast({ tone: "danger", title: t("settings.saveFailed") });
+    }
+  };
 
   const handleAppearancePatch = async (
     patch: Partial<NonNullable<typeof settings>["appearance"]>
@@ -287,6 +305,30 @@ export function SettingsModule() {
               </div>
             </section>
 
+            <section className="space-y-2.5">
+              <h2 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("settings.sectionSync")}
+              </h2>
+              <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                  <span className="inline-flex items-center gap-1.5 text-[13.5px] text-[var(--loom-text)]">
+                    <span>{t("settings.syncFrequency")}</span>
+                    <InfoTooltip text={t("settings.syncFrequencyTip")} />
+                  </span>
+                  <SegmentedControl<"30" | "300" | "0">
+                    size="sm"
+                    value={syncFrequencyValue}
+                    onChange={(next) => void handleSyncFrequencyChange(next)}
+                    options={[
+                      { value: "30", label: t("settings.syncFreqStandard") },
+                      { value: "300", label: t("settings.syncFreqPowerSave") },
+                      { value: "0", label: t("settings.syncFreqManual") }
+                    ]}
+                  />
+                </div>
+              </div>
+            </section>
+
             {showDesktopSection && settings && (
               <section className="space-y-2.5">
                 <h2 className="text-xs font-medium text-[var(--loom-text-muted)]">
@@ -455,7 +497,7 @@ export function SettingsModule() {
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>{t("settings.pruneSnapshots")}</span>
                   </ActionButton>
-                  <InfoTooltip text={t("settings.pruneSnapshotsTip")} />
+                  <InfoTooltip text={t("settings.pruneSnapshotsTip")} align="right" />
                 </div>
               </div>
 

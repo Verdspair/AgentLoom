@@ -266,7 +266,7 @@ export function ProjectsDisclosureSection({
                           {ws.repoFingerprint && (
                             <span
                               title={ws.repoFingerprint}
-                              className="max-w-[180px] truncate rounded-md bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--loom-text-muted)]"
+                              className="max-w-[180px] truncate rounded-md bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
                             >
                               {ws.repoFingerprint}
                             </span>
@@ -354,7 +354,7 @@ export function ProjectsDisclosureSection({
                             {ws.repoFingerprint && (
                               <span
                                 title={ws.repoFingerprint}
-                                className="max-w-[160px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--loom-text-muted)]"
+                                className="max-w-[160px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
                               >
                                 {ws.repoFingerprint}
                               </span>
