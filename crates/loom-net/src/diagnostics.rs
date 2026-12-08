@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::lan_ip::is_cgnat_overlay_v4;
+use crate::lan_ip::{detect_physical_lan_interfaces, is_cgnat_overlay_v4};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,15 +117,29 @@ pub fn diagnose_peer(target_url_or_addr: &str) -> DiagnosticReport {
                     });
                 }
                 Err(err) => {
+                    let cross_subnet = match addr.ip() {
+                        IpAddr::V4(v4) if v4.is_private() => {
+                            let local_ifaces = detect_physical_lan_interfaces();
+                            !local_ifaces.is_empty()
+                                && local_ifaces.iter().all(|iface| {
+                                    let a = iface.ip.octets();
+                                    let b = v4.octets();
+                                    a[0] != b[0] || a[1] != b[1] || a[2] != b[2]
+                                })
+                        }
+                        _ => false,
+                    };
+                    let suggestion = if cross_subnet {
+                        "Target is in a different private subnet (common with a secondary router NAT). Initiate the connection FROM the other device to this device's Local Address (one-way connection carries full bidirectional sync), or set the secondary router to AP/Bridge mode."
+                    } else {
+                        "Check that AgentLoom is running and firewall allows TCP 18790 on LAN. On public/campus Wi-Fi with AP client isolation, use a personal hotspot or Tailscale/ZeroTier overlay address."
+                    };
                     steps.push(DiagnosticStep {
                         step: 2,
                         layer_name: "TCP Reachability".into(),
                         status: "blocked".into(),
                         detail: format!("Failed to reach {addr}: {err}"),
-                        suggestion: Some(
-                            "Check that AgentLoom is running and firewall allows TCP 18790 on LAN. On public/campus Wi-Fi with AP client isolation, use a personal hotspot or Tailscale/ZeroTier overlay address."
-                                .into(),
-                        ),
+                        suggestion: Some(suggestion.into()),
                     });
                 }
             }

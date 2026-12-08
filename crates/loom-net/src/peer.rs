@@ -338,6 +338,28 @@ impl PeerClient {
         }
         Ok(Some(resp.json::<serde_json::Value>().await?))
     }
+
+    pub async fn push_catalog_summary_json(
+        &self,
+        base_url: &str,
+        summary: &serde_json::Value,
+    ) -> Result<bool> {
+        let url = format!("{}/api/v1/peer/catalog-summary", normalize_url(base_url)?);
+        let resp = self
+            .with_compat_headers(self.http.post(&url).json(summary))
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            return Err(NetError::Unreachable(format!(
+                "{url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(true)
+    }
 }
 
 pub fn normalize_url(raw: &str) -> Result<String> {

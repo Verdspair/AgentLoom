@@ -11,7 +11,7 @@ use loom_adapter::parse_adapter_yaml;
 use loom_core::pipeline::{SyncBundle, SyncPipeline};
 use loom_core::uhl::format_utc_millis;
 use loom_net::diagnostics::diagnose_peer;
-use loom_net::discovery::discover_lan_peers_comprehensive;
+use loom_net::discovery::{DiscoveredPeer, discover_lan_peers_comprehensive};
 use loom_net::lan_ip::resolve_advertised_urls;
 use loom_net::peer::{
     CompatibilityLevel, LocalPeerIdentity, MAX_COMPATIBLE_PROTOCOL, MIN_COMPATIBLE_PROTOCOL,
@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::{AppState, InboundPeerSeen, measure_resources};
 use crate::state_io::write_json_atomic;
 
-const INBOUND_PEER_TTL_SECS: i64 = 180;
+pub(super) const INBOUND_PEER_TTL_SECS: i64 = 180;
 
 fn header_str(headers: &HeaderMap, key: &str) -> Option<String> {
     headers
@@ -325,6 +325,35 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
         .map(|p| {
             seen_ids.insert(p.id.clone());
             let st = rt.peer_stats.get(&p.id);
+            let live_inbound = rt
+                .inbound_peers
+                .get(&p.id)
+                .filter(|inb| (now - inb.last_seen_at).num_seconds() <= INBOUND_PEER_TTL_SECS);
+            let outbound_online = st.map(|s| s.online).unwrap_or(false);
+            let online = outbound_online || live_inbound.is_some();
+            let last_error = if online {
+                None
+            } else {
+                st.and_then(|s| s.last_error.clone())
+            };
+            let compat_detail = if outbound_online {
+                st.and_then(|s| s.compatibility_detail.clone())
+            } else if live_inbound.is_some() {
+                Some("Connected via inbound LAN sync".to_string())
+            } else {
+                st.and_then(|s| s.compatibility_detail.clone())
+            };
+            let compat_level = if outbound_online {
+                st.and_then(|s| s.compatibility)
+            } else if let Some(inb) = live_inbound {
+                if inb.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+                    Some(CompatibilityLevel::ExactMatch)
+                } else {
+                    Some(CompatibilityLevel::Compatible)
+                }
+            } else {
+                st.and_then(|s| s.compatibility)
+            };
             let policy = rt
                 .engine
                 .mesh_policies()
@@ -335,15 +364,21 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 "name": p.name,
                 "baseUrl": p.base_url,
                 "platform": p.platform,
-                "online": st.map(|s| s.online).unwrap_or(false),
+                "online": online,
                 "latencyMs": st.and_then(|s| s.latency_ms),
-                "pulledBundles": st.map(|s| s.pulled_bundles).unwrap_or(0),
-                "pushedBundles": st.map(|s| s.pushed_bundles).unwrap_or(0),
-                "lastError": st.and_then(|s| s.last_error.clone()),
-                "remoteVersion": st.and_then(|s| s.remote_version.clone()),
-                "protocolVersion": st.and_then(|s| s.protocol_version),
-                "compatibility": st.and_then(|s| s.compatibility),
-                "compatibilityDetail": st.and_then(|s| s.compatibility_detail.clone()),
+                "pulledBundles": st.map(|s| s.pulled_bundles).unwrap_or(0)
+                    + live_inbound.map(|i| i.received_bundles).unwrap_or(0),
+                "pushedBundles": st.map(|s| s.pushed_bundles).unwrap_or(0)
+                    + live_inbound.map(|i| i.served_bundles).unwrap_or(0),
+                "lastError": last_error,
+                "remoteVersion": st
+                    .and_then(|s| s.remote_version.clone())
+                    .or_else(|| live_inbound.and_then(|i| i.version.clone())),
+                "protocolVersion": st
+                    .and_then(|s| s.protocol_version)
+                    .or_else(|| live_inbound.and_then(|i| i.protocol_version)),
+                "compatibility": compat_level,
+                "compatibilityDetail": compat_detail,
                 "addedAt": format_utc_millis(p.added_at),
                 "policy": policy
             })
@@ -468,20 +503,56 @@ pub(super) async fn post_add_peer(
                 incompat_err,
             )
         }
-        None => (
-            format!("peer-{}", &Uuid::new_v4().to_string()[..8]),
-            body.name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| normalized.clone()),
-            body.platform.unwrap_or_else(|| "unknown".into()),
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            probe_err,
-        ),
+        None => {
+            let matched_inbound = {
+                let rt = state.runtime.lock().expect("runtime mutex");
+                let now = Utc::now();
+                rt.inbound_peers
+                    .values()
+                    .find(|inb| {
+                        (now - inb.last_seen_at).num_seconds() <= INBOUND_PEER_TTL_SECS
+                            && normalize_url(&inb.listen_url).ok().as_deref()
+                                == Some(normalized.as_str())
+                    })
+                    .cloned()
+            };
+            if let Some(inb) = matched_inbound {
+                let compat = if inb.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+                    CompatibilityLevel::ExactMatch
+                } else {
+                    CompatibilityLevel::Compatible
+                };
+                (
+                    inb.device_id,
+                    body.name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(inb.device_name),
+                    inb.platform,
+                    true,
+                    None,
+                    inb.version,
+                    inb.protocol_version,
+                    Some(compat),
+                    Some("Connected via inbound LAN sync".to_string()),
+                    None,
+                )
+            } else {
+                (
+                    format!("peer-{}", &Uuid::new_v4().to_string()[..8]),
+                    body.name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| normalized.clone()),
+                    body.platform.unwrap_or_else(|| "unknown".into()),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    probe_err,
+                )
+            }
+        }
     };
     let cfg = PeerConfig {
         id: peer_id.clone(),
@@ -536,13 +607,48 @@ pub(super) async fn post_discover_peers(State(state): State<AppState>) -> Json<V
         (rt.profile.device_id.clone(), rt.bind_addr.port(), all_urls)
     };
     let target_port = if port == 0 { 18790 } else { port };
-    let found = discover_lan_peers_comprehensive(
+    let mut found = discover_lan_peers_comprehensive(
         target_port,
         &local_id,
         &local_urls,
         Duration::from_millis(1600),
     )
     .await;
+    let seen_ids: BTreeSet<String> = found.iter().filter_map(|d| d.device_id.clone()).collect();
+    let seen_urls: BTreeSet<String> = found.iter().map(|d| d.base_url.clone()).collect();
+    {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        let now = Utc::now();
+        for inb in rt.inbound_peers.values() {
+            if (now - inb.last_seen_at).num_seconds() > INBOUND_PEER_TTL_SECS {
+                continue;
+            }
+            if seen_ids.contains(&inb.device_id) || seen_urls.contains(&inb.listen_url) {
+                continue;
+            }
+            let host_port = inb
+                .listen_url
+                .strip_prefix("http://")
+                .or_else(|| inb.listen_url.strip_prefix("https://"))
+                .unwrap_or(&inb.listen_url);
+            let mut parts = host_port.split(':');
+            let host = parts.next().unwrap_or(host_port).to_string();
+            let port_num = parts
+                .next()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(18790);
+            found.push(DiscoveredPeer {
+                instance_name: inb.device_name.clone(),
+                host,
+                port: port_num,
+                base_url: inb.listen_url.clone(),
+                device_id: Some(inb.device_id.clone()),
+                version: inb.version.clone(),
+                platform: Some(inb.platform.clone()),
+                discovery_source: Some("inbound".to_string()),
+            });
+        }
+    }
     Json(json!({"discovered": found}))
 }
 
@@ -569,7 +675,11 @@ pub(super) async fn get_network(State(state): State<AppState>) -> Json<Value> {
     for peer in &rt.peers {
         seen_ids.insert(peer.id.clone());
         let st = rt.peer_stats.get(&peer.id);
-        let online = st.map(|s| s.online).unwrap_or(false);
+        let inbound_live = rt
+            .inbound_peers
+            .get(&peer.id)
+            .is_some_and(|inb| (now - inb.last_seen_at).num_seconds() <= INBOUND_PEER_TTL_SECS);
+        let online = st.map(|s| s.online).unwrap_or(false) || inbound_live;
         let latency = st.and_then(|s| s.latency_ms);
         devices.push(json!({
             "deviceId": peer.id,
@@ -655,13 +765,51 @@ pub(super) async fn post_network_diagnose(
     Json(body): Json<DiagnosePayload>,
 ) -> Json<Value> {
     let report = diagnose_peer(&body.target);
+    let normalized_target = normalize_url(&body.target).ok();
+    let target_host = body
+        .target
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| body.target.trim().strip_prefix("https://"))
+        .unwrap_or(body.target.trim())
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
     {
         let mut rt = state.runtime.lock().expect("runtime mutex");
-        rt.last_diagnostic_target = body.target;
-        rt.last_diagnostic_steps = report
+        let now = Utc::now();
+        let matched_inbound = rt
+            .inbound_peers
+            .values()
+            .find(|inb| {
+                if (now - inb.last_seen_at).num_seconds() > INBOUND_PEER_TTL_SECS {
+                    return false;
+                }
+                let url_match = normalized_target.as_deref().is_some_and(|norm| {
+                    normalize_url(&inb.listen_url).ok().as_deref() == Some(norm)
+                });
+                let host_match = !target_host.is_empty() && inb.listen_url.contains(&target_host);
+                url_match || host_match
+            })
+            .cloned();
+
+        let outbound_blocked = report.steps.iter().any(|s| s.status == "blocked");
+        let mut steps_json: Vec<Value> = report
             .steps
             .into_iter()
-            .map(|s| {
+            .map(|mut s| {
+                if matched_inbound.is_some()
+                    && s.layer_name == "TCP Reachability"
+                    && s.status == "blocked"
+                {
+                    s.status = "ok".into();
+                    s.detail = format!("Outbound TCP blocked by peer NAT ({})", body.target.trim());
+                    s.suggestion = None;
+                }
                 json!({
                     "step": s.step,
                     "layerName": s.layer_name,
@@ -672,6 +820,32 @@ pub(super) async fn post_network_diagnose(
                 })
             })
             .collect();
+
+        if let Some(inb) = matched_inbound {
+            let secs_ago = (now - inb.last_seen_at).num_seconds().max(0);
+            let detail = if outbound_blocked {
+                format!(
+                    "Connected via inbound bidirectional LAN sync from {} (last active {}s ago); reverse TCP is not required",
+                    inb.device_name, secs_ago
+                )
+            } else {
+                format!(
+                    "Inbound bidirectional LAN sync from {} also active (last active {}s ago)",
+                    inb.device_name, secs_ago
+                )
+            };
+            steps_json.push(json!({
+                "step": 3,
+                "layerName": "Inbound Bidirectional Channel",
+                "status": "ok",
+                "detail": detail,
+                "suggestion": Value::Null,
+                "observedAt": format_utc_millis(report.evaluated_at)
+            }));
+        }
+
+        rt.last_diagnostic_target = body.target;
+        rt.last_diagnostic_steps = steps_json;
     }
     get_network(State(state)).await
 }

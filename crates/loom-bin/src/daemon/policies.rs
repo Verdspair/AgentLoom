@@ -12,7 +12,10 @@ use loom_core::policy::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::peers::record_inbound_peer_from_headers;
+use chrono::Utc;
+use loom_net::peer::{LocalPeerIdentity, PeerClient};
+
+use super::peers::{INBOUND_PEER_TTL_SECS, caller_device_id, record_inbound_peer_from_headers};
 use super::{AppState, DaemonRuntime};
 
 fn adapter_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
@@ -161,6 +164,24 @@ pub(super) async fn get_peer_catalog_summary(
     ))
 }
 
+pub(super) async fn post_peer_catalog_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut summary): Json<CatalogSummaryResponse>,
+) -> Json<Value> {
+    record_inbound_peer_from_headers(&state, &headers, 0, 0);
+    let source_id = caller_device_id(&headers)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| summary.device_id.clone());
+    summary.cached_offline = false;
+    {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        rt.remote_catalog_cache
+            .insert(source_id.clone(), (Utc::now(), summary));
+    }
+    Json(json!({ "stored": true, "deviceId": source_id }))
+}
+
 pub(super) async fn get_policies(State(state): State<AppState>) -> Json<Value> {
     let rt = state.runtime.lock().expect("runtime mutex");
     let store = rt.engine.mesh_policies().clone();
@@ -242,20 +263,43 @@ pub(super) async fn put_peer_policy(
         );
         let view = pair.view_for(&local_id, &peer_id);
         let policy_json = serde_json::to_value(rt.engine.mesh_policies()).unwrap_or(Value::Null);
-        let mut urls: Vec<String> = rt.peers.iter().map(|p| p.base_url.clone()).collect();
-        if let Some(inbound) = rt.inbound_peers.get(&peer_id)
-            && !urls.contains(&inbound.listen_url)
-        {
-            urls.push(inbound.listen_url.clone());
-        }
-        (view, policy_json, urls)
+        let outbound_urls: Vec<String> = rt.peers.iter().map(|p| p.base_url.clone()).collect();
+        let inbound_only_urls: Vec<String> = rt
+            .inbound_peers
+            .get(&peer_id)
+            .filter(|inb| !outbound_urls.contains(&inb.listen_url))
+            .map(|inb| vec![inb.listen_url.clone()])
+            .unwrap_or_default();
+        let (primary_url, _) = loom_net::lan_ip::resolve_advertised_urls(rt.bind_addr);
+        let identity = LocalPeerIdentity {
+            device_id: local_id,
+            device_name: local_name,
+            platform: rt.profile.platform.clone(),
+            listen_url: primary_url,
+        };
+        (
+            view,
+            policy_json,
+            (outbound_urls, inbound_only_urls, identity),
+        )
     };
 
-    for url in peer_urls {
-        let _ = state
-            .peer_client
-            .push_policies_json(&url, &policy_json)
-            .await;
+    let (outbound_urls, inbound_only_urls, identity) = peer_urls;
+    let quick_client = PeerClient::with_identity(
+        std::time::Duration::from_millis(1500),
+        Some(identity.clone()),
+    );
+    for url in outbound_urls {
+        let _ = quick_client.push_policies_json(&url, &policy_json).await;
+    }
+    if !inbound_only_urls.is_empty() {
+        let bg_client =
+            PeerClient::with_identity(std::time::Duration::from_millis(1200), Some(identity));
+        tokio::spawn(async move {
+            for url in inbound_only_urls {
+                let _ = bg_client.push_policies_json(&url, &policy_json).await;
+            }
+        });
     }
 
     (StatusCode::OK, Json(json!(view)))
@@ -279,26 +323,61 @@ pub(super) async fn get_peer_catalog_summary_proxy(
     State(state): State<AppState>,
     AxumPath(peer_id): AxumPath<String>,
 ) -> Json<CatalogSummaryResponse> {
-    let (target_url, peer_name) = {
+    let (target_url, peer_name, fresh_pushed, is_inbound_only) = {
         let rt = state.runtime.lock().expect("runtime mutex");
+        let now = Utc::now();
+        let pushed = rt
+            .remote_catalog_cache
+            .get(&peer_id)
+            .filter(|(ts, _)| (now - *ts).num_seconds() <= INBOUND_PEER_TTL_SECS)
+            .map(|(_, summary)| summary.clone());
+        let inbound_live = rt
+            .inbound_peers
+            .get(&peer_id)
+            .is_some_and(|inb| (now - inb.last_seen_at).num_seconds() <= INBOUND_PEER_TTL_SECS);
         if let Some(p) = rt.peers.iter().find(|p| p.id == peer_id) {
-            (Some(p.base_url.clone()), p.name.clone())
+            let outbound_online = rt.peer_stats.get(&p.id).is_some_and(|s| s.online);
+            (
+                Some(p.base_url.clone()),
+                p.name.clone(),
+                pushed,
+                !outbound_online && inbound_live,
+            )
         } else if let Some(inb) = rt.inbound_peers.get(&peer_id) {
-            (Some(inb.listen_url.clone()), inb.device_name.clone())
+            (
+                Some(inb.listen_url.clone()),
+                inb.device_name.clone(),
+                pushed,
+                inbound_live,
+            )
         } else {
-            (None, peer_id.clone())
+            (None, peer_id.clone(), pushed, false)
         }
     };
 
+    if is_inbound_only && let Some(mut live_summary) = fresh_pushed {
+        live_summary.cached_offline = false;
+        return Json(live_summary);
+    }
+
     if let Some(url) = target_url
         && let Ok(Some(val)) = state.peer_client.fetch_catalog_summary_json(&url).await
-        && let Ok(parsed) = serde_json::from_value::<CatalogSummaryResponse>(val)
+        && let Ok(mut parsed) = serde_json::from_value::<CatalogSummaryResponse>(val)
     {
+        parsed.cached_offline = false;
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        rt.remote_catalog_cache
+            .insert(peer_id.clone(), (Utc::now(), parsed.clone()));
         return Json(parsed);
     }
 
     let rt = state.runtime.lock().expect("runtime mutex");
+    if let Some((ts, cached)) = rt.remote_catalog_cache.get(&peer_id) {
+        let mut out = cached.clone();
+        out.cached_offline = (Utc::now() - *ts).num_seconds() > INBOUND_PEER_TTL_SECS;
+        return Json(out);
+    }
     let mut fallback = build_catalog_summary_for_device(&rt, &peer_id, &peer_name, Some(&peer_id));
-    fallback.cached_offline = true;
+    fallback.cached_offline = !is_inbound_only;
     Json(fallback)
 }

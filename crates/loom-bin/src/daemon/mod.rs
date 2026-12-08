@@ -115,6 +115,8 @@ pub(super) struct DaemonRuntime {
     pub last_diagnostic_target: String,
     pub last_diagnostic_steps: Vec<Value>,
     pub last_roam_scan_at: Option<DateTime<Utc>>,
+    pub remote_catalog_cache: BTreeMap<String, (DateTime<Utc>, CatalogSummaryResponse)>,
+    pub pushed_catalog_digest: BTreeMap<String, String>,
     pub(self) bundle_index_cache: Option<(Vec<String>, delivery::BundleMetadataIndex)>,
 }
 
@@ -181,6 +183,8 @@ impl AppState {
             last_diagnostic_target,
             last_diagnostic_steps: Vec::new(),
             last_roam_scan_at: None,
+            remote_catalog_cache: BTreeMap::new(),
+            pushed_catalog_digest: BTreeMap::new(),
             bundle_index_cache: None,
         };
         Ok(Self {
@@ -313,6 +317,35 @@ impl AppState {
                     .peer_client
                     .push_policies_json(&peer.base_url, &updated_local_val)
                     .await;
+            }
+
+            let catalog_push_payload = {
+                let rt = self.runtime.lock().expect("runtime mutex");
+                let summary = policies::build_catalog_summary_for_device(
+                    &rt,
+                    &local_device_id,
+                    &rt.profile.device_name,
+                    Some(&local_device_id),
+                );
+                let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
+                let digest = loom_core::store::sha256_prefixed(val.to_string().as_bytes());
+                if rt.pushed_catalog_digest.get(&peer.id).map(String::as_str)
+                    != Some(digest.as_str())
+                {
+                    Some((digest, val))
+                } else {
+                    None
+                }
+            };
+            if let Some((cat_digest, cat_val)) = catalog_push_payload
+                && self
+                    .peer_client
+                    .push_catalog_summary_json(&peer.base_url, &cat_val)
+                    .await
+                    .unwrap_or(false)
+            {
+                let mut rt = self.runtime.lock().expect("runtime mutex");
+                rt.pushed_catalog_digest.insert(peer.id.clone(), cat_digest);
             }
 
             let pair_policy = {
@@ -531,7 +564,7 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
         )
         .route(
             "/api/v1/peer/catalog-summary",
-            get(policies::get_peer_catalog_summary),
+            get(policies::get_peer_catalog_summary).post(policies::post_peer_catalog_summary),
         )
         .route(
             "/api/v1/peer/adapter-templates",
@@ -2631,5 +2664,117 @@ sources:
         ));
 
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn asymmetric_nat_inbound_peer_stays_online_diagnoses_ok_and_serves_pushed_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_upstream = tmp.path().join("upstream-win");
+        let state = AppState::open(&DaemonConfig {
+            data_dir: data_upstream,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "win-upstream".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state.clone(), false, None)).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let nat_mac_url = "http://192.0.2.153:18790";
+
+        let pushed_summary = json!({
+            "deviceId": "dev-mac-nat",
+            "deviceName": "mac-behind-nat",
+            "totalSessions": 1,
+            "cachedOffline": false,
+            "apps": [{
+                "adapterId": "demo-cli",
+                "displayName": "Demo CLI",
+                "sessionCount": 1,
+                "latestUpdatedAt": "2026-12-08T12:00:00.000Z",
+                "workspaces": [{
+                    "workspaceId": "alpha",
+                    "workspaceName": "Alpha",
+                    "sessionCount": 1,
+                    "latestUpdatedAt": "2026-12-08T12:00:00.000Z",
+                    "sessions": [{
+                        "sessionRef": "s-1",
+                        "recordId": "r-1",
+                        "title": "NAT pushed session",
+                        "workspaceId": "alpha",
+                        "isStandalone": false,
+                        "updatedAt": "2026-12-08T12:00:00.000Z",
+                        "bundleId": null
+                    }]
+                }],
+                "standaloneSessions": []
+            }]
+        });
+
+        let push_res = client
+            .post(format!("{base}/api/v1/peer/catalog-summary"))
+            .header("X-AgentLoom-Device-Id", "dev-mac-nat")
+            .header("X-AgentLoom-Device-Name", "mac-behind-nat")
+            .header("X-AgentLoom-Platform", "macos")
+            .header("X-AgentLoom-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-AgentLoom-Listen-Url", nat_mac_url)
+            .json(&pushed_summary)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_res.status(), reqwest::StatusCode::OK);
+
+        let cat_res: Value = client
+            .get(format!("{base}/api/v1/peers/dev-mac-nat/catalog-summary"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cat_res["cachedOffline"], false);
+        assert_eq!(cat_res["totalSessions"], 1);
+
+        let diag_res: Value = client
+            .post(format!("{base}/api/v1/network/diagnose"))
+            .json(&json!({ "target": nat_mac_url }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let steps = diag_res["diagnosticSteps"].as_array().unwrap();
+        assert!(steps.iter().all(|s| s["status"] == "ok"));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s["layerName"] == "Inbound Bidirectional Channel")
+        );
+
+        let add_res: Value = client
+            .post(format!("{base}/api/v1/peers"))
+            .json(&json!({ "baseUrl": nat_mac_url }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let peers = add_res["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["id"], "dev-mac-nat");
+        assert_eq!(peers[0]["online"], true);
+
+        srv.abort();
     }
 }

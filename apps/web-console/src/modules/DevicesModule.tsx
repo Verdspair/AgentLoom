@@ -735,7 +735,9 @@ export function DevicesModule() {
                                 {peer.online
                                   ? peer.latencyMs !== null
                                     ? `${peer.latencyMs} ms`
-                                    : t("devices.online")
+                                    : peer.compatibilityDetail === "Connected via inbound LAN sync"
+                                      ? t("devices.onlineInbound")
+                                      : t("devices.online")
                                   : t("devices.offline")}
                               </span>
                               <span className="font-mono">

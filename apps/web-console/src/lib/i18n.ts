@@ -147,6 +147,7 @@ export const MESSAGES = {
     "devices.reconnect": "重新连接",
     "devices.noPeers": "还没有添加其他设备",
     "devices.online": "在线",
+    "devices.onlineInbound": "在线 · 入站通道",
     "devices.offline": "离线",
     "devices.compatMatch": "v{version}",
     "devices.compatCross": "v{version} · 兼容",
@@ -559,6 +560,7 @@ export const MESSAGES = {
     "devices.reconnect": "Reconnect",
     "devices.noPeers": "No peer devices connected yet",
     "devices.online": "Online",
+    "devices.onlineInbound": "Online · Inbound",
     "devices.offline": "Offline",
     "devices.compatMatch": "v{version}",
     "devices.compatCross": "v{version} · Compatible",
@@ -896,7 +898,8 @@ export function localizeDiagnosticStep(
   const zhLayerMap: Record<string, string> = {
     "Address & FakeIP Check": "地址与代理检测",
     "Address & DNS Resolution": "地址与域名解析",
-    "TCP Reachability": "局域网连通性检测"
+    "TCP Reachability": "局域网连通性检测",
+    "Inbound Bidirectional Channel": "入站双向同步通道"
   };
 
   let detail = item.detail;
@@ -921,6 +924,20 @@ export function localizeDiagnosticStep(
           ? "网络不可达"
           : m[2];
     detail = `无法连通 ${m[1]}：${zhReason}`;
+  } else if ((m = /^Outbound TCP blocked by peer NAT \((.+)\)$/.exec(detail))) {
+    detail = `本机无法反向直连 ${m[1]}（对方位于下级路由器 NAT 后，属正常现象）`;
+  } else if (
+    (m = /^Connected via inbound bidirectional LAN sync from (.+) \(last active (\d+)s ago\); reverse TCP is not required$/.exec(
+      detail
+    ))
+  ) {
+    detail = `已通过 ${m[1]} 主动发起的局域网通道保持实时双向同步（${m[2]} 秒前活跃），无需反向直连`;
+  } else if (
+    (m = /^Inbound bidirectional LAN sync from (.+) also active \(last active (\d+)s ago\)$/.exec(
+      detail
+    ))
+  ) {
+    detail = `同时存在来自 ${m[1]} 的活跃入站通道（${m[2]} 秒前活跃）`;
   } else if ((m = /^Could not parse or resolve '(.+)'$/.exec(detail))) {
     detail = `无法识别或解析地址「${m[1]}」`;
   }
@@ -929,6 +946,8 @@ export function localizeDiagnosticStep(
   if (suggestion) {
     if (suggestion.includes("fake-ip-filter")) {
       suggestion = "请在代理软件的 FakeIP 排除列表中放行局域网地址，或直接改填对方的局域网 IP。";
+    } else if (suggestion.includes("different private subnet")) {
+      suggestion = "目标位于不同私网段（常见于二级路由器 NAT）：请从对方设备主动连接本机的「本机地址」（单向建连即可承载完整双向同步），或将二级路由器切换为 AP / 桥接模式。";
     } else if (suggestion.includes("firewall allows TCP 18790")) {
       suggestion = "请确认对方已打开 AgentLoom 且防火墙放行局域网 18790 端口；若在公共或校园网（开启了终端隔离），可改连个人热点或 Tailscale / ZeroTier 组网地址。";
     } else if (suggestion.includes("Copy the peer's Local Address")) {
