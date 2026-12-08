@@ -9,22 +9,17 @@ import {
   type Node,
   type NodeProps
 } from "@xyflow/react";
-import {
-  HardDrive,
-  Laptop,
-  Monitor,
-  Smartphone,
-  Terminal
-} from "lucide-react";
+import { HardDrive, Laptop, Monitor, Smartphone, Terminal } from "lucide-react";
 import { useMemo } from "react";
 import { translate, useI18n } from "../lib/i18n";
+import { platformLabel } from "../lib/routeHelpers";
 import type { MeshDevice, MeshEdge } from "../types/loom";
 import { EmptyState } from "./StatusPrimitives";
 
 interface DeviceNodeData extends Record<string, unknown> {
   device: MeshDevice;
   selected: boolean;
-  interactivePolicy: boolean;
+  interactive: boolean;
 }
 
 type DeviceFlowNode = Node<DeviceNodeData, "deviceNode">;
@@ -48,35 +43,8 @@ function platformIcon(platform: string) {
   }
 }
 
-function platformLabel(
-  platform: string,
-  t: ReturnType<typeof useI18n>["t"]
-): string {
-  switch (platform) {
-    case "macos":
-      return t("platform.macos");
-    case "windows":
-      return t("platform.windows");
-    case "linux":
-      return t("platform.linux");
-    case "wsl2":
-      return "WSL2";
-    case "android-apk":
-    case "android":
-      return t("platform.android");
-    case "android-termux":
-      return t("platform.android-termux");
-    case "ios":
-      return t("platform.ios");
-    case "unknown":
-      return t("platform.unknown");
-    default:
-      return platform || t("platform.unknown");
-  }
-}
-
 function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
-  const { device, selected, interactivePolicy } = data;
+  const { device, selected, interactive } = data;
   const { t } = useI18n();
 
   return (
@@ -86,7 +54,7 @@ function DeviceNodeCard({ data }: NodeProps<DeviceFlowNode>) {
           ? "border-[var(--loom-accent)] bg-[var(--loom-surface)]"
           : "border-[var(--loom-border)] bg-[var(--loom-surface)]"
       } ${
-        !device.isLocal && interactivePolicy
+        !device.isLocal && interactive
           ? "cursor-pointer hover:border-[var(--loom-border-strong)]"
           : ""
       }`}
@@ -139,13 +107,13 @@ export function TopologyCanvas({
   edges,
   selectedDeviceId,
   onSelectDevice,
-  onOpenPeerPolicy
+  onOpenRoutesForDevice
 }: {
   devices: MeshDevice[];
   edges: MeshEdge[];
   selectedDeviceId: string | null;
   onSelectDevice: (deviceId: string) => void;
-  onOpenPeerPolicy?: (peerId: string) => void;
+  onOpenRoutesForDevice?: (peerId: string) => void;
 }) {
   const { locale, t } = useI18n();
 
@@ -174,11 +142,11 @@ export function TopologyCanvas({
         data: {
           device,
           selected: selectedDeviceId === device.deviceId,
-          interactivePolicy: Boolean(onOpenPeerPolicy)
+          interactive: Boolean(onOpenRoutesForDevice)
         }
       };
     });
-  }, [devices, onOpenPeerPolicy, selectedDeviceId]);
+  }, [devices, onOpenRoutesForDevice, selectedDeviceId]);
 
   const flowEdges = useMemo<Edge[]>(() => {
     return edges.map((edge) => {
@@ -233,7 +201,7 @@ export function TopologyCanvas({
           stroke,
           strokeWidth: 1.75,
           strokeDasharray,
-          cursor: onOpenPeerPolicy ? "pointer" : undefined
+          cursor: onOpenRoutesForDevice ? "pointer" : undefined
         },
         labelStyle: {
           fontSize: 11,
@@ -250,7 +218,7 @@ export function TopologyCanvas({
         markerEnd: includeEnd ? arrowMarker : undefined
       };
     });
-  }, [edges, locale, onOpenPeerPolicy, t]);
+  }, [edges, locale, onOpenRoutesForDevice, t]);
 
   if (devices.length === 0) {
     return (
@@ -269,7 +237,7 @@ export function TopologyCanvas({
         onNodeClick={(_, node) => {
           onSelectDevice(node.id);
           if (!node.data.device.isLocal) {
-            onOpenPeerPolicy?.(node.id);
+            onOpenRoutesForDevice?.(node.id);
           }
         }}
         onEdgeClick={(_, edge) => {
@@ -279,7 +247,7 @@ export function TopologyCanvas({
               ? edge.source
               : edge.target;
           onSelectDevice(peerId);
-          onOpenPeerPolicy?.(peerId);
+          onOpenRoutesForDevice?.(peerId);
         }}
         fitView
         fitViewOptions={{ padding: 0.2 }}

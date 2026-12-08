@@ -163,6 +163,84 @@ export interface CatalogSummaryResponse {
   apps: CatalogSummaryApp[];
 }
 
+export type RouteScopeMode = "all" | "selected";
+export type RouteTargetKind = "library" | "adapter";
+export type WorkspaceTargetMode = "auto_match" | "specific_dir" | "new_dir" | "standalone";
+export type RouteDirection = "one_way" | "bidirectional" | "paused";
+
+export interface RouteSource {
+  deviceId: string;
+  adapterId: string;
+  scopeMode: RouteScopeMode;
+  includeWorkspaces: string[];
+  includeStandalone: boolean;
+  includeSessions: string[];
+}
+
+export interface RouteTarget {
+  deviceId: string;
+  targetKind: RouteTargetKind;
+  targetAdapterId?: string | null;
+  workspaceMode: WorkspaceTargetMode;
+  targetWorkspaceId?: string | null;
+  targetWorkspacePath?: string | null;
+  newWorkspaceName?: string | null;
+}
+
+export interface SyncRoute {
+  routeId: string;
+  name?: string | null;
+  deleted?: boolean;
+  source: RouteSource;
+  target: RouteTarget;
+  direction: RouteDirection;
+  writeMode: DeliveryMode;
+  overwriteStrategy: OverwriteStrategy;
+  baselineDeviceId?: string | null;
+  aiConsolidateMode: AiConsolidateMode;
+  missingWorkspaceAction: MissingWorkspaceAction;
+  stamp: LwwStamp;
+}
+
+export interface SyncRouteUpsert {
+  name?: string | null;
+  source: RouteSource;
+  target: RouteTarget;
+  direction: RouteDirection;
+  writeMode: DeliveryMode;
+  overwriteStrategy: OverwriteStrategy;
+  baselineDeviceId?: string | null;
+  aiConsolidateMode: AiConsolidateMode;
+  missingWorkspaceAction: MissingWorkspaceAction;
+}
+
+export interface DeviceAppCatalog {
+  deviceId: string;
+  deviceName: string;
+  isLocal: boolean;
+  online: boolean;
+  platform: string;
+  totalSessions: number;
+  cachedOffline: boolean;
+  apps: CatalogSummaryApp[];
+}
+
+export interface RoutesOverviewResponse {
+  routes: SyncRoute[];
+  catalogs: DeviceAppCatalog[];
+}
+
+export interface RouteMutationResponse {
+  route: SyncRoute;
+  routes: SyncRoute[];
+}
+
+export interface RouteDeleteResponse {
+  deleted: boolean;
+  routeId: string;
+  routes: SyncRoute[];
+}
+
 export interface PeerSummary {
   id: string;
   name: string;
@@ -179,6 +257,7 @@ export interface PeerSummary {
   compatibilityDetail?: string | null;
   addedAt: string;
   policy?: PeerPolicyView;
+  routeCount?: number;
 }
 
 export interface PeersResponse {

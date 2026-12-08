@@ -6,8 +6,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::policy::{
-    CatalogSummaryResponse, DeliveryPolicy, DirectedFlowRule, MeshPolicyStore, PairPolicyUpdate,
-    SyncDirection,
+    CatalogSummaryApp, CatalogSummaryResponse, DeliveryPolicy, DirectedFlowRule, MeshPolicyStore,
+    PairPolicyUpdate, SyncDirection,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -101,6 +101,24 @@ pub(super) fn build_catalog_summary_for_device(
         total += app.session_count;
     }
     summary.apps.retain(|a| a.session_count > 0);
+    if owner_device_id == rt.profile.device_id {
+        for adapter_id in rt.engine.active_adapters().keys() {
+            if !summary.apps.iter().any(|a| a.adapter_id == *adapter_id) {
+                let display_name = adapters
+                    .get(adapter_id)
+                    .cloned()
+                    .unwrap_or_else(|| adapter_id.clone());
+                summary.apps.push(CatalogSummaryApp {
+                    adapter_id: adapter_id.clone(),
+                    display_name,
+                    session_count: 0,
+                    latest_updated_at: String::new(),
+                    workspaces: Vec::new(),
+                    standalone_sessions: Vec::new(),
+                });
+            }
+        }
+    }
     summary.total_sessions = total;
     summary
 }
@@ -124,6 +142,7 @@ pub(super) async fn post_peer_policies(
         let mut rt = state.runtime.lock().expect("runtime mutex");
         let local_id = rt.profile.device_id.clone();
         let before_pairs = rt.engine.mesh_policies().pair_policies.clone();
+        let before_routes = rt.engine.mesh_policies().sync_routes.clone();
         let changed = rt
             .engine
             .merge_remote_policies(&local_id, &incoming)
@@ -131,10 +150,16 @@ pub(super) async fn post_peer_policies(
         if changed {
             let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
             let after_pairs = rt.engine.mesh_policies().pair_policies.clone();
+            let after_routes = rt.engine.mesh_policies().sync_routes.clone();
             let changed_peers =
                 super::delivery::changed_peer_ids_for_local(&local_id, &before_pairs, &after_pairs);
             for peer_id in changed_peers {
                 super::delivery::replay_auto_delivery_for_peer(&mut rt, &peer_id);
+            }
+            let changed_routes =
+                super::delivery::changed_routes_for_local(&local_id, &before_routes, &after_routes);
+            for route in changed_routes {
+                super::delivery::replay_auto_delivery_for_route(&mut rt, &route);
             }
         }
         let store = rt.engine.mesh_policies().clone();
@@ -190,7 +215,8 @@ pub(super) async fn get_policies(State(state): State<AppState>) -> Json<Value> {
         "localDeviceId": rt.profile.device_id,
         "policyDigest": digest,
         "pairPolicies": store.pair_policies,
-        "adapterScopes": store.adapter_scopes
+        "adapterScopes": store.adapter_scopes,
+        "syncRoutes": store.sync_routes
     }))
 }
 
@@ -225,12 +251,66 @@ fn default_relay_true() -> bool {
     true
 }
 
+pub(super) async fn push_mesh_policies_to_peers(state: &AppState, target_peer_id: Option<&str>) {
+    let (policy_json, outbound_urls, inbound_only_urls, identity) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        let policy_json = serde_json::to_value(rt.engine.mesh_policies()).unwrap_or(Value::Null);
+        let outbound_urls: Vec<String> = rt.peers.iter().map(|p| p.base_url.clone()).collect();
+        let now = Utc::now();
+        let inbound_only_urls: Vec<String> = match target_peer_id {
+            Some(pid) => rt
+                .inbound_peers
+                .get(pid)
+                .filter(|inb| {
+                    !inb.listen_url.trim().is_empty() && !outbound_urls.contains(&inb.listen_url)
+                })
+                .map(|inb| vec![inb.listen_url.clone()])
+                .unwrap_or_default(),
+            None => rt
+                .inbound_peers
+                .values()
+                .filter(|inb| {
+                    (now - inb.last_seen_at).num_seconds() <= INBOUND_PEER_TTL_SECS
+                        && !inb.listen_url.trim().is_empty()
+                        && !outbound_urls.contains(&inb.listen_url)
+                })
+                .map(|inb| inb.listen_url.clone())
+                .collect(),
+        };
+        let (primary_url, _) = loom_net::lan_ip::resolve_advertised_urls(rt.bind_addr);
+        let identity = LocalPeerIdentity {
+            device_id: rt.profile.device_id.clone(),
+            device_name: rt.profile.device_name.clone(),
+            platform: rt.profile.platform.clone(),
+            listen_url: primary_url,
+        };
+        (policy_json, outbound_urls, inbound_only_urls, identity)
+    };
+
+    let quick_client = PeerClient::with_identity(
+        std::time::Duration::from_millis(1500),
+        Some(identity.clone()),
+    );
+    for url in outbound_urls {
+        let _ = quick_client.push_policies_json(&url, &policy_json).await;
+    }
+    if !inbound_only_urls.is_empty() {
+        let bg_client =
+            PeerClient::with_identity(std::time::Duration::from_millis(1200), Some(identity));
+        tokio::spawn(async move {
+            for url in inbound_only_urls {
+                let _ = bg_client.push_policies_json(&url, &policy_json).await;
+            }
+        });
+    }
+}
+
 pub(super) async fn put_peer_policy(
     State(state): State<AppState>,
     AxumPath(peer_id): AxumPath<String>,
     Json(body): Json<UpdatePeerPolicyPayload>,
 ) -> impl IntoResponse {
-    let (view, policy_json, peer_urls) = {
+    let view = {
         let mut rt = state.runtime.lock().expect("runtime mutex");
         let local_id = rt.profile.device_id.clone();
         let local_name = rt.profile.device_name.clone();
@@ -261,46 +341,10 @@ pub(super) async fn put_peer_policy(
             "peer sync policy updated",
             false,
         );
-        let view = pair.view_for(&local_id, &peer_id);
-        let policy_json = serde_json::to_value(rt.engine.mesh_policies()).unwrap_or(Value::Null);
-        let outbound_urls: Vec<String> = rt.peers.iter().map(|p| p.base_url.clone()).collect();
-        let inbound_only_urls: Vec<String> = rt
-            .inbound_peers
-            .get(&peer_id)
-            .filter(|inb| !outbound_urls.contains(&inb.listen_url))
-            .map(|inb| vec![inb.listen_url.clone()])
-            .unwrap_or_default();
-        let (primary_url, _) = loom_net::lan_ip::resolve_advertised_urls(rt.bind_addr);
-        let identity = LocalPeerIdentity {
-            device_id: local_id,
-            device_name: local_name,
-            platform: rt.profile.platform.clone(),
-            listen_url: primary_url,
-        };
-        (
-            view,
-            policy_json,
-            (outbound_urls, inbound_only_urls, identity),
-        )
+        pair.view_for(&local_id, &peer_id)
     };
 
-    let (outbound_urls, inbound_only_urls, identity) = peer_urls;
-    let quick_client = PeerClient::with_identity(
-        std::time::Duration::from_millis(1500),
-        Some(identity.clone()),
-    );
-    for url in outbound_urls {
-        let _ = quick_client.push_policies_json(&url, &policy_json).await;
-    }
-    if !inbound_only_urls.is_empty() {
-        let bg_client =
-            PeerClient::with_identity(std::time::Duration::from_millis(1200), Some(identity));
-        tokio::spawn(async move {
-            for url in inbound_only_urls {
-                let _ = bg_client.push_policies_json(&url, &policy_json).await;
-            }
-        });
-    }
+    push_mesh_policies_to_peers(&state, Some(&peer_id)).await;
 
     (StatusCode::OK, Json(json!(view)))
 }

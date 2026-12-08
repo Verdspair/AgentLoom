@@ -1,20 +1,22 @@
 import {
   ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   List,
   Network,
+  Pause,
+  Play,
   Plus,
   QrCode,
   Radar,
   RefreshCw,
-  SlidersHorizontal,
+  Share2,
   Trash2,
   XCircle
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { PeerPolicyModal } from "../components/PeerPolicyModal";
 import { QrCodeCard } from "../components/QrCodeCard";
 import {
   ActionButton,
@@ -33,40 +35,36 @@ import {
   useNetworkQuery,
   usePeersQuery,
   useRemovePeerMutation,
-  useSyncNowMutation
+  useRoutesQuery,
+  useSyncNowMutation,
+  useUpdatePeerPolicyMutation
 } from "../hooks/useLoomApi";
 import { detectClientRuntime } from "../lib/clientEnv";
 import { localizeDaemonMessage, localizeDiagnosticStep, useI18n } from "../lib/i18n";
 import { TERMUX_START_DAEMON_COMMAND } from "../lib/prompts";
+import { computePeerEdgeDirection, createAllFlowRule, platformLabel } from "../lib/routeHelpers";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
-import type { DiagnosticStepResult, DiscoveredLanPeer } from "../types/loom";
+import type {
+  DiagnosticStepResult,
+  DiscoveredLanPeer,
+  PeerPolicyUpdateRequest,
+  PeerSummary
+} from "../types/loom";
 
-function platformText(
-  platform: string,
-  t: ReturnType<typeof useI18n>["t"]
-): string {
-  switch (platform) {
-    case "macos":
-      return t("platform.macos");
-    case "windows":
-      return t("platform.windows");
-    case "linux":
-      return t("platform.linux");
-    case "wsl2":
-      return "WSL2";
-    case "android-apk":
-    case "android":
-      return t("platform.android");
-    case "android-termux":
-      return t("platform.android-termux");
-    case "ios":
-      return t("platform.ios");
-    case "unknown":
-      return t("platform.unknown");
-    default:
-      return platform || t("platform.unknown");
-  }
+function buildPolicyPayload(
+  peer: PeerSummary,
+  overrides: Partial<PeerPolicyUpdateRequest>
+): PeerPolicyUpdateRequest {
+  const existing = peer.policy;
+  return {
+    direction: existing?.direction ?? "bidirectional",
+    inbound: existing?.inbound ?? createAllFlowRule(),
+    outbound: existing?.outbound ?? createAllFlowRule(),
+    relayEnabled: existing?.relayEnabled ?? true,
+    delivery: existing?.delivery,
+    ...overrides
+  };
 }
 
 function DiagnosticStepsInline({
@@ -132,17 +130,18 @@ export function DevicesModule() {
   const pushToast = useConsoleStore((s) => s.pushToast);
   const devicesView = useConsoleStore((s) => s.devicesView);
   const openDevicesView = useConsoleStore((s) => s.openDevicesView);
+  const openRoutesForDevice = useConsoleStore((s) => s.openRoutesForDevice);
 
   const isTopologyView = !runtime.isMobileClient && devicesView === "topology";
 
   const [mobileQrOpen, setMobileQrOpen] = useState(false);
-  const [policyPeerId, setPolicyPeerId] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [peerUrlInput, setPeerUrlInput] = useState("");
   const [peerNameInput, setPeerNameInput] = useState("");
   const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
   const [expandedPeerId, setExpandedPeerId] = useState<string | null>(null);
   const [diagnosingPeerId, setDiagnosingPeerId] = useState<string | null>(null);
+  const [togglingPeerId, setTogglingPeerId] = useState<string | null>(null);
   const [peerDiagSteps, setPeerDiagSteps] = useState<Record<string, DiagnosticStepResult[]>>({});
   const [manualDiagOpen, setManualDiagOpen] = useState(false);
   const [diagTarget, setDiagTarget] = useState("");
@@ -153,54 +152,40 @@ export function DevicesModule() {
   const { data: health } = useHealthQuery();
   const { data: network } = useNetworkQuery();
   const { data: peersData } = usePeersQuery();
+  const { data: routesData } = useRoutesQuery();
   const addPeerMutation = useAddPeerMutation();
   const removePeerMutation = useRemovePeerMutation();
+  const updatePeerPolicyMutation = useUpdatePeerPolicyMutation();
   const discoverMutation = useDiscoverLanPeersMutation();
   const syncNowMutation = useSyncNowMutation();
   const diagnoseMutation = useDiagnoseNetworkMutation();
 
   const peers = peersData?.peers ?? [];
-  const devices = network?.devices ?? [];
-  const edges = network?.edges ?? [];
-  const localDeviceId = health?.deviceId ?? network?.localDeviceId ?? "";
-  const localDeviceName =
-    health?.deviceName ?? network?.localDeviceName ?? t("devices.localDeviceFallback");
-  const localListenAddr = network?.localListenAddr ?? "http://127.0.0.1:18790";
-
-  const resolveBaselineDeviceName = (
-    deviceId: string | null | undefined,
-    fallbackName: string
-  ) => {
-    if (!deviceId) {
-      return fallbackName;
-    }
-    if (localDeviceId && deviceId === localDeviceId) {
-      return localDeviceName;
-    }
-    const matchedPeer = peers.find((item) => item.id === deviceId);
-    if (matchedPeer) {
-      return matchedPeer.name;
-    }
-    const matchedDevice = devices.find((item) => item.deviceId === deviceId);
-    if (matchedDevice) {
-      return matchedDevice.deviceName;
-    }
-    return deviceId;
-  };
-  const alternateLanUrls = (network?.localLanUrls ?? []).filter((u) => u !== localListenAddr);
-  const activePolicyPeer = useMemo(
-    () => peers.find((p) => p.id === policyPeerId) ?? null,
-    [peers, policyPeerId]
+  const routes = useMemo(
+    () => (routesData?.routes ?? []).filter((r) => !r.deleted),
+    [routesData?.routes]
   );
+  const devices = network?.devices ?? [];
+  const localDeviceId = health?.deviceId ?? network?.localDeviceId ?? "";
+  const localListenAddr = network?.localListenAddr ?? "http://127.0.0.1:18790";
+  const alternateLanUrls = (network?.localLanUrls ?? []).filter((u) => u !== localListenAddr);
 
-  const handleOpenPeerPolicy = (deviceId: string) => {
-    const matched = peers.find((p) => p.id === deviceId);
-    if (matched) {
-      setPolicyPeerId(matched.id);
-    }
-  };
+  const effectiveEdges = useMemo(() => {
+    const rawEdges = network?.edges ?? [];
+    return rawEdges.map((edge) => {
+      const peerId = edge.source === localDeviceId ? edge.target : edge.source;
+      const peer = peers.find((p) => p.id === peerId);
+      const direction = computePeerEdgeDirection(
+        localDeviceId,
+        peerId,
+        peer?.policy?.direction ?? edge.direction,
+        routes
+      );
+      return { ...edge, direction };
+    });
+  }, [localDeviceId, network?.edges, peers, routes]);
 
-  const compatibilityLabel = (peer: (typeof peers)[number]) => {
+  const compatibilityLabel = (peer: PeerSummary) => {
     if (!peer.remoteVersion) return null;
     if (peer.compatibility === "incompatible") {
       return t("devices.compatIncompat", { version: peer.remoteVersion });
@@ -276,11 +261,61 @@ export function DevicesModule() {
     void handleAddPeer(peerUrlInput, peerNameInput);
   };
 
+  const handleTogglePeerPause = async (peer: PeerSummary) => {
+    const currentlyPaused = peer.policy?.direction === "paused";
+    const nextDirection = currentlyPaused ? "bidirectional" : "paused";
+    setTogglingPeerId(peer.id);
+    try {
+      await updatePeerPolicyMutation.mutateAsync({
+        peerId: peer.id,
+        req: buildPolicyPayload(peer, { direction: nextDirection })
+      });
+      pushToast({
+        tone: "success",
+        title: currentlyPaused
+          ? t("devices.resumedPeer", { name: peer.name })
+          : t("devices.pausedPeer", { name: peer.name })
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: t("settings.saveFailed"),
+        detail: err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
+      });
+    } finally {
+      setTogglingPeerId((curr) => (curr === peer.id ? null : curr));
+    }
+  };
+
+  const handleTogglePeerRelay = async (peer: PeerSummary) => {
+    const nextRelay = !(peer.policy?.relayEnabled ?? true);
+    setTogglingPeerId(peer.id);
+    try {
+      await updatePeerPolicyMutation.mutateAsync({
+        peerId: peer.id,
+        req: buildPolicyPayload(peer, { relayEnabled: nextRelay })
+      });
+      pushToast({
+        tone: "info",
+        title: nextRelay
+          ? t("devices.relayEnabledToast", { name: peer.name })
+          : t("devices.relayDisabledToast", { name: peer.name })
+      });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: t("settings.saveFailed"),
+        detail: err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
+      });
+    } finally {
+      setTogglingPeerId((curr) => (curr === peer.id ? null : curr));
+    }
+  };
+
   const handleRemovePeer = async (peerId: string, peerName: string) => {
     try {
       await removePeerMutation.mutateAsync(peerId);
       setExpandedPeerId((curr) => (curr === peerId ? null : curr));
-      setPolicyPeerId((curr) => (curr === peerId ? null : curr));
       setPeerDiagSteps((prev) => {
         if (!(peerId in prev)) {
           return prev;
@@ -297,8 +332,7 @@ export function DevicesModule() {
       pushToast({
         tone: "danger",
         title: locale === "zh-CN" ? "移除失败" : "Remove failed",
-        detail:
-          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
+        detail: err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
       });
     }
   };
@@ -398,8 +432,7 @@ export function DevicesModule() {
       pushToast({
         tone: "danger",
         title: t("sessions.syncFailed"),
-        detail:
-          err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
+        detail: err instanceof Error ? localizeDaemonMessage(err.message, locale) : t("common.retry")
       });
     }
   };
@@ -417,20 +450,10 @@ export function DevicesModule() {
                 size="sm"
                 onClick={() => openDevicesView(isTopologyView ? "list" : "topology")}
               >
-                {isTopologyView ? (
-                  <List className="h-3.5 w-3.5" />
-                ) : (
-                  <Network className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {isTopologyView ? t("devices.listBtn") : t("devices.topologyBtn")}
-                </span>
+                {isTopologyView ? <List className="h-3.5 w-3.5" /> : <Network className="h-3.5 w-3.5" />}
+                <span>{isTopologyView ? t("devices.listBtn") : t("devices.topologyBtn")}</span>
               </ActionButton>
-              <ActionButton
-                variant="secondary"
-                size="sm"
-                onClick={() => setMobileQrOpen(true)}
-              >
+              <ActionButton variant="secondary" size="sm" onClick={() => setMobileQrOpen(true)}>
                 <QrCode className="h-3.5 w-3.5" />
                 <span>{t("devices.mobileBtn")}</span>
               </ActionButton>
@@ -443,9 +466,7 @@ export function DevicesModule() {
             disabled={syncNowMutation.isPending}
             onClick={() => void handleSyncNow()}
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`}
-            />
+            <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
             <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
           </ActionButton>
         </div>
@@ -465,10 +486,10 @@ export function DevicesModule() {
             </div>
             <TopologyCanvas
               devices={devices}
-              edges={edges}
+              edges={effectiveEdges}
               selectedDeviceId={selectedDeviceId}
               onSelectDevice={setSelectedDeviceId}
-              onOpenPeerPolicy={handleOpenPeerPolicy}
+              onOpenRoutesForDevice={(peerId) => openRoutesForDevice(peerId)}
             />
           </div>
         ) : (
@@ -490,9 +511,7 @@ export function DevicesModule() {
                   copiedLabel={t("common.copied")}
                   size="sm"
                   variant="secondary"
-                  onCopied={() =>
-                    pushToast({ tone: "success", title: t("devices.copiedLocalAddr") })
-                  }
+                  onCopied={() => pushToast({ tone: "success", title: t("devices.copiedLocalAddr") })}
                 />
               </div>
 
@@ -507,9 +526,7 @@ export function DevicesModule() {
                       copiedLabel={t("common.copied")}
                       size="sm"
                       variant="ghost"
-                      onCopied={() =>
-                        pushToast({ tone: "success", title: t("devices.copiedUrl", { url }) })
-                      }
+                      onCopied={() => pushToast({ tone: "success", title: t("devices.copiedUrl", { url }) })}
                     />
                   ))}
                 </div>
@@ -526,14 +543,14 @@ export function DevicesModule() {
                   value={peerUrlInput}
                   onChange={(e) => setPeerUrlInput(e.target.value)}
                   placeholder={t("devices.peerAddrPlaceholder")}
-                  className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:min-w-[220px]"
+                  className="h-10 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9 sm:min-w-[220px]"
                 />
                 <input
                   type="text"
                   value={peerNameInput}
                   onChange={(e) => setPeerNameInput(e.target.value)}
                   placeholder={t("devices.peerNamePlaceholder")}
-                  className="h-9 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:w-40"
+                  className="h-10 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9 sm:w-40"
                 />
                 <div className="flex items-center gap-2">
                   <ActionButton
@@ -543,9 +560,7 @@ export function DevicesModule() {
                     className="flex-1 sm:flex-none"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>
-                      {addPeerMutation.isPending ? t("devices.connecting") : t("devices.connect")}
-                    </span>
+                    <span>{addPeerMutation.isPending ? t("devices.connecting") : t("devices.connect")}</span>
                   </ActionButton>
                   <ActionButton
                     variant="secondary"
@@ -553,9 +568,7 @@ export function DevicesModule() {
                     onClick={() => void handleDiscoverLan()}
                     className="flex-1 sm:flex-none"
                   >
-                    <Radar
-                      className={`h-3.5 w-3.5 ${discoverMutation.isPending ? "animate-spin" : ""}`}
-                    />
+                    <Radar className={`h-3.5 w-3.5 ${discoverMutation.isPending ? "animate-spin" : ""}`} />
                     <span>{t("devices.discover")}</span>
                   </ActionButton>
                 </div>
@@ -579,7 +592,7 @@ export function DevicesModule() {
                               <span>{item.instanceName.split(".")[0]}</span>
                               {item.platform && (
                                 <span className="text-xs font-normal text-[var(--loom-text-muted)]">
-                                  {platformText(item.platform, t)}
+                                  {platformLabel(item.platform, t)}
                                 </span>
                               )}
                               {item.version && (
@@ -600,9 +613,7 @@ export function DevicesModule() {
                               void handleAddPeer(item.baseUrl, item.instanceName.split(".")[0])
                             }
                           >
-                            <span>
-                              {alreadyAdded ? t("devices.reconnect") : t("devices.connect")}
-                            </span>
+                            <span>{alreadyAdded ? t("devices.reconnect") : t("devices.connect")}</span>
                           </ActionButton>
                         </div>
                       );
@@ -634,58 +645,20 @@ export function DevicesModule() {
                   {peers.map((peer) => {
                     const isExpanded = expandedPeerId === peer.id;
                     const isDiagnosing = diagnosingPeerId === peer.id;
+                    const isToggling = togglingPeerId === peer.id;
                     const steps = peerDiagSteps[peer.id] ?? [];
-                    const policy = peer.policy;
-                    const isCustomPolicy = Boolean(policy?.isCustom);
-                    const hasCustomDirection =
-                      isCustomPolicy && Boolean(policy && policy.direction !== "bidirectional");
-                    const hasCustomScope =
-                      isCustomPolicy &&
-                      Boolean(
-                        policy &&
-                          ((policy.inbound.enabled && policy.inbound.mode === "selected") ||
-                            (policy.outbound.enabled && policy.outbound.mode === "selected"))
-                      );
-                    const directionBadge =
-                      hasCustomDirection && policy
-                        ? policy.direction === "receive_only"
-                          ? {
-                              label: `← ${t("devices.dirReceiveOnly")}`,
-                              cls: "bg-[var(--loom-info-soft)] text-[var(--loom-info)]"
-                            }
-                          : policy.direction === "send_only"
-                            ? {
-                                label: `→ ${t("devices.dirSendOnly")}`,
-                                cls: "bg-[var(--loom-warn-soft)] text-[var(--loom-warn)]"
-                              }
-                            : {
-                                label: `⏸ ${t("devices.dirPaused")}`,
-                                cls: "bg-[var(--loom-surface-subtle)] text-[var(--loom-text-muted)]"
-                              }
-                        : null;
-                    const delivery = policy?.delivery;
-                    const deliveryBadge =
-                      delivery && delivery.mode !== "library_only"
-                        ? delivery.mode === "new_copy"
-                          ? {
-                              label: t("delivery.badgeNewCopy"),
-                              cls: "border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] text-[var(--loom-text-secondary)]"
-                            }
-                          : delivery.overwriteStrategy === "ai_consolidate"
-                            ? {
-                                label: t("delivery.badgeAi"),
-                                cls: "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                              }
-                            : {
-                                label: t("delivery.badgeBaseline", {
-                                  device: resolveBaselineDeviceName(
-                                    delivery.baselineDeviceId,
-                                    peer.name
-                                  )
-                                }),
-                                cls: "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                              }
-                        : null;
+                    const isPaused = peer.policy?.direction === "paused";
+                    const relayEnabled = peer.policy?.relayEnabled ?? true;
+                    const isInboundChannel =
+                      peer.online &&
+                      peer.latencyMs === null &&
+                      peer.compatibilityDetail === "Connected via inbound LAN sync";
+                    const matchingRoutesCount =
+                      peer.routeCount ??
+                      routes.filter(
+                        (r) => r.source.deviceId === peer.id || r.target.deviceId === peer.id
+                      ).length;
+
                     return (
                       <div key={peer.id}>
                         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
@@ -696,7 +669,7 @@ export function DevicesModule() {
                                 {peer.name}
                               </span>
                               <span className="text-xs text-[var(--loom-text-muted)]">
-                                {platformText(peer.platform, t)}
+                                {platformLabel(peer.platform, t)}
                               </span>
                               {compatibilityLabel(peer) && (
                                 <span
@@ -709,36 +682,40 @@ export function DevicesModule() {
                                   {compatibilityLabel(peer)}
                                 </span>
                               )}
-                              {directionBadge && (
-                                <span
-                                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${directionBadge.cls}`}
-                                >
-                                  {directionBadge.label}
+                              {isPaused && (
+                                <span className="inline-flex items-center rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-text-muted)]">
+                                  ⏸ {t("devices.dirPaused")}
                                 </span>
                               )}
-                              {hasCustomScope && (
+                              {relayEnabled && (
                                 <span className="inline-flex items-center rounded-md bg-[var(--loom-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--loom-accent-text)]">
-                                  {t("devices.customScopeBadge")}
-                                </span>
-                              )}
-                              {deliveryBadge && (
-                                <span
-                                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${deliveryBadge.cls}`}
-                                >
-                                  {deliveryBadge.label}
+                                  {t("devices.relayBadge")}
                                 </span>
                               )}
                             </div>
+
                             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 pl-4 text-xs text-[var(--loom-text-muted)]">
                               <span className="break-all font-mono">{peer.baseUrl}</span>
-                              <span title={peer.lastError ?? undefined}>
-                                {peer.online
-                                  ? peer.latencyMs !== null
-                                    ? `${peer.latencyMs} ms`
-                                    : peer.compatibilityDetail === "Connected via inbound LAN sync"
-                                      ? t("devices.onlineInbound")
-                                      : t("devices.online")
-                                  : t("devices.offline")}
+                              <span
+                                title={peer.lastError ?? undefined}
+                                className="inline-flex items-center gap-1"
+                              >
+                                {peer.online ? (
+                                  peer.latencyMs !== null ? (
+                                    <span>{peer.latencyMs} ms</span>
+                                  ) : isInboundChannel ? (
+                                    <>
+                                      <span className="text-[var(--loom-success)]">
+                                        {t("devices.onlineInbound")}
+                                      </span>
+                                      <InfoTooltip text={t("devices.onlineInboundTip")} />
+                                    </>
+                                  ) : (
+                                    <span>{t("devices.online")}</span>
+                                  )
+                                ) : (
+                                  <span>{t("devices.offline")}</span>
+                                )}
                               </span>
                               <span className="font-mono">
                                 ↑{peer.pushedBundles} ↓{peer.pulledBundles}
@@ -746,14 +723,39 @@ export function DevicesModule() {
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => openRoutesForDevice(peer.id)}
+                            >
+                              <span>{t("devices.routesCountBtn", { count: matchingRoutesCount })}</span>
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </ActionButton>
                             <ActionButton
                               size="sm"
                               variant="ghost"
-                              onClick={() => setPolicyPeerId(peer.id)}
+                              disabled={isToggling}
+                              onClick={() => void handleTogglePeerPause(peer)}
                             >
-                              <SlidersHorizontal className="h-3.5 w-3.5" />
-                              <span>{t("devices.policyBtn")}</span>
+                              {isPaused ? (
+                                <Play className="h-3.5 w-3.5 text-[var(--loom-success)]" />
+                              ) : (
+                                <Pause className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
+                              )}
+                              <span>{isPaused ? t("devices.resumeBtn") : t("devices.pauseBtn")}</span>
+                            </ActionButton>
+                            <ActionButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={isToggling}
+                              onClick={() => void handleTogglePeerRelay(peer)}
+                              className={
+                                relayEnabled ? "text-[var(--loom-accent-text)]" : undefined
+                              }
+                            >
+                              <Share2 className="h-3.5 w-3.5" />
+                              <span>{t("devices.relayToggleBtn")}</span>
                             </ActionButton>
                             <ActionButton
                               size="sm"
@@ -819,18 +821,11 @@ export function DevicesModule() {
                       value={diagTarget}
                       onChange={(e) => setDiagTarget(e.target.value)}
                       placeholder={t("devices.diagnosePlaceholder")}
-                      className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none"
+                      className="h-10 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-[13px] text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9"
                     />
-                    <ActionButton
-                      type="submit"
-                      size="sm"
-                      variant="secondary"
-                      disabled={manualDiagnosing}
-                    >
+                    <ActionButton type="submit" size="sm" variant="secondary" disabled={manualDiagnosing}>
                       <span>
-                        {manualDiagnosing
-                          ? t("devices.diagnoseRunning")
-                          : t("devices.diagnoseStart")}
+                        {manualDiagnosing ? t("devices.diagnoseRunning") : t("devices.diagnoseStart")}
                       </span>
                     </ActionButton>
                   </form>
@@ -908,13 +903,6 @@ export function DevicesModule() {
           </div>
         </div>
       </ModalDialog>
-
-      <PeerPolicyModal
-        open={Boolean(activePolicyPeer)}
-        peer={activePolicyPeer}
-        localDeviceName={network?.localDeviceName ?? t("devices.localDeviceFallback")}
-        onClose={() => setPolicyPeerId(null)}
-      />
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { detectClientOs, detectClientRuntime } from "../lib/clientEnv";
 import { formatRelativeIso } from "../lib/format";
@@ -49,6 +51,8 @@ describe("i18n catalog, locale resolution, and client runtime detection", () => 
     expect(translate("en", "sessions.syncDetail", { pushed: 2, pulled: 5 })).toBe(
       "Pushed 2 · Pulled 5"
     );
+    expect(translate("zh-CN", "routes.sameDeviceSameAppWarn")).toContain("同一设备");
+    expect(translate("en", "routes.sameDeviceSameAppWarn")).toContain("same device");
   });
 
   it("distinguishes macOS, Windows, and Linux desktop apps via detectClientRuntime", () => {
@@ -187,5 +191,45 @@ describe("i18n catalog, locale resolution, and client runtime detection", () => 
     expect(enVal.issues[0].message).not.toMatch(/[\u4e00-\u9fff]/);
     const zhVal = validateAdapterYamlLocal("", "zh-CN");
     expect(zhVal.issues[0].message).toContain("不能为空");
+  });
+
+  it("has zero missing and zero unused i18n keys across src/", () => {
+    const srcRoot = path.resolve(import.meta.dirname, "..");
+    const defined = new Set(Object.keys(MESSAGES["zh-CN"]));
+    const used = new Set<string>();
+    const keyRe = /(?:\bt|translate)\(\s*(?:locale\s*,\s*)?"([a-zA-Z0-9_.-]+)"|labelKey:\s*"([a-zA-Z0-9_.-]+)"/g;
+
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name !== "__tests__") {
+            walk(full);
+          }
+          continue;
+        }
+        if (!/\.tsx?$/.test(entry.name) || full.endsWith(path.join("lib", "i18n.ts"))) {
+          continue;
+        }
+        const content = fs.readFileSync(full, "utf8");
+        for (const m of content.matchAll(keyRe)) {
+          const k = m[1] || m[2];
+          if (k) {
+            used.add(k);
+          }
+        }
+        for (const k of defined) {
+          if (content.includes(`"${k}"`) || content.includes(`'${k}'`)) {
+            used.add(k);
+          }
+        }
+      }
+    };
+    walk(srcRoot);
+
+    const missing = [...used].filter((k) => !defined.has(k)).sort();
+    const unused = [...defined].filter((k) => !used.has(k)).sort();
+    expect(missing).toEqual([]);
+    expect(unused).toEqual([]);
   });
 });

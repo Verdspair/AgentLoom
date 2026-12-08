@@ -165,16 +165,18 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
   - 当协议区间有交集时自动按最高共同协议互通（界面标注「兼容」）；仅当主协议区间无交集时清晰提示版本不兼容并安全跳过该节点，不影响其他设备同步。
 
 
-### 3. 去中心化多跳同步（Gossip）
+### 3. 去中心化多跳同步（Gossip）、`SyncRoute` LWW 复制与非对称 NAT 目录推送
 - 所有节点地位完全平等，不依赖中心协调器或云端账号。
-- 对等同步列表同时汇总本地 `outbox/` 与已校验入库的 `inbox/` 同步包，支持 `A ↔ B ↔ C` 多跳接力扩散；受 `PairSyncPolicy`（方向、4 级范围与 `relayEnabled` 开关）与 `materialized-ledger.json` 防回环账本保护，并可通过 `/api/v1/peer/policies` 与 `/api/v1/peer/catalog-summary` 实现全网 LWW 策略同步与按需预过滤。
+- 对等同步列表同时汇总本地 `outbox/` 与已校验入库的 `inbox/` 同步包，支持 `A ↔ B ↔ C` 多跳接力扩散；受 `PairSyncPolicy`（设备对暂停/恢复与 `relayEnabled` 中转开关）、`MeshPolicyStore` 中的以 AI 应用为中心 **`SyncRoute`**（支持一对多扇出、同设备跨应用路线、软删除墓碑与 `LwwStamp`）以及 `materialized-ledger.json` 防回环账本保护。
+- `/api/v1/routes` 与 `/api/v1/routes/{id}` 提供路线增删改查、目标 `new_dir` 目录创建与路线驱动补发回放；`MeshPolicyStore`（含 `pair_policies`、`adapter_scopes` 与 `sync_routes`）经 `PeerInfo.policyDigest` 触发增量比对，通过 `/api/v1/peer/policies` 实现全网 LWW 自动收敛，并结合 `/api/v1/peer/catalog-summary` 实现按需预过滤。
+- **非对称双层 NAT 入站目录推送与非阻塞策略同步**：在二级路由等单向可达场景下，出站端在同步周期通过 `pushed_catalog_digest` 检测变化后主动调用 `POST /api/v1/peer/catalog-summary` 推送本机目录摘要，被连端写入 `remote_catalog_cache` 并为 180 秒 TTL 内的入站活跃节点直接返回实时目录；策略与路线变更通过 `push_mesh_policies_to_peers` 对仅入站节点执行非阻塞后台投递，不拖慢控制面响应。
 
 
-### 4. 零 SSH 互联与零手敲上手体验
-- 设备互联完全基于内置 mDNS（UDP `5353`）与局域网 HTTP/JSON（TCP `18790`），不依赖 SSH、云账号或第三方中转。
-- 新设备首页空状态自动执行一次静默三层局域网发现（`POST /api/v1/peers/discover`），附近设备直接提供「一键连接」。
-- 对等节点暴露 `/api/v1/peer/adapter-templates`、`/api/v1/peer/policies` 与 `/api/v1/peer/catalog-summary`，支持对等脱敏规则一键复用、单/双向与 4 级内容同步策略（含目标落盘模式）全网 LWW 自动同步。
-- 「设备」页整合为单页结构（本机地址、连接与发现、原地展开诊断、每设备「同步规则」弹窗，右上角提供支持点击配置方向的「拓扑视图」与「手机扫码」离线 SVG 二维码弹窗）；桌面端所有目录输入均集成原生「选择文件夹」弹窗（`tauri-plugin-dialog`）。
+### 4. 零 SSH 互联、入站感知与零手敲上手体验
+- 设备互联完全基于内置 mDNS（UDP `5353`）、UDP 局域网广播（UDP `18791`）与局域网 HTTP/JSON（TCP `18790`），不依赖 SSH、云账号或第三方中转。
+- 新设备首页空状态自动执行一次静默三层局域网发现（`POST /api/v1/peers/discover`），附近设备直接提供「一键连接」。`POST /api/v1/peers`、`POST /api/v1/peers/discover` 与 `POST /api/v1/network/diagnose` 均具备**入站通道感知能力**：识别到活跃 `inbound_peers` 时直接标为在线，发现列表附带入站节点，网络诊断补充 `Inbound Bidirectional Channel` 说明无需反向 TCP 直连即可双向同步。
+- 对等节点暴露 `/api/v1/peer/adapter-templates`、`/api/v1/peer/policies` 与 `/api/v1/peer/catalog-summary`，支持对等脱敏规则一键复用，以及围绕「来源设备/AI 应用 → 目标设备/会话库或 AI 应用」的 `SyncRoute` 全网 LWW 自动同步与路线驱动自动落盘（含跨应用安全 UHL 接力、`ai_consolidate` 整理与 `new_dir` 自动建目录）。
+- 「设备」页整合为精简单页结构（本机地址、连接与发现、原地展开诊断、每设备行内「暂停/恢复」与「中转」切换开关、入站通道感知「在线 · 入站通道」提示以及直达筛选视图的「同步路线 (N)」快捷按钮；已移除旧版每设备「同步规则」弹窗，右上角保留点击节点或连线可直接跳转并筛选「同步 → 同步路线」的「拓扑视图」与「手机扫码」离线 SVG 二维码弹窗）；桌面端所有目录输入均集成原生「选择文件夹」弹窗（`tauri-plugin-dialog`）。
 
 
 ### 5. 三层复合发现与非对称 NAT 双向在线感知

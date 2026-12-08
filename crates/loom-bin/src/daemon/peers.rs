@@ -359,6 +359,7 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 .mesh_policies()
                 .effective_pair(&rt.profile.device_id, &p.id)
                 .view_for(&rt.profile.device_id, &p.id);
+            let route_count = rt.engine.mesh_policies().routes_for_device(&p.id).len();
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -380,7 +381,8 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 "compatibility": compat_level,
                 "compatibilityDetail": compat_detail,
                 "addedAt": format_utc_millis(p.added_at),
-                "policy": policy
+                "policy": policy,
+                "routeCount": route_count
             })
         })
         .collect();
@@ -416,7 +418,8 @@ pub(super) async fn get_peers(State(state): State<AppState>) -> Json<Value> {
                 .engine
                 .mesh_policies()
                 .effective_pair(&rt.profile.device_id, &inbound.device_id)
-                .view_for(&rt.profile.device_id, &inbound.device_id)
+                .view_for(&rt.profile.device_id, &inbound.device_id),
+            "routeCount": rt.engine.mesh_policies().routes_for_device(&inbound.device_id).len()
         }));
     }
 

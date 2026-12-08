@@ -3,6 +3,7 @@ mod consolidate;
 mod delivery;
 mod peers;
 mod policies;
+mod routes;
 mod sessions;
 mod settings;
 mod workspaces;
@@ -116,7 +117,7 @@ pub(super) struct DaemonRuntime {
     pub last_diagnostic_steps: Vec<Value>,
     pub last_roam_scan_at: Option<DateTime<Utc>>,
     pub remote_catalog_cache: BTreeMap<String, (DateTime<Utc>, CatalogSummaryResponse)>,
-    pub pushed_catalog_digest: BTreeMap<String, String>,
+    pub pushed_catalog_digest: BTreeMap<String, (String, DateTime<Utc>)>,
     pub(self) bundle_index_cache: Option<(Vec<String>, delivery::BundleMetadataIndex)>,
 }
 
@@ -222,6 +223,7 @@ impl AppState {
             }
             let _ = SyncPipeline::ingest_inbox(&mut rt.engine);
             delivery::retry_queued_deliveries(&mut rt);
+            delivery::apply_local_same_device_routes(&mut rt);
             let known_bundle_ids = rt.engine.store.list_all_bundle_ids().unwrap_or_default();
             let peers = rt.peers.clone();
             (captured, known_bundle_ids, peers)
@@ -289,6 +291,7 @@ impl AppState {
                 {
                     let mut rt = self.runtime.lock().expect("runtime mutex");
                     let before_pairs = rt.engine.mesh_policies().pair_policies.clone();
+                    let before_routes = rt.engine.mesh_policies().sync_routes.clone();
                     if rt
                         .engine
                         .merge_remote_policies(&local_device_id, &remote_store)
@@ -299,6 +302,7 @@ impl AppState {
                             &local_device_id,
                         );
                         let after_pairs = rt.engine.mesh_policies().pair_policies.clone();
+                        let after_routes = rt.engine.mesh_policies().sync_routes.clone();
                         let changed_peers = delivery::changed_peer_ids_for_local(
                             &local_device_id,
                             &before_pairs,
@@ -306,6 +310,14 @@ impl AppState {
                         );
                         for changed_peer_id in changed_peers {
                             delivery::replay_auto_delivery_for_peer(&mut rt, &changed_peer_id);
+                        }
+                        let changed_routes = delivery::changed_routes_for_local(
+                            &local_device_id,
+                            &before_routes,
+                            &after_routes,
+                        );
+                        for route in changed_routes {
+                            delivery::replay_auto_delivery_for_route(&mut rt, &route);
                         }
                     }
                 }
@@ -329,9 +341,15 @@ impl AppState {
                 );
                 let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
                 let digest = loom_core::store::sha256_prefixed(val.to_string().as_bytes());
-                if rt.pushed_catalog_digest.get(&peer.id).map(String::as_str)
-                    != Some(digest.as_str())
-                {
+                let now = Utc::now();
+                let needs_push = match rt.pushed_catalog_digest.get(&peer.id) {
+                    Some((prev_digest, last_pushed_at)) => {
+                        prev_digest.as_str() != digest.as_str()
+                            || (now - *last_pushed_at).num_seconds() >= 90
+                    }
+                    None => true,
+                };
+                if needs_push {
                     Some((digest, val))
                 } else {
                     None
@@ -345,7 +363,23 @@ impl AppState {
                     .unwrap_or(false)
             {
                 let mut rt = self.runtime.lock().expect("runtime mutex");
-                rt.pushed_catalog_digest.insert(peer.id.clone(), cat_digest);
+                rt.pushed_catalog_digest
+                    .insert(peer.id.clone(), (cat_digest, Utc::now()));
+            }
+
+            let mut remote_catalog_summary: Option<CatalogSummaryResponse> = None;
+            if let Ok(Some(remote_cat_val)) = self
+                .peer_client
+                .fetch_catalog_summary_json(&peer.base_url)
+                .await
+                && let Ok(mut parsed_cat) =
+                    serde_json::from_value::<CatalogSummaryResponse>(remote_cat_val)
+            {
+                parsed_cat.cached_offline = false;
+                remote_catalog_summary = Some(parsed_cat.clone());
+                let mut rt = self.runtime.lock().expect("runtime mutex");
+                rt.remote_catalog_cache
+                    .insert(peer.id.clone(), (Utc::now(), parsed_cat));
             }
 
             let pair_policy = {
@@ -407,42 +441,47 @@ impl AppState {
             if inbound_enabled {
                 let prefiltered_allowed_bundles: Option<std::collections::BTreeSet<String>> =
                     if inbound_rule.mode == "selected" && !pair_policy.relay_enabled {
-                        self.peer_client
-                            .fetch_catalog_summary_json(&peer.base_url)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|v| serde_json::from_value::<CatalogSummaryResponse>(v).ok())
-                            .map(|summary| {
-                                let mut allowed = std::collections::BTreeSet::new();
-                                for app in &summary.apps {
-                                    for ws in &app.workspaces {
-                                        for sess in &ws.sessions {
-                                            if inbound_rule.allows_record(
-                                                &app.adapter_id,
-                                                &ws.workspace_id,
-                                                Some(&sess.session_ref),
-                                                false,
-                                            ) && let Some(ref bid) = sess.bundle_id
-                                            {
-                                                allowed.insert(bid.clone());
-                                            }
-                                        }
-                                    }
-                                    for sess in &app.standalone_sessions {
-                                        if inbound_rule.allows_record(
+                        remote_catalog_summary.as_ref().map(|summary| {
+                            let rt = self.runtime.lock().expect("runtime mutex");
+                            let policies = rt.engine.mesh_policies();
+                            let summary_origin = if summary.device_id.is_empty() {
+                                peer.id.as_str()
+                            } else {
+                                summary.device_id.as_str()
+                            };
+                            let mut allowed = std::collections::BTreeSet::new();
+                            for app in &summary.apps {
+                                for ws in &app.workspaces {
+                                    for sess in &ws.sessions {
+                                        if policies.allows_record_inbound_for_catalog(
+                                            &local_device_id,
+                                            &peer.id,
+                                            summary_origin,
                                             &app.adapter_id,
-                                            &sess.workspace_id,
+                                            &ws.workspace_id,
                                             Some(&sess.session_ref),
-                                            true,
                                         ) && let Some(ref bid) = sess.bundle_id
                                         {
                                             allowed.insert(bid.clone());
                                         }
                                     }
                                 }
-                                allowed
-                            })
+                                for sess in &app.standalone_sessions {
+                                    if policies.allows_record_inbound_for_catalog(
+                                        &local_device_id,
+                                        &peer.id,
+                                        summary_origin,
+                                        &app.adapter_id,
+                                        &sess.workspace_id,
+                                        Some(&sess.session_ref),
+                                    ) && let Some(ref bid) = sess.bundle_id
+                                    {
+                                        allowed.insert(bid.clone());
+                                    }
+                                }
+                            }
+                            allowed
+                        })
                     } else {
                         None
                     };
@@ -579,6 +618,14 @@ pub fn build_router(state: AppState, enable_webui: bool, webui_dist: Option<&Pat
             get(peers::get_peer_bundle_by_id),
         )
         .route("/api/v1/policies", get(policies::get_policies))
+        .route(
+            "/api/v1/routes",
+            get(routes::get_routes).post(routes::post_route),
+        )
+        .route(
+            "/api/v1/routes/{id}",
+            put(routes::put_route).delete(routes::delete_route),
+        )
         .route(
             "/api/v1/catalog/summary",
             get(policies::get_local_catalog_summary),
@@ -2776,5 +2823,658 @@ sources:
         assert_eq!(peers[0]["online"], true);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_routes_one_to_many_cross_app_new_dir_and_same_device_e2e() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_win = tmp.path().join("node-win");
+        let data_mac = tmp.path().join("node-mac");
+        let agent_a_win = tmp.path().join("agent-a-win");
+        let agent_a_mac = tmp.path().join("agent-a-mac");
+        let agent_b_mac = tmp.path().join("agent-b-mac");
+        let mac_alpha_ws = tmp.path().join("mac-projects").join("proj-alpha");
+        let mac_local_ws = tmp.path().join("mac-projects").join("mac-local");
+        let mac_projects_parent = tmp.path().join("mac-projects");
+        std::fs::create_dir_all(&agent_a_win).unwrap();
+        std::fs::create_dir_all(&agent_a_mac).unwrap();
+        std::fs::create_dir_all(&agent_b_mac).unwrap();
+        std::fs::create_dir_all(&mac_alpha_ws).unwrap();
+        std::fs::create_dir_all(&mac_local_ws).unwrap();
+
+        let state_win = AppState::open(&DaemonConfig {
+            data_dir: data_win,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let state_mac = AppState::open(&DaemonConfig {
+            data_dir: data_mac,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let win_id = state_win.runtime.lock().unwrap().profile.device_id.clone();
+        let mac_id = state_mac.runtime.lock().unwrap().profile.device_id.clone();
+
+        let listener_win = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_win = listener_win.local_addr().unwrap();
+        let srv_win = tokio::spawn(async move {
+            let _ = axum::serve(listener_win, build_router(state_win, false, None)).await;
+        });
+
+        let listener_mac = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_mac = listener_mac.local_addr().unwrap();
+        let srv_mac = tokio::spawn(async move {
+            let _ = axum::serve(listener_mac, build_router(state_mac, false, None)).await;
+        });
+
+        let base_win = format!("http://{addr_win}");
+        let base_mac = format!("http://{addr_mac}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let agent_a_yaml = "version: 1\nkind: Adapter\nid: demo-agent-a\nroots:\n  agent-a-data: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agent-a-data\n    glob:\n      - '**'\n      - '*.jsonl'\n";
+        let agent_b_yaml = "version: 1\nkind: Adapter\nid: demo-agent-b\nroots:\n  agent-b-data: agentData\nsources:\n  session-log:\n    kind: textLog\n    encoding: utf8-lines\n    rootId: agent-b-data\n    glob:\n      - '**'\n      - '*.jsonl'\n";
+
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Demo Agent A",
+                    "configYaml": agent_a_yaml,
+                    "agentDataDir": agent_a_win.to_string_lossy(),
+                    "syncScope": {
+                        "mode": "selected",
+                        "includeWorkspaces": [],
+                        "includeStandalone": false,
+                        "includeSessions": []
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Demo Agent A",
+                    "configYaml": agent_a_yaml,
+                    "agentDataDir": agent_a_win.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .put(format!("{base_win}/api/v1/adapters/demo-agent-a/scope"))
+                .json(&json!({
+                    "mode": "selected",
+                    "includeWorkspaces": [],
+                    "includeStandalone": false,
+                    "includeSessions": []
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Demo Agent A",
+                    "configYaml": agent_a_yaml,
+                    "agentDataDir": agent_a_mac.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/adapters/save"))
+                .json(&json!({
+                    "displayName": "Demo Agent B",
+                    "configYaml": agent_b_yaml,
+                    "agentDataDir": agent_b_mac.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert_eq!(
+            client
+                .put(format!("{base_mac}/api/v1/workspaces/proj-alpha/mapping"))
+                .json(&json!({
+                    "physicalRoot": mac_alpha_ws.to_string_lossy()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/peers"))
+                .json(&json!({ "baseUrl": base_mac }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/peers"))
+                .json(&json!({ "baseUrl": base_win }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let routes_view_win: Value = client
+            .get(format!("{base_win}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let catalogs = routes_view_win["catalogs"].as_array().unwrap();
+        assert!(catalogs.len() >= 2);
+        assert_eq!(catalogs[0]["deviceId"], win_id);
+        assert_eq!(catalogs[0]["isLocal"], true);
+        let mac_catalog = catalogs
+            .iter()
+            .find(|c| c["deviceId"] == mac_id)
+            .expect("mac catalog visible on win");
+        assert_eq!(mac_catalog["isLocal"], false);
+        assert_eq!(mac_catalog["online"], true);
+        let mac_apps = mac_catalog["apps"].as_array().unwrap();
+        let agent_b_app = mac_apps
+            .iter()
+            .find(|a| a["adapterId"] == "demo-agent-b")
+            .expect("mac demo-agent-b visible on win even with 0 sessions");
+        assert_eq!(agent_b_app["sessionCount"], 0);
+        assert!(mac_apps.iter().any(|a| a["adapterId"] == "demo-agent-a"));
+
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/routes"))
+                .json(&json!({
+                    "source": {
+                        "deviceId": win_id,
+                        "adapterId": "demo-agent-a",
+                        "scopeMode": "selected",
+                        "includeWorkspaces": [],
+                        "includeStandalone": false,
+                        "includeSessions": []
+                    },
+                    "target": {
+                        "deviceId": mac_id,
+                        "targetKind": "adapter",
+                        "targetAdapterId": "demo-agent-a"
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/routes"))
+                .json(&json!({
+                    "source": {
+                        "deviceId": mac_id,
+                        "adapterId": "demo-agent-a",
+                        "scopeMode": "all"
+                    },
+                    "target": {
+                        "deviceId": mac_id,
+                        "targetKind": "adapter",
+                        "targetAdapterId": "demo-agent-a"
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/routes"))
+                .json(&json!({
+                    "source": {
+                        "deviceId": mac_id,
+                        "adapterId": "demo-agent-a",
+                        "scopeMode": "all"
+                    },
+                    "target": {
+                        "deviceId": mac_id,
+                        "targetKind": "adapter"
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/routes"))
+                .json(&json!({
+                    "source": {
+                        "deviceId": win_id,
+                        "adapterId": "demo-agent-a",
+                        "scopeMode": "all"
+                    },
+                    "target": {
+                        "deviceId": mac_id,
+                        "targetKind": "adapter",
+                        "targetAdapterId": "demo-agent-b",
+                        "workspaceMode": "new_dir",
+                        "targetWorkspacePath": mac_projects_parent.to_string_lossy(),
+                        "newWorkspaceName": "../escape"
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        let route1_res: Value = client
+            .post(format!("{base_win}/api/v1/routes"))
+            .json(&json!({
+                "name": "Win Demo Agent A proj-alpha -> Mac Demo Agent A",
+                "source": {
+                    "deviceId": win_id,
+                    "adapterId": "demo-agent-a",
+                    "scopeMode": "selected",
+                    "includeWorkspaces": ["proj-alpha"],
+                    "includeStandalone": false,
+                    "includeSessions": []
+                },
+                "target": {
+                    "deviceId": mac_id,
+                    "targetKind": "adapter",
+                    "targetAdapterId": "demo-agent-a",
+                    "workspaceMode": "auto_match"
+                },
+                "direction": "bidirectional",
+                "writeMode": "overwrite",
+                "overwriteStrategy": "baseline_device",
+                "baselineDeviceId": win_id
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let route1_id = route1_res["route"]["routeId"].as_str().unwrap().to_string();
+        assert!(!route1_id.is_empty());
+
+        let route2_res: Value = client
+            .post(format!("{base_win}/api/v1/routes"))
+            .json(&json!({
+                "name": "Win Demo Agent A proj-alpha -> Mac Demo Agent B proj-alpha-v2",
+                "source": {
+                    "deviceId": win_id,
+                    "adapterId": "demo-agent-a",
+                    "scopeMode": "selected",
+                    "includeWorkspaces": ["proj-alpha"],
+                    "includeStandalone": false,
+                    "includeSessions": []
+                },
+                "target": {
+                    "deviceId": mac_id,
+                    "targetKind": "adapter",
+                    "targetAdapterId": "demo-agent-b",
+                    "workspaceMode": "new_dir",
+                    "targetWorkspacePath": mac_projects_parent.to_string_lossy(),
+                    "newWorkspaceName": "proj-alpha-v2"
+                },
+                "direction": "one_way",
+                "writeMode": "new_copy"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let route2_id = route2_res["route"]["routeId"].as_str().unwrap().to_string();
+        assert!(!route2_id.is_empty());
+
+        let route3_res: Value = client
+            .post(format!("{base_mac}/api/v1/routes"))
+            .json(&json!({
+                "name": "Mac Demo Agent A -> Mac Demo Agent B local-handoff",
+                "source": {
+                    "deviceId": mac_id,
+                    "adapterId": "demo-agent-a",
+                    "scopeMode": "selected",
+                    "includeWorkspaces": ["mac-local"],
+                    "includeStandalone": false,
+                    "includeSessions": []
+                },
+                "target": {
+                    "deviceId": mac_id,
+                    "targetKind": "adapter",
+                    "targetAdapterId": "demo-agent-b",
+                    "workspaceMode": "new_dir",
+                    "targetWorkspacePath": mac_projects_parent.to_string_lossy(),
+                    "newWorkspaceName": "local-handoff"
+                },
+                "direction": "one_way",
+                "writeMode": "new_copy"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let route3_id = route3_res["route"]["routeId"].as_str().unwrap().to_string();
+        assert!(!route3_id.is_empty());
+        let mac_local_handoff_dir = mac_projects_parent.join("local-handoff");
+        assert!(mac_local_handoff_dir.is_dir());
+
+        let peers_win: Value = client
+            .get(format!("{base_win}/api/v1/peers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mac_peer_entry = peers_win["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == mac_id)
+            .unwrap();
+        assert_eq!(mac_peer_entry["routeCount"], 3);
+
+        let win_alpha_line1 = serde_json::to_string(&json!({
+            "type": "session",
+            "id": "sess-win-alpha",
+            "cwd": r"C:\Users\alice\work\proj-alpha"
+        }))
+        .unwrap();
+        let win_alpha_line2 = serde_json::to_string(&json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": r"Inspect C:\Users\alice\work\proj-alpha\src\main.rs for Alpha alignment"
+            }
+        }))
+        .unwrap();
+        std::fs::write(
+            agent_a_win.join("chat-alpha.jsonl"),
+            format!("{win_alpha_line1}\n{win_alpha_line2}\n"),
+        )
+        .unwrap();
+
+        let win_other_line1 = serde_json::to_string(&json!({
+            "type": "session",
+            "id": "sess-win-other",
+            "cwd": r"C:\Users\alice\work\secret-other"
+        }))
+        .unwrap();
+        let win_other_line2 = serde_json::to_string(&json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": "Private non-alpha note must never leak"
+            }
+        }))
+        .unwrap();
+        std::fs::write(
+            agent_a_win.join("chat-other.jsonl"),
+            format!("{win_other_line1}\n{win_other_line2}\n"),
+        )
+        .unwrap();
+
+        let mac_local_line1 = serde_json::to_string(&json!({
+            "type": "session",
+            "id": "sess-mac-local",
+            "cwd": mac_local_ws.to_string_lossy()
+        }))
+        .unwrap();
+        let mac_local_line2 = serde_json::to_string(&json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": "Same-machine cross-app handoff test"
+            }
+        }))
+        .unwrap();
+        std::fs::write(
+            agent_a_mac.join("chat-mac-local.jsonl"),
+            format!("{mac_local_line1}\n{mac_local_line2}\n"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_win}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_mac}/api/v1/sync/now"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+
+        let delivered_native = agent_a_mac.join("chat-alpha.jsonl");
+        assert!(delivered_native.exists());
+        let native_content = std::fs::read_to_string(&delivered_native).unwrap();
+        let expected_mac_prefix = mac_alpha_ws.to_string_lossy().to_string();
+        assert!(native_content.contains(&expected_mac_prefix));
+        assert!(!native_content.contains(r"C:\Users\alice\work\proj-alpha"));
+        assert!(!agent_a_mac.join("chat-other.jsonl").exists());
+
+        let mac_sessions: Value = client
+            .get(format!("{base_mac}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mac_sess_list = mac_sessions.as_array().unwrap();
+        assert!(
+            mac_sess_list
+                .iter()
+                .any(|s| s["workspaceId"] == "proj-alpha")
+        );
+        assert!(
+            !mac_sess_list
+                .iter()
+                .any(|s| s["workspaceId"] == "secret-other")
+        );
+
+        let alpha_v2_dir = mac_projects_parent.join("proj-alpha-v2");
+        assert!(alpha_v2_dir.is_dir());
+        let alpha_v2_handoffs = alpha_v2_dir.join(".agentloom").join("handoffs");
+        assert!(alpha_v2_handoffs.is_dir());
+        let alpha_v2_files: Vec<_> = std::fs::read_dir(&alpha_v2_handoffs)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(alpha_v2_files.len(), 1);
+        let alpha_handoff_txt = std::fs::read_to_string(alpha_v2_files[0].path()).unwrap();
+        assert!(alpha_handoff_txt.contains("agentloom_session_header"));
+        assert!(alpha_handoff_txt.contains("agentloom_uhl_record"));
+
+        let local_handoffs_dir = mac_local_handoff_dir.join(".agentloom").join("handoffs");
+        assert!(local_handoffs_dir.is_dir());
+        let local_handoff_files: Vec<_> = std::fs::read_dir(&local_handoffs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(local_handoff_files.len(), 1);
+        let local_handoff_txt = std::fs::read_to_string(local_handoff_files[0].path()).unwrap();
+        assert!(local_handoff_txt.contains("agentloom_session_header"));
+        assert!(local_handoff_txt.contains("Same-machine cross-app handoff test"));
+
+        assert_eq!(std::fs::read_dir(&agent_b_mac).unwrap().count(), 0);
+
+        let mac_workspaces: Value = client
+            .get(format!("{base_mac}/api/v1/workspaces"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_items = mac_workspaces["workspaces"].as_array().unwrap();
+        assert!(ws_items.iter().any(|w| w["id"] == "proj-alpha-v2"));
+        assert!(ws_items.iter().any(|w| w["id"] == "local-handoff"));
+
+        let put_res = client
+            .put(format!("{base_win}/api/v1/routes/{route2_id}"))
+            .json(&json!({
+                "name": "Renamed Route 2",
+                "source": {
+                    "deviceId": win_id,
+                    "adapterId": "demo-agent-a",
+                    "scopeMode": "selected",
+                    "includeWorkspaces": ["proj-alpha"],
+                    "includeStandalone": false,
+                    "includeSessions": []
+                },
+                "target": {
+                    "deviceId": mac_id,
+                    "targetKind": "adapter",
+                    "targetAdapterId": "demo-agent-b",
+                    "workspaceMode": "new_dir",
+                    "targetWorkspacePath": mac_projects_parent.to_string_lossy(),
+                    "newWorkspaceName": "proj-alpha-v2"
+                },
+                "direction": "one_way",
+                "writeMode": "new_copy"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), reqwest::StatusCode::OK);
+        let put_body: Value = put_res.json().await.unwrap();
+        assert_eq!(put_body["route"]["name"], "Renamed Route 2");
+
+        let del_res = client
+            .delete(format!("{base_win}/api/v1/routes/{route2_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+        let del_body: Value = del_res.json().await.unwrap();
+        assert_eq!(del_body["deleted"], true);
+        assert_eq!(del_body["routeId"], route2_id);
+
+        assert_eq!(
+            client
+                .delete(format!("{base_win}/api/v1/routes/{route2_id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let mac_routes_after: Value = client
+            .get(format!("{base_mac}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mac_route_ids: Vec<&str> = mac_routes_after["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["routeId"].as_str())
+            .collect();
+        assert!(!mac_route_ids.contains(&route2_id.as_str()));
+        assert!(mac_route_ids.contains(&route1_id.as_str()));
+        assert!(mac_route_ids.contains(&route3_id.as_str()));
+
+        srv_win.abort();
+        srv_mac.abort();
     }
 }

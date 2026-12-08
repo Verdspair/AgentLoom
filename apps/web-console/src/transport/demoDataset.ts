@@ -5,6 +5,7 @@ import type {
   OverviewResponse,
   PeerSummary,
   SettingsResponse,
+  SyncRoute,
   WorkspacesResponse
 } from "../types/loom";
 
@@ -15,6 +16,7 @@ export interface DemoStoreSnapshot {
   conflicts: ConflictsResponse;
   network: NetworkResponse;
   peers: PeerSummary[];
+  routes: SyncRoute[];
   settings: SettingsResponse;
 }
 
@@ -931,6 +933,110 @@ export function createInitialDemoState(): DemoStoreSnapshot {
         catalogState: "ready",
         observedAt: nowIso
       }
-    }
+    },
+    routes: [
+      {
+        routeId: "route_demo_01",
+        name: null,
+        deleted: false,
+        source: {
+          deviceId: "dev_alice_mac",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: ["demo-app"],
+          includeStandalone: false,
+          includeSessions: []
+        },
+        target: {
+          deviceId: "dev_alice_win",
+          targetKind: "adapter",
+          targetAdapterId: "demo-cli",
+          workspaceMode: "auto_match",
+          targetWorkspaceId: null,
+          targetWorkspacePath: null,
+          newWorkspaceName: null
+        },
+        direction: "bidirectional",
+        writeMode: "overwrite",
+        overwriteStrategy: "baseline_device",
+        baselineDeviceId: "dev_alice_mac",
+        aiConsolidateMode: "discuss_first",
+        missingWorkspaceAction: "wait_mapping",
+        stamp: {
+          updatedAtMs: Date.now() - 12 * 60_000,
+          revision: 2,
+          updatedBy: "dev_alice_mac",
+          updatedByName: "alice-mac"
+        }
+      },
+      {
+        routeId: "route_demo_02",
+        name: null,
+        deleted: false,
+        source: {
+          deviceId: "dev_alice_mac",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: ["demo-app"],
+          includeStandalone: false,
+          includeSessions: []
+        },
+        target: {
+          deviceId: "dev_alice_mac",
+          targetKind: "adapter",
+          targetAdapterId: "demo-ide",
+          workspaceMode: "new_dir",
+          targetWorkspaceId: null,
+          targetWorkspacePath: "/Users/alice/projects",
+          newWorkspaceName: "demo-app-ide"
+        },
+        direction: "one_way",
+        writeMode: "new_copy",
+        overwriteStrategy: "ai_consolidate",
+        baselineDeviceId: null,
+        aiConsolidateMode: "discuss_first",
+        missingWorkspaceAction: "write_handoff",
+        stamp: {
+          updatedAtMs: Date.now() - 6 * 60_000,
+          revision: 1,
+          updatedBy: "dev_alice_mac",
+          updatedByName: "alice-mac"
+        }
+      },
+      {
+        routeId: "route_demo_03",
+        name: null,
+        deleted: false,
+        source: {
+          deviceId: "dev_alice_mac",
+          adapterId: "demo-cli",
+          scopeMode: "all",
+          includeWorkspaces: [],
+          includeStandalone: true,
+          includeSessions: []
+        },
+        target: {
+          deviceId: "dev_alice_android",
+          targetKind: "library",
+          targetAdapterId: null,
+          workspaceMode: "standalone",
+          targetWorkspaceId: null,
+          targetWorkspacePath: null,
+          newWorkspaceName: null
+        },
+        direction: "one_way",
+        writeMode: "library_only",
+        overwriteStrategy: "baseline_device",
+        baselineDeviceId: null,
+        aiConsolidateMode: "discuss_first",
+        missingWorkspaceAction: "write_handoff",
+        stamp: {
+          updatedAtMs: Date.now() - 3 * 60_000,
+          revision: 1,
+          updatedBy: "dev_alice_mac",
+          updatedByName: "alice-mac"
+        }
+      }
+    ]
   };
 }

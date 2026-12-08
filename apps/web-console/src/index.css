@@ -88,11 +88,6 @@ pre,
   border: 1px solid var(--loom-border);
 }
 
-.loom-surface-subtle {
-  background-color: var(--loom-surface-subtle);
-  border: 1px solid var(--loom-border);
-}
-
 .loom-scrollbar::-webkit-scrollbar {
   width: 6px;
   height: 6px;

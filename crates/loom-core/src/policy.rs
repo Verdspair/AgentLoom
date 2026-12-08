@@ -417,6 +417,411 @@ impl SyncedAdapterScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteScopeMode {
+    #[default]
+    All,
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTargetKind {
+    #[default]
+    Library,
+    Adapter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTargetMode {
+    #[default]
+    AutoMatch,
+    SpecificDir,
+    NewDir,
+    Standalone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteDirection {
+    #[default]
+    OneWay,
+    Bidirectional,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteSource {
+    pub device_id: String,
+    pub adapter_id: String,
+    #[serde(default)]
+    pub scope_mode: RouteScopeMode,
+    #[serde(default)]
+    pub include_workspaces: Vec<String>,
+    #[serde(default)]
+    pub include_standalone: bool,
+    #[serde(default)]
+    pub include_sessions: Vec<String>,
+}
+
+impl RouteSource {
+    pub fn normalize(&mut self) {
+        self.device_id = self.device_id.trim().to_string();
+        self.adapter_id = self.adapter_id.trim().to_string();
+        dedup_sorted(&mut self.include_workspaces);
+        dedup_sorted(&mut self.include_sessions);
+    }
+
+    pub fn is_empty_selection(&self) -> bool {
+        self.scope_mode == RouteScopeMode::Selected
+            && self.include_workspaces.is_empty()
+            && !self.include_standalone
+            && self.include_sessions.is_empty()
+    }
+
+    pub fn matches_record(
+        &self,
+        adapter_id: &str,
+        workspace_id: &str,
+        session_ref: Option<&str>,
+        is_standalone: bool,
+    ) -> bool {
+        if self.adapter_id != adapter_id {
+            return false;
+        }
+        if self.scope_mode == RouteScopeMode::All {
+            return true;
+        }
+        if let Some(sref) = session_ref
+            && !sref.trim().is_empty()
+            && self.include_sessions.iter().any(|s| s == sref)
+        {
+            return true;
+        }
+        if is_standalone {
+            return self.include_standalone;
+        }
+        self.include_workspaces.iter().any(|w| w == workspace_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteTarget {
+    pub device_id: String,
+    #[serde(default)]
+    pub target_kind: RouteTargetKind,
+    #[serde(default)]
+    pub target_adapter_id: Option<String>,
+    #[serde(default)]
+    pub workspace_mode: WorkspaceTargetMode,
+    #[serde(default)]
+    pub target_workspace_id: Option<String>,
+    #[serde(default)]
+    pub target_workspace_path: Option<String>,
+    #[serde(default)]
+    pub new_workspace_name: Option<String>,
+}
+
+impl RouteTarget {
+    pub fn normalize(&mut self) {
+        self.device_id = self.device_id.trim().to_string();
+        self.target_adapter_id = self
+            .target_adapter_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.target_workspace_id = self
+            .target_workspace_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.target_workspace_path = self
+            .target_workspace_path
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.new_workspace_name = self
+            .new_workspace_name
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.target_kind == RouteTargetKind::Library {
+            self.target_adapter_id = None;
+            self.workspace_mode = WorkspaceTargetMode::AutoMatch;
+            self.target_workspace_id = None;
+            self.target_workspace_path = None;
+            self.new_workspace_name = None;
+        }
+    }
+
+    pub fn effective_adapter_id(&self, fallback_source_adapter: &str) -> String {
+        self.target_adapter_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_source_adapter.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedRouteDelivery {
+    pub route_id: String,
+    pub target_kind: RouteTargetKind,
+    pub target_adapter_id: String,
+    pub is_cross_app: bool,
+    pub workspace_mode: WorkspaceTargetMode,
+    pub target_workspace_id: Option<String>,
+    pub target_workspace_path: Option<String>,
+    pub new_workspace_name: Option<String>,
+    pub write_mode: DeliveryMode,
+    pub overwrite_strategy: OverwriteStrategy,
+    pub baseline_device_id: Option<String>,
+    pub ai_consolidate_mode: AiConsolidateMode,
+    pub missing_workspace_action: MissingWorkspaceAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRoute {
+    pub route_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    pub source: RouteSource,
+    pub target: RouteTarget,
+    #[serde(default)]
+    pub direction: RouteDirection,
+    #[serde(default)]
+    pub write_mode: DeliveryMode,
+    #[serde(default)]
+    pub overwrite_strategy: OverwriteStrategy,
+    #[serde(default)]
+    pub baseline_device_id: Option<String>,
+    #[serde(default)]
+    pub ai_consolidate_mode: AiConsolidateMode,
+    #[serde(default)]
+    pub missing_workspace_action: MissingWorkspaceAction,
+    #[serde(default)]
+    pub stamp: LwwStamp,
+}
+
+impl SyncRoute {
+    pub fn normalize(&mut self) {
+        self.route_id = self.route_id.trim().to_string();
+        self.name = self
+            .name
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.source.normalize();
+        self.target.normalize();
+        self.baseline_device_id = self
+            .baseline_device_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.target.target_kind == RouteTargetKind::Library {
+            self.write_mode = DeliveryMode::LibraryOnly;
+            if self.direction == RouteDirection::Bidirectional {
+                self.direction = RouteDirection::OneWay;
+            }
+        } else if self.write_mode == DeliveryMode::LibraryOnly {
+            self.write_mode = DeliveryMode::NewCopy;
+        }
+        if self.source.device_id == self.target.device_id
+            && self.direction == RouteDirection::Bidirectional
+        {
+            self.direction = RouteDirection::OneWay;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.deleted && self.direction != RouteDirection::Paused
+    }
+
+    pub fn is_same_device(&self) -> bool {
+        !self.source.device_id.is_empty() && self.source.device_id == self.target.device_id
+    }
+
+    pub fn governs_flow_source(
+        &self,
+        from_device: &str,
+        to_device: &str,
+        adapter_id: &str,
+    ) -> bool {
+        if self.deleted {
+            return false;
+        }
+        let forward_match = self.source.device_id == from_device
+            && self.target.device_id == to_device
+            && self.source.adapter_id == adapter_id;
+        if forward_match {
+            return true;
+        }
+        if (self.direction == RouteDirection::Bidirectional
+            || (self.direction == RouteDirection::Paused
+                && self.target.target_kind == RouteTargetKind::Adapter))
+            && self.target.device_id == from_device
+            && self.source.device_id == to_device
+        {
+            let rev_adapter = self.target.effective_adapter_id(&self.source.adapter_id);
+            return rev_adapter == adapter_id;
+        }
+        false
+    }
+
+    pub fn matches_flow(
+        &self,
+        from_device: &str,
+        to_device: &str,
+        adapter_id: &str,
+        workspace_id: &str,
+        session_ref: Option<&str>,
+        is_standalone: bool,
+    ) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.source.device_id == from_device && self.target.device_id == to_device {
+            return self.source.matches_record(
+                adapter_id,
+                workspace_id,
+                session_ref,
+                is_standalone,
+            );
+        }
+        if self.direction == RouteDirection::Bidirectional
+            && self.target.device_id == from_device
+            && self.source.device_id == to_device
+        {
+            let rev_adapter = self.target.effective_adapter_id(&self.source.adapter_id);
+            if rev_adapter != adapter_id {
+                return false;
+            }
+            if matches!(
+                self.target.workspace_mode,
+                WorkspaceTargetMode::SpecificDir | WorkspaceTargetMode::NewDir
+            ) && let Some(target_ws) = self.target.target_workspace_id.as_deref()
+            {
+                return !is_standalone && workspace_id == target_ws;
+            }
+            if self.target.workspace_mode == WorkspaceTargetMode::Standalone {
+                return is_standalone;
+            }
+            return self.source.matches_record(
+                &self.source.adapter_id,
+                workspace_id,
+                session_ref,
+                is_standalone,
+            );
+        }
+        false
+    }
+
+    pub fn delivery_for_receiver(
+        &self,
+        receiver_device_id: &str,
+        origin_device: &str,
+        source_adapter_id: &str,
+        workspace_id: &str,
+        session_ref: Option<&str>,
+        is_standalone: bool,
+    ) -> Option<ResolvedRouteDelivery> {
+        if !self.matches_flow(
+            origin_device,
+            receiver_device_id,
+            source_adapter_id,
+            workspace_id,
+            session_ref,
+            is_standalone,
+        ) {
+            return None;
+        }
+        if self.target.device_id == receiver_device_id {
+            let target_adapter_id = self.target.effective_adapter_id(&self.source.adapter_id);
+            let is_cross_app = self.target.target_kind == RouteTargetKind::Adapter
+                && target_adapter_id != source_adapter_id;
+            return Some(ResolvedRouteDelivery {
+                route_id: self.route_id.clone(),
+                target_kind: self.target.target_kind,
+                target_adapter_id,
+                is_cross_app,
+                workspace_mode: self.target.workspace_mode,
+                target_workspace_id: self.target.target_workspace_id.clone(),
+                target_workspace_path: self.target.target_workspace_path.clone(),
+                new_workspace_name: self.target.new_workspace_name.clone(),
+                write_mode: self.write_mode,
+                overwrite_strategy: self.overwrite_strategy,
+                baseline_device_id: self.baseline_device_id.clone(),
+                ai_consolidate_mode: self.ai_consolidate_mode,
+                missing_workspace_action: self.missing_workspace_action,
+            });
+        }
+        if self.direction == RouteDirection::Bidirectional
+            && self.source.device_id == receiver_device_id
+            && self.target.device_id == origin_device
+        {
+            let target_adapter_id = self.source.adapter_id.clone();
+            let is_cross_app = target_adapter_id != source_adapter_id;
+            let reverse_ws_id = if self.source.scope_mode == RouteScopeMode::Selected
+                && self.source.include_workspaces.len() == 1
+            {
+                self.source.include_workspaces.first().cloned()
+            } else {
+                None
+            };
+            return Some(ResolvedRouteDelivery {
+                route_id: self.route_id.clone(),
+                target_kind: if self.write_mode == DeliveryMode::LibraryOnly {
+                    RouteTargetKind::Library
+                } else {
+                    RouteTargetKind::Adapter
+                },
+                target_adapter_id,
+                is_cross_app,
+                workspace_mode: WorkspaceTargetMode::AutoMatch,
+                target_workspace_id: reverse_ws_id,
+                target_workspace_path: None,
+                new_workspace_name: None,
+                write_mode: self.write_mode,
+                overwrite_strategy: self.overwrite_strategy,
+                baseline_device_id: self.baseline_device_id.clone(),
+                ai_consolidate_mode: self.ai_consolidate_mode,
+                missing_workspace_action: self.missing_workspace_action,
+            });
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRouteUpsert {
+    #[serde(default)]
+    pub route_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub source: RouteSource,
+    pub target: RouteTarget,
+    #[serde(default)]
+    pub direction: RouteDirection,
+    #[serde(default)]
+    pub write_mode: DeliveryMode,
+    #[serde(default)]
+    pub overwrite_strategy: OverwriteStrategy,
+    #[serde(default)]
+    pub baseline_device_id: Option<String>,
+    #[serde(default)]
+    pub ai_consolidate_mode: AiConsolidateMode,
+    #[serde(default)]
+    pub missing_workspace_action: MissingWorkspaceAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeshPolicyStore {
@@ -424,6 +829,8 @@ pub struct MeshPolicyStore {
     pub pair_policies: BTreeMap<String, PairSyncPolicy>,
     #[serde(default)]
     pub adapter_scopes: BTreeMap<String, SyncedAdapterScope>,
+    #[serde(default)]
+    pub sync_routes: BTreeMap<String, SyncRoute>,
 }
 
 impl MeshPolicyStore {
@@ -545,7 +952,138 @@ impl MeshPolicyStore {
                 changed = true;
             }
         }
+        for (key, incoming) in &remote.sync_routes {
+            let should_take = match self.sync_routes.get(key) {
+                None => incoming.stamp.revision > 0 || incoming.stamp.updated_at_ms > 0,
+                Some(current) => incoming.stamp.wins_over(&current.stamp),
+            };
+            if should_take {
+                let mut normalized = incoming.clone();
+                normalized.normalize();
+                self.sync_routes.insert(key.clone(), normalized);
+                changed = true;
+            }
+        }
         changed
+    }
+
+    pub fn active_routes(&self) -> Vec<&SyncRoute> {
+        self.sync_routes.values().filter(|r| !r.deleted).collect()
+    }
+
+    pub fn upsert_route(
+        &mut self,
+        editor_device_id: &str,
+        editor_device_name: &str,
+        input: SyncRouteUpsert,
+    ) -> SyncRoute {
+        let route_id = input
+            .route_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("route-{}", &uuid::Uuid::new_v4().to_string()[..12]));
+        let prev_stamp = self.sync_routes.get(&route_id).map(|r| &r.stamp);
+        let stamp = LwwStamp::next_after(prev_stamp, editor_device_id, editor_device_name);
+        let mut route = SyncRoute {
+            route_id: route_id.clone(),
+            name: input.name,
+            deleted: false,
+            source: input.source,
+            target: input.target,
+            direction: input.direction,
+            write_mode: input.write_mode,
+            overwrite_strategy: input.overwrite_strategy,
+            baseline_device_id: input.baseline_device_id,
+            ai_consolidate_mode: input.ai_consolidate_mode,
+            missing_workspace_action: input.missing_workspace_action,
+            stamp,
+        };
+        route.normalize();
+        self.sync_routes.insert(route_id, route.clone());
+        route
+    }
+
+    pub fn delete_route(
+        &mut self,
+        route_id: &str,
+        editor_device_id: &str,
+        editor_device_name: &str,
+    ) -> Option<SyncRoute> {
+        let existing = self.sync_routes.get(route_id)?.clone();
+        let stamp =
+            LwwStamp::next_after(Some(&existing.stamp), editor_device_id, editor_device_name);
+        let mut tombstone = existing;
+        tombstone.deleted = true;
+        tombstone.direction = RouteDirection::Paused;
+        tombstone.stamp = stamp;
+        self.sync_routes
+            .insert(route_id.to_string(), tombstone.clone());
+        Some(tombstone)
+    }
+
+    pub fn has_routes_governing_flow(
+        &self,
+        from_device: &str,
+        to_device: &str,
+        adapter_id: &str,
+    ) -> bool {
+        self.sync_routes
+            .values()
+            .any(|r| r.governs_flow_source(from_device, to_device, adapter_id))
+    }
+
+    pub fn matches_any_active_route(
+        &self,
+        from_device: &str,
+        to_device: &str,
+        adapter_id: &str,
+        workspace_id: &str,
+        session_ref: Option<&str>,
+        is_standalone: bool,
+    ) -> bool {
+        self.sync_routes.values().any(|r| {
+            r.matches_flow(
+                from_device,
+                to_device,
+                adapter_id,
+                workspace_id,
+                session_ref,
+                is_standalone,
+            )
+        })
+    }
+
+    pub fn matching_delivery_routes(
+        &self,
+        receiver_device_id: &str,
+        origin_device: &str,
+        source_adapter_id: &str,
+        workspace_id: &str,
+        session_ref: Option<&str>,
+    ) -> Vec<ResolvedRouteDelivery> {
+        let is_standalone = is_standalone_workspace_id(workspace_id);
+        self.sync_routes
+            .values()
+            .filter_map(|r| {
+                r.delivery_for_receiver(
+                    receiver_device_id,
+                    origin_device,
+                    source_adapter_id,
+                    workspace_id,
+                    session_ref,
+                    is_standalone,
+                )
+            })
+            .collect()
+    }
+
+    pub fn routes_for_device(&self, device_id: &str) -> Vec<&SyncRoute> {
+        self.sync_routes
+            .values()
+            .filter(|r| {
+                !r.deleted && (r.source.device_id == device_id || r.target.device_id == device_id)
+            })
+            .collect()
     }
 
     pub fn allows_record_outbound(
@@ -572,16 +1110,33 @@ impl MeshPolicyStore {
             if !link.relay_enabled {
                 return false;
             }
+            if self.has_routes_governing_flow(origin_device, target_peer_id, adapter_id) {
+                return self.matches_any_active_route(
+                    origin_device,
+                    target_peer_id,
+                    adapter_id,
+                    workspace_id,
+                    session_ref,
+                    is_standalone,
+                );
+            }
             let origin_to_target = self.effective_pair(origin_device, target_peer_id);
-            if !origin_to_target.outbound_for(origin_device).allows_record(
+            return origin_to_target.outbound_for(origin_device).allows_record(
                 adapter_id,
                 workspace_id,
                 session_ref,
                 is_standalone,
-            ) {
-                return false;
-            }
-            return true;
+            );
+        }
+        if self.has_routes_governing_flow(local_id, target_peer_id, adapter_id) {
+            return self.matches_any_active_route(
+                local_id,
+                target_peer_id,
+                adapter_id,
+                workspace_id,
+                session_ref,
+                is_standalone,
+            );
         }
         outbound.allows_record(adapter_id, workspace_id, session_ref, is_standalone)
     }
@@ -611,12 +1166,21 @@ impl MeshPolicyStore {
             }
         }
         let origin_link = self.effective_pair(local_id, origin_device);
-        origin_link.inbound_for(local_id).allows_record(
-            adapter_id,
-            workspace_id,
-            session_ref,
-            is_standalone,
-        )
+        let inbound = origin_link.inbound_for(local_id);
+        if !inbound.enabled {
+            return false;
+        }
+        if self.has_routes_governing_flow(origin_device, local_id, adapter_id) {
+            return self.matches_any_active_route(
+                origin_device,
+                local_id,
+                adapter_id,
+                workspace_id,
+                session_ref,
+                is_standalone,
+            );
+        }
+        inbound.allows_record(adapter_id, workspace_id, session_ref, is_standalone)
     }
 }
 
@@ -819,6 +1383,7 @@ mod tests {
         let stale_mac = MeshPolicyStore {
             pair_policies: BTreeMap::from([(p1.pair_key.clone(), p1)]),
             adapter_scopes: BTreeMap::new(),
+            sync_routes: BTreeMap::new(),
         };
         assert!(!win_store.merge_remote(&stale_mac));
         assert!(!mac_store.merge_remote(&stale_mac));
@@ -984,5 +1549,267 @@ mod tests {
             .view_for("dev-a", "dev-b");
         assert!(view.is_custom);
         assert_eq!(view.delivery.mode, DeliveryMode::NewCopy);
+    }
+
+    #[test]
+    fn sync_routes_support_one_to_many_cross_app_same_device_and_lww_soft_delete() {
+        let mut store_win = MeshPolicyStore::default();
+        let r1 = store_win.upsert_route(
+            "dev-win",
+            "WinPC",
+            SyncRouteUpsert {
+                route_id: Some("r-win-a-to-mac-a".into()),
+                name: Some("proj-alpha -> Mac Demo Agent A".into()),
+                source: RouteSource {
+                    device_id: "dev-win".into(),
+                    adapter_id: "demo-agent-a".into(),
+                    scope_mode: RouteScopeMode::Selected,
+                    include_workspaces: vec!["proj-alpha".into()],
+                    include_standalone: false,
+                    include_sessions: vec![],
+                },
+                target: RouteTarget {
+                    device_id: "dev-mac".into(),
+                    target_kind: RouteTargetKind::Adapter,
+                    target_adapter_id: Some("demo-agent-a".into()),
+                    workspace_mode: WorkspaceTargetMode::AutoMatch,
+                    target_workspace_id: None,
+                    target_workspace_path: None,
+                    new_workspace_name: None,
+                },
+                direction: RouteDirection::Bidirectional,
+                write_mode: DeliveryMode::Overwrite,
+                overwrite_strategy: OverwriteStrategy::BaselineDevice,
+                baseline_device_id: Some("dev-win".into()),
+                ai_consolidate_mode: AiConsolidateMode::DiscussFirst,
+                missing_workspace_action: MissingWorkspaceAction::WaitMapping,
+            },
+        );
+        let r2 = store_win.upsert_route(
+            "dev-win",
+            "WinPC",
+            SyncRouteUpsert {
+                route_id: Some("r-win-a-to-mac-b".into()),
+                name: Some("proj-alpha -> Mac Demo Agent B new".into()),
+                source: RouteSource {
+                    device_id: "dev-win".into(),
+                    adapter_id: "demo-agent-a".into(),
+                    scope_mode: RouteScopeMode::Selected,
+                    include_workspaces: vec!["proj-alpha".into()],
+                    include_standalone: false,
+                    include_sessions: vec![],
+                },
+                target: RouteTarget {
+                    device_id: "dev-mac".into(),
+                    target_kind: RouteTargetKind::Adapter,
+                    target_adapter_id: Some("demo-agent-b".into()),
+                    workspace_mode: WorkspaceTargetMode::NewDir,
+                    target_workspace_id: Some("proj-alpha-v2".into()),
+                    target_workspace_path: Some("/tmp/proj-alpha-v2".into()),
+                    new_workspace_name: Some("proj-alpha-v2".into()),
+                },
+                direction: RouteDirection::OneWay,
+                write_mode: DeliveryMode::Overwrite,
+                overwrite_strategy: OverwriteStrategy::AiConsolidate,
+                baseline_device_id: None,
+                ai_consolidate_mode: AiConsolidateMode::DiscussFirst,
+                missing_workspace_action: MissingWorkspaceAction::WriteHandoff,
+            },
+        );
+        assert_eq!(r1.route_id, "r-win-a-to-mac-a");
+        assert_eq!(r2.route_id, "r-win-a-to-mac-b");
+
+        assert!(store_win.allows_record_outbound(
+            "dev-win",
+            "dev-mac",
+            "dev-win",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-1"),
+        ));
+        assert!(!store_win.allows_record_outbound(
+            "dev-win",
+            "dev-mac",
+            "dev-win",
+            "demo-agent-a",
+            "private-proj",
+            Some("s-2"),
+        ));
+        assert!(store_win.allows_record_outbound(
+            "dev-win",
+            "dev-mac",
+            "dev-win",
+            "other-agent",
+            "any-proj",
+            Some("s-3"),
+        ));
+
+        let deliveries = store_win.matching_delivery_routes(
+            "dev-mac",
+            "dev-win",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-1"),
+        );
+        assert_eq!(deliveries.len(), 2);
+        assert!(
+            deliveries
+                .iter()
+                .any(|d| d.target_adapter_id == "demo-agent-a" && !d.is_cross_app)
+        );
+        assert!(deliveries.iter().any(|d| {
+            d.target_adapter_id == "demo-agent-b"
+                && d.is_cross_app
+                && d.workspace_mode == WorkspaceTargetMode::NewDir
+        }));
+
+        let reverse_deliveries = store_win.matching_delivery_routes(
+            "dev-win",
+            "dev-mac",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-mac-1"),
+        );
+        assert_eq!(reverse_deliveries.len(), 1);
+        assert_eq!(reverse_deliveries[0].target_adapter_id, "demo-agent-a");
+
+        let same_dev = store_win.upsert_route(
+            "dev-mac",
+            "MacBook",
+            SyncRouteUpsert {
+                route_id: Some("r-local-cross".into()),
+                name: None,
+                source: RouteSource {
+                    device_id: "dev-mac".into(),
+                    adapter_id: "demo-agent-c".into(),
+                    scope_mode: RouteScopeMode::All,
+                    include_workspaces: vec![],
+                    include_standalone: false,
+                    include_sessions: vec![],
+                },
+                target: RouteTarget {
+                    device_id: "dev-mac".into(),
+                    target_kind: RouteTargetKind::Adapter,
+                    target_adapter_id: Some("demo-agent-a".into()),
+                    workspace_mode: WorkspaceTargetMode::AutoMatch,
+                    target_workspace_id: None,
+                    target_workspace_path: None,
+                    new_workspace_name: None,
+                },
+                direction: RouteDirection::Bidirectional,
+                write_mode: DeliveryMode::NewCopy,
+                overwrite_strategy: OverwriteStrategy::BaselineDevice,
+                baseline_device_id: None,
+                ai_consolidate_mode: AiConsolidateMode::DiscussFirst,
+                missing_workspace_action: MissingWorkspaceAction::WriteHandoff,
+            },
+        );
+        assert_eq!(same_dev.direction, RouteDirection::OneWay);
+        assert!(same_dev.is_same_device());
+
+        let lib_route = store_win.upsert_route(
+            "dev-win",
+            "WinPC",
+            SyncRouteUpsert {
+                route_id: Some("r-win-lib".into()),
+                name: Some("Library archive".into()),
+                source: RouteSource {
+                    device_id: "dev-win".into(),
+                    adapter_id: "demo-agent-c".into(),
+                    scope_mode: RouteScopeMode::All,
+                    include_workspaces: vec![],
+                    include_standalone: false,
+                    include_sessions: vec![],
+                },
+                target: RouteTarget {
+                    device_id: "dev-mac".into(),
+                    target_kind: RouteTargetKind::Library,
+                    target_adapter_id: None,
+                    workspace_mode: WorkspaceTargetMode::AutoMatch,
+                    target_workspace_id: None,
+                    target_workspace_path: None,
+                    new_workspace_name: None,
+                },
+                direction: RouteDirection::Bidirectional,
+                write_mode: DeliveryMode::NewCopy,
+                overwrite_strategy: OverwriteStrategy::BaselineDevice,
+                baseline_device_id: None,
+                ai_consolidate_mode: AiConsolidateMode::DiscussFirst,
+                missing_workspace_action: MissingWorkspaceAction::WriteHandoff,
+            },
+        );
+        assert_eq!(lib_route.direction, RouteDirection::OneWay);
+        assert_eq!(lib_route.write_mode, DeliveryMode::LibraryOnly);
+
+        let mut paused_store = MeshPolicyStore::default();
+        paused_store.upsert_route(
+            "dev-win",
+            "WinPC",
+            SyncRouteUpsert {
+                route_id: Some("r-paused-bidir".into()),
+                name: None,
+                source: RouteSource {
+                    device_id: "dev-win".into(),
+                    adapter_id: "demo-agent-a".into(),
+                    scope_mode: RouteScopeMode::Selected,
+                    include_workspaces: vec!["proj-alpha".into()],
+                    include_standalone: false,
+                    include_sessions: vec![],
+                },
+                target: RouteTarget {
+                    device_id: "dev-mac".into(),
+                    target_kind: RouteTargetKind::Adapter,
+                    target_adapter_id: Some("demo-agent-a".into()),
+                    workspace_mode: WorkspaceTargetMode::AutoMatch,
+                    target_workspace_id: None,
+                    target_workspace_path: None,
+                    new_workspace_name: None,
+                },
+                direction: RouteDirection::Paused,
+                write_mode: DeliveryMode::NewCopy,
+                overwrite_strategy: OverwriteStrategy::BaselineDevice,
+                baseline_device_id: None,
+                ai_consolidate_mode: AiConsolidateMode::DiscussFirst,
+                missing_workspace_action: MissingWorkspaceAction::WriteHandoff,
+            },
+        );
+        assert!(paused_store.has_routes_governing_flow("dev-win", "dev-mac", "demo-agent-a"));
+        assert!(paused_store.has_routes_governing_flow("dev-mac", "dev-win", "demo-agent-a"));
+        assert!(!paused_store.allows_record_outbound(
+            "dev-win",
+            "dev-mac",
+            "dev-win",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-1"),
+        ));
+        assert!(!paused_store.allows_record_outbound(
+            "dev-mac",
+            "dev-win",
+            "dev-mac",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-mac-1"),
+        ));
+        assert!(!paused_store.allows_record_inbound_for_catalog(
+            "dev-win",
+            "dev-mac",
+            "dev-mac",
+            "demo-agent-a",
+            "proj-alpha",
+            Some("s-mac-1"),
+        ));
+
+        let mut store_mac = MeshPolicyStore::default();
+        assert!(store_mac.merge_remote(&store_win));
+        assert_eq!(store_mac.active_routes().len(), 4);
+
+        store_mac
+            .delete_route("r-win-a-to-mac-b", "dev-mac", "MacBook")
+            .unwrap();
+        assert_eq!(store_mac.active_routes().len(), 3);
+        assert!(store_win.merge_remote(&store_mac));
+        assert_eq!(store_win.active_routes().len(), 3);
+        assert!(!store_mac.merge_remote(&store_win));
     }
 }

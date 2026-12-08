@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
+import {
+  createAllFlowRule,
+  isInvalidFolderName,
+  routeMatchesApp,
+  routeMatchesStandalone,
+  routeMatchesWorkspace,
+  stripPrefix,
+  withPrefix
+} from "../lib/routeHelpers";
 import { DemoLoomEngine } from "../transport/demoEngine";
+import type { SyncRoute } from "../types/loom";
 
 describe("DemoLoomEngine simplified zero-admin workflows", () => {
   it("inspects directory and saves adapter directly without approval ticket", () => {
@@ -92,5 +102,132 @@ describe("DemoLoomEngine simplified zero-admin workflows", () => {
     });
     expect(refined.isAdvisoryOverlay).toBe(true);
     expect(refined.fallbackUsed).toBe(true);
+  });
+
+  it("supports AI-app-centric SyncRoute CRUD and updates peer routeCount", () => {
+    const engine = new DemoLoomEngine();
+    const initial = engine.getRoutes();
+    expect(initial.catalogs.length).toBeGreaterThan(0);
+    const localCat = initial.catalogs.find((c) => c.isLocal)!;
+    const remoteCat = initial.catalogs.find((c) => !c.isLocal)!;
+
+    const created = engine.createRoute({
+      name: "cross-app-demo",
+      source: {
+        deviceId: localCat.deviceId,
+        adapterId: localCat.apps[0]?.adapterId ?? "demo-cli",
+        scopeMode: "all",
+        includeWorkspaces: [],
+        includeStandalone: true,
+        includeSessions: []
+      },
+      target: {
+        deviceId: remoteCat.deviceId,
+        targetKind: "adapter",
+        targetAdapterId: remoteCat.apps[0]?.adapterId ?? "demo-ide",
+        workspaceMode: "auto_match",
+        targetWorkspaceId: null,
+        targetWorkspacePath: null,
+        newWorkspaceName: null
+      },
+      direction: "bidirectional",
+      writeMode: "overwrite",
+      overwriteStrategy: "ai_consolidate",
+      baselineDeviceId: null,
+      aiConsolidateMode: "discuss_first",
+      missingWorkspaceAction: "wait_mapping"
+    });
+    expect(created.route.routeId).toBeTruthy();
+    expect(created.routes.some((r) => r.routeId === created.route.routeId)).toBe(true);
+
+    const updated = engine.updateRoute(created.route.routeId, {
+      ...created.route,
+      direction: "paused"
+    });
+    expect(updated.route.direction).toBe("paused");
+
+    const deleted = engine.deleteRoute(created.route.routeId);
+    expect(deleted.deleted).toBe(true);
+    expect(deleted.routes.some((r) => r.routeId === created.route.routeId)).toBe(false);
+
+    const peersAfter = engine.getPeers().peers;
+    expect(peersAfter.every((p) => p.policy?.relayEnabled === true)).toBe(true);
+  });
+
+  it("validates shared routeHelpers utilities and reverse bidirectional matchers", () => {
+    const rule = createAllFlowRule();
+    expect(rule).toEqual({
+      enabled: true,
+      mode: "all",
+      includeAdapters: [],
+      includeWorkspaces: [],
+      includeStandaloneAdapters: [],
+      includeSessions: []
+    });
+    expect(withPrefix("demo-cli", "ws-1")).toBe("demo-cli::ws-1");
+    expect(withPrefix("demo-cli", "demo-cli::ws-1")).toBe("demo-cli::ws-1");
+    expect(stripPrefix("demo-cli", "demo-cli::ws-1")).toBe("ws-1");
+    expect(stripPrefix("demo-cli", "ws-1")).toBe("ws-1");
+
+    expect(isInvalidFolderName("")).toBe(true);
+    expect(isInvalidFolderName(".")).toBe(true);
+    expect(isInvalidFolderName("..")).toBe(true);
+    expect(isInvalidFolderName("a/b")).toBe(true);
+    expect(isInvalidFolderName("a\\b")).toBe(true);
+    expect(isInvalidFolderName("a:b")).toBe(true);
+    expect(isInvalidFolderName("a\0b")).toBe(true);
+    expect(isInvalidFolderName("foo..bar")).toBe(true);
+    expect(isInvalidFolderName("project-handoff")).toBe(false);
+    expect(isInvalidFolderName("My Project")).toBe(false);
+
+    const route: SyncRoute = {
+      routeId: "r-bidir-selected",
+      name: null,
+      source: {
+        deviceId: "dev-a",
+        adapterId: "demo-cli",
+        scopeMode: "selected",
+        includeWorkspaces: ["ws-1"],
+        includeStandalone: false,
+        includeSessions: []
+      },
+      target: {
+        deviceId: "dev-b",
+        targetKind: "adapter",
+        targetAdapterId: null,
+        workspaceMode: "auto_match",
+        targetWorkspaceId: null,
+        targetWorkspacePath: null,
+        newWorkspaceName: null
+      },
+      direction: "bidirectional",
+      writeMode: "new_copy",
+      overwriteStrategy: "baseline_device",
+      baselineDeviceId: null,
+      aiConsolidateMode: "discuss_first",
+      missingWorkspaceAction: "wait_mapping",
+      deleted: false,
+      stamp: { updatedAtMs: 1, revision: 1, updatedBy: "dev-a", updatedByName: "A" }
+    };
+
+    expect(routeMatchesApp(route, "dev-b", "demo-cli")).toBe(true);
+    expect(routeMatchesApp(route, "dev-b", "other-app")).toBe(false);
+    expect(routeMatchesWorkspace(route, "dev-b", "demo-cli", "ws-1")).toBe(true);
+    expect(routeMatchesWorkspace(route, "dev-b", "demo-cli", "ws-2")).toBe(false);
+    expect(routeMatchesStandalone(route, "dev-b", "demo-cli")).toBe(false);
+
+    const specificRoute: SyncRoute = {
+      ...route,
+      target: {
+        ...route.target,
+        targetAdapterId: "demo-ide",
+        workspaceMode: "specific_dir",
+        targetWorkspaceId: "ws-target"
+      }
+    };
+    expect(routeMatchesApp(specificRoute, "dev-b", "demo-ide")).toBe(true);
+    expect(routeMatchesWorkspace(specificRoute, "dev-b", "demo-ide", "ws-target")).toBe(true);
+    expect(routeMatchesWorkspace(specificRoute, "dev-b", "demo-ide", "ws-1")).toBe(false);
+    expect(routeMatchesStandalone(specificRoute, "dev-b", "demo-ide")).toBe(false);
   });
 });

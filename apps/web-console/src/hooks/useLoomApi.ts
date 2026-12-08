@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
@@ -10,16 +10,15 @@ import type {
   PeerPolicyUpdateRequest,
   RefineSessionRequest,
   SettingsResponse,
+  SyncRouteUpsert,
   WorkspaceSyncMode
 } from "../types/loom";
 
 export const queryKeys = {
   health: ["loom", "health"] as const,
   overview: ["loom", "overview"] as const,
+  routes: ["loom", "routes"] as const,
   peers: ["loom", "peers"] as const,
-  peerPolicy: (peerId: string) => ["loom", "peer-policy", peerId] as const,
-  peerCatalogSummary: (peerId: string) => ["loom", "peer-catalog-summary", peerId] as const,
-  localCatalogSummary: ["loom", "local-catalog-summary"] as const,
   peerAdapterTemplates: ["loom", "peerAdapterTemplates"] as const,
   sessions: (filters: { deviceId?: string; adapterId?: string; query?: string }) =>
     ["loom", "sessions", filters] as const,
@@ -67,6 +66,7 @@ export function useDaemonLifecycle() {
         void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
         void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
         void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
         void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       }
       if (categories.has("conflict.events")) {
@@ -75,6 +75,7 @@ export function useDaemonLifecycle() {
       }
       if (categories.has("adapter.drafts")) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
         void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       }
       if (categories.has("system.resources")) {
@@ -135,16 +136,60 @@ export function useOverviewQuery() {
   });
 }
 
+function invalidateRouteQueries(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.network });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
+  void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+}
+
 export function useSyncNowMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => loomTransport.syncNow(),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
-      void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.network });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.workspaces });
+      invalidateRouteQueries(queryClient);
+    }
+  });
+}
+
+export function useRoutesQuery() {
+  return useQuery({
+    queryKey: queryKeys.routes,
+    queryFn: () => loomTransport.getRoutes(),
+    staleTime: 5_000
+  });
+}
+
+export function useCreateRouteMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: SyncRouteUpsert) => loomTransport.createRoute(payload),
+    onSuccess: () => {
+      invalidateRouteQueries(queryClient);
+    }
+  });
+}
+
+export function useUpdateRouteMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ routeId, payload }: { routeId: string; payload: SyncRouteUpsert }) =>
+      loomTransport.updateRoute(routeId, payload),
+    onSuccess: () => {
+      invalidateRouteQueries(queryClient);
+    }
+  });
+}
+
+export function useDeleteRouteMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (routeId: string) => loomTransport.deleteRoute(routeId),
+    onSuccess: () => {
+      invalidateRouteQueries(queryClient);
     }
   });
 }
@@ -156,42 +201,18 @@ export function usePeersQuery() {
   });
 }
 
-export function usePeerPolicyQuery(peerId: string | null) {
-  return useQuery({
-    queryKey: queryKeys.peerPolicy(peerId ?? "none"),
-    queryFn: () => loomTransport.getPeerPolicy(peerId!),
-    enabled: Boolean(peerId)
-  });
-}
-
 export function useUpdatePeerPolicyMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ peerId, req }: { peerId: string; req: PeerPolicyUpdateRequest }) =>
       loomTransport.updatePeerPolicy(peerId, req),
-    onSuccess: (_data, vars) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.peerPolicy(vars.peerId) });
+    onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.peers });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
     }
-  });
-}
-
-export function usePeerCatalogSummaryQuery(peerId: string | null) {
-  return useQuery({
-    queryKey: queryKeys.peerCatalogSummary(peerId ?? "none"),
-    queryFn: () => loomTransport.getPeerCatalogSummary(peerId!),
-    enabled: Boolean(peerId)
-  });
-}
-
-export function useLocalCatalogSummaryQuery(enabled = true) {
-  return useQuery({
-    queryKey: queryKeys.localCatalogSummary,
-    queryFn: () => loomTransport.getLocalCatalogSummary(),
-    enabled
   });
 }
 
@@ -202,6 +223,7 @@ export function useAddPeerMutation() {
       loomTransport.addPeer(baseUrl, name),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.peers, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       void queryClient.invalidateQueries({ queryKey: queryKeys.peerAdapterTemplates });
@@ -215,6 +237,7 @@ export function useRemovePeerMutation() {
     mutationFn: (id: string) => loomTransport.removePeer(id),
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.peers, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.network });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
     }
@@ -312,6 +335,7 @@ export function useUpdateAdapterScopeMutation() {
     }) => loomTransport.updateAdapterScope(adapterId, scope),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
     }
@@ -334,6 +358,7 @@ export function useSaveAdapterMutation() {
     }) => loomTransport.saveAdapter(configYaml, agentDataDir, displayName, syncScope),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
       void queryClient.invalidateQueries({ queryKey: ["loom", "sessions"] });
     }
@@ -370,6 +395,7 @@ export function useDeleteAdapterMutation() {
     mutationFn: (adapterId: string) => loomTransport.deleteAdapter(adapterId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adapters });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.routes });
       void queryClient.invalidateQueries({ queryKey: queryKeys.overview });
     }
   });

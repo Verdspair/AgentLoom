@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -47,6 +48,7 @@ import {
   useRefineSessionMutation,
   useResolveConflictMutation,
   useRestoreSnapshotMutation,
+  useRoutesQuery,
   useSessionHandoffQuery,
   useSessionsQuery,
   useSettingsQuery,
@@ -56,6 +58,7 @@ import {
 import { detectClientRuntime } from "../lib/clientEnv";
 import { copyTextToClipboard, formatRelativeIso } from "../lib/format";
 import { localizeDaemonMessage, useI18n } from "../lib/i18n";
+import { isZeroSelectionScope } from "../lib/routeHelpers";
 import { useConsoleStore } from "../store/consoleStore";
 import { loomTransport } from "../transport/loomTransport";
 import type {
@@ -188,7 +191,8 @@ export function SessionsModule() {
   const selectedConflictId = useConsoleStore((s) => s.selectedConflictId);
   const openConflictInSessions = useConsoleStore((s) => s.openConflictInSessions);
   const openDevicesView = useConsoleStore((s) => s.openDevicesView);
-  const openSourcesTab = useConsoleStore((s) => s.openSourcesTab);
+  const openSourcesSubTab = useConsoleStore((s) => s.openSourcesSubTab);
+  const openAdapterScopeEditor = useConsoleStore((s) => s.openAdapterScopeEditor);
   const openAddSessionWizard = useConsoleStore((s) => s.openAddSessionWizard);
   const openSettingsTab = useConsoleStore((s) => s.openSettingsTab);
   const pushToast = useConsoleStore((s) => s.pushToast);
@@ -236,6 +240,7 @@ export function SessionsModule() {
   const { data: overview } = useOverviewQuery();
   const { data: adaptersData } = useAdaptersQuery();
   const { data: peersData } = usePeersQuery();
+  const { data: routesData } = useRoutesQuery();
   const { data: conflictsData } = useConflictsQuery();
   const { data: settings } = useSettingsQuery();
   const { data: workspacesData } = useWorkspacesQuery();
@@ -258,6 +263,16 @@ export function SessionsModule() {
   const conflicts = conflictsData?.conflicts ?? [];
   const adapterCount = adaptersData?.adapters.length ?? 0;
   const peerCount = peersData?.peers.length ?? 0;
+  const onlinePeerCount = (peersData?.peers ?? []).filter((p) => p.online).length;
+  const zeroSelectedAdapter =
+    (adaptersData?.adapters ?? []).find((a) => isZeroSelectionScope(a.syncScope)) ?? null;
+  const activeRoutes = (routesData?.routes ?? []).filter((r) => !r.deleted);
+  const syncFlowBlocked =
+    (peerCount > 0 &&
+      (peersData?.peers ?? []).every(
+        (p) => p.policy?.direction === "paused" || p.policy?.direction === "send_only"
+      )) ||
+    (activeRoutes.length > 0 && activeRoutes.every((r) => r.direction === "paused"));
   const filteredInboundPeersCount = useMemo(
     () =>
       (peersData?.peers ?? []).filter(
@@ -1139,7 +1154,7 @@ export function SessionsModule() {
           </span>
           <button
             type="button"
-            onClick={() => openSourcesTab("projects")}
+            onClick={() => openSourcesSubTab("apps", { expandProjects: true })}
             className="inline-flex min-h-[44px] cursor-pointer items-center rounded-full border border-[var(--loom-warn)]/35 bg-[var(--loom-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--loom-warn)] transition-colors hover:bg-[var(--loom-warn-soft)] sm:min-h-[22px]"
           >
             {t("sessions.bindMissingDirBtn")}
@@ -1753,7 +1768,7 @@ export function SessionsModule() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => openDevicesView("list")}
+                  onClick={() => openSourcesSubTab("routes")}
                   className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center font-medium text-[var(--loom-accent-text)] transition-colors hover:underline sm:min-h-[24px]"
                 >
                   {t("sessions.viewDeviceRules")}
@@ -1780,32 +1795,42 @@ export function SessionsModule() {
                     }
                   />
                 ) : (
-                  <div className="w-full max-w-md space-y-5 py-12">
+                  <div className="w-full max-w-lg space-y-5 py-12">
                     <div className="text-center text-[15px] font-medium text-[var(--loom-text)]">
                       {t("sessions.emptyTitle")}
                     </div>
-                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)]">
-                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-                        <div className="flex items-center gap-3">
-                          {adapterCount > 0 ? (
-                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
-                              <Check className="h-3.5 w-3.5" />
-                            </span>
-                          ) : (
+                    <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          {adapterCount === 0 ? (
                             <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
                               1
+                            </span>
+                          ) : zeroSelectedAdapter ? (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-warn-soft)] text-[var(--loom-warn)]">
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                            </span>
+                          ) : (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
+                              <Check className="h-3.5 w-3.5" />
                             </span>
                           )}
                           <span
                             className={`text-[13.5px] ${
-                              adapterCount > 0
-                                ? "text-[var(--loom-text-secondary)]"
-                                : "text-[var(--loom-text)]"
+                              zeroSelectedAdapter
+                                ? "text-[var(--loom-warn)]"
+                                : adapterCount > 0
+                                  ? "text-[var(--loom-text-secondary)]"
+                                  : "text-[var(--loom-text)]"
                             }`}
                           >
-                            {adapterCount > 0
-                              ? t("sessions.stepDoneAgents", { count: adapterCount })
-                              : t("sessions.stepAddAgent")}
+                            {adapterCount === 0
+                              ? t("sessions.stepAddAgent")
+                              : zeroSelectedAdapter
+                                ? t("sessions.stepZeroSelectedAgent", {
+                                    name: zeroSelectedAdapter.displayName
+                                  })
+                                : t("sessions.stepDoneAgents", { count: adapterCount })}
                           </span>
                         </div>
                         {adapterCount === 0 && (
@@ -1817,33 +1842,53 @@ export function SessionsModule() {
                             <span>{t("sessions.stepAddAgentBtn")}</span>
                           </ActionButton>
                         )}
+                        {zeroSelectedAdapter && (
+                          <ActionButton
+                            size="sm"
+                            variant="primary"
+                            onClick={() => openAdapterScopeEditor(zeroSelectedAdapter.id)}
+                          >
+                            <span>{t("sessions.stepAdjustScopeBtn")}</span>
+                          </ActionButton>
+                        )}
                       </div>
 
                       <div className="px-4 py-3.5">
-                        <div className="flex items-center justify-between gap-4">
-                          <div className="flex items-center gap-3">
-                            {peerCount > 0 ? (
-                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
-                                <Check className="h-3.5 w-3.5" />
-                              </span>
-                            ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
+                            {peerCount === 0 ? (
                               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
                                 2
+                              </span>
+                            ) : onlinePeerCount === 0 ? (
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-warn-soft)] text-[var(--loom-warn)]">
+                                <AlertTriangle className="h-3.5 w-3.5" />
+                              </span>
+                            ) : (
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-success-soft)] text-[var(--loom-success)]">
+                                <Check className="h-3.5 w-3.5" />
                               </span>
                             )}
                             <span
                               className={`text-[13.5px] ${
-                                peerCount > 0
-                                  ? "text-[var(--loom-text-secondary)]"
-                                  : "text-[var(--loom-text)]"
+                                peerCount > 0 && onlinePeerCount === 0
+                                  ? "text-[var(--loom-warn)]"
+                                  : peerCount > 0
+                                    ? "text-[var(--loom-text-secondary)]"
+                                    : "text-[var(--loom-text)]"
                               }`}
                             >
-                              {peerCount > 0
-                                ? t("sessions.stepDonePeers", { count: peerCount })
-                                : t("sessions.stepConnectPeer")}
+                              {peerCount === 0
+                                ? t("sessions.stepConnectPeer")
+                                : onlinePeerCount === 0
+                                  ? t("sessions.stepPeersOffline", { count: peerCount })
+                                  : t("sessions.stepDonePeersOnline", {
+                                      count: peerCount,
+                                      online: onlinePeerCount
+                                    })}
                             </span>
                           </div>
-                          {peerCount === 0 && (
+                          {peerCount === 0 ? (
                             <ActionButton
                               size="sm"
                               variant="secondary"
@@ -1851,7 +1896,15 @@ export function SessionsModule() {
                             >
                               <span>{t("sessions.stepConnectPeerBtn")}</span>
                             </ActionButton>
-                          )}
+                          ) : onlinePeerCount === 0 ? (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => openDevicesView("list")}
+                            >
+                              <span>{t("sessions.stepCheckPeersBtn")}</span>
+                            </ActionButton>
+                          ) : null}
                         </div>
 
                         {peerCount === 0 && nearbyPeers.length > 0 && (
@@ -1887,6 +1940,58 @@ export function SessionsModule() {
                               ))}
                             </div>
                           </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          {syncFlowBlocked ? (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-warn-soft)] text-[var(--loom-warn)]">
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                            </span>
+                          ) : (
+                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--loom-surface-subtle)] text-xs font-medium text-[var(--loom-text-secondary)]">
+                              3
+                            </span>
+                          )}
+                          <span
+                            className={`text-[13.5px] ${
+                              syncFlowBlocked
+                                ? "text-[var(--loom-warn)]"
+                                : "text-[var(--loom-text-secondary)]"
+                            }`}
+                          >
+                            {syncFlowBlocked
+                              ? t("sessions.stepFlowBlocked")
+                              : t("sessions.stepFlowReady")}
+                          </span>
+                        </div>
+                        {syncFlowBlocked ? (
+                          <ActionButton
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => openSourcesSubTab("routes")}
+                          >
+                            <span>{t("sessions.stepViewRoutesBtn")}</span>
+                          </ActionButton>
+                        ) : (
+                          <ActionButton
+                            size="sm"
+                            variant="secondary"
+                            disabled={syncNowMutation.isPending}
+                            onClick={() => void handleSyncNow()}
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${
+                                syncNowMutation.isPending ? "animate-spin" : ""
+                              }`}
+                            />
+                            <span>
+                              {syncNowMutation.isPending
+                                ? t("common.syncing")
+                                : t("sessions.stepSyncNowBtn")}
+                            </span>
+                          </ActionButton>
                         )}
                       </div>
                     </div>
@@ -2409,7 +2514,7 @@ export function SessionsModule() {
         onClose={() => setMaterializeOpen(false)}
         onOpenProjectMappings={() => {
           setMaterializeOpen(false);
-          openSourcesTab("projects");
+          openSourcesSubTab("apps", { expandProjects: true });
         }}
       />
 

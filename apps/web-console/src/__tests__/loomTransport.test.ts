@@ -117,10 +117,72 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
       rewriteFromPrefix: "/Users/alice/projects/demo-app",
       rewriteToPrefix: "E:\\projects\\demo-app"
     });
+    await transport.getRoutes();
+    await transport.createRoute({
+      name: "demo-route",
+      source: {
+        deviceId: "dev_alice_mac",
+        adapterId: "demo-cli",
+        scopeMode: "all",
+        includeWorkspaces: [],
+        includeStandalone: true,
+        includeSessions: []
+      },
+      target: {
+        deviceId: "dev_bob_win",
+        targetKind: "adapter",
+        targetAdapterId: "demo-ide",
+        workspaceMode: "new_dir",
+        targetWorkspaceId: null,
+        targetWorkspacePath: "E:\\projects",
+        newWorkspaceName: "handoff-demo"
+      },
+      direction: "one_way",
+      writeMode: "new_copy",
+      overwriteStrategy: "baseline_device",
+      baselineDeviceId: null,
+      aiConsolidateMode: "discuss_first",
+      missingWorkspaceAction: "wait_mapping"
+    });
+    await transport.updateRoute("route_01", {
+      name: "demo-route",
+      source: {
+        deviceId: "dev_alice_mac",
+        adapterId: "demo-cli",
+        scopeMode: "all",
+        includeWorkspaces: [],
+        includeStandalone: true,
+        includeSessions: []
+      },
+      target: {
+        deviceId: "dev_bob_win",
+        targetKind: "library",
+        targetAdapterId: null,
+        workspaceMode: "auto_match",
+        targetWorkspaceId: null,
+        targetWorkspacePath: null,
+        newWorkspaceName: null
+      },
+      direction: "paused",
+      writeMode: "library_only",
+      overwriteStrategy: "baseline_device",
+      baselineDeviceId: null,
+      aiConsolidateMode: "discuss_first",
+      missingWorkspaceAction: "wait_mapping"
+    });
+    await transport.deleteRoute("route_01");
     await transport.getSettings();
     await transport.updateSettings({});
 
-    expect(calls).toHaveLength(41);
+    expect(calls).toHaveLength(45);
+    expect(calls.find((c) => c.url.endsWith("/api/v1/routes") && c.method === "GET")).toBeTruthy();
+    expect(calls.find((c) => c.url.endsWith("/api/v1/routes") && c.method === "POST")).toBeTruthy();
+    expect(
+      calls.find((c) => c.url.endsWith("/api/v1/routes/route_01") && c.method === "PUT")
+    ).toBeTruthy();
+    expect(
+      calls.find((c) => c.url.endsWith("/api/v1/routes/route_01") && c.method === "DELETE")
+    ).toBeTruthy();
     expect(calls.every((c) => c.authorization === null)).toBe(true);
     expect(calls.find((c) => c.url.endsWith("/api/v1/sync/now"))?.method).toBe("POST");
     expect(calls.find((c) => c.url.endsWith("/api/v1/peers") && c.method === "GET")).toBeTruthy();
@@ -138,6 +200,8 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     expect(diagCall?.method).toBe("POST");
     expect(diagCall?.body).toBe(JSON.stringify({ target: "http://198.51.100.22:18790" }));
     expect(DAEMON_API_PATHS.eventsWs).toBe("/api/v1/events/ws");
+    expect(DAEMON_API_PATHS.routes).toBe("/api/v1/routes");
+    expect("policies" in DAEMON_API_PATHS).toBe(false);
   });
 
   it("marks disconnected instead of silently injecting fake demo data when daemon health check fails", async () => {

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::AppState;
+use super::policies;
 use crate::local_preview::{discover_local_apps, preview_app_scope};
 use crate::state_io::normalize_user_path;
 
@@ -200,6 +201,17 @@ fn default_true_input() -> bool {
     true
 }
 
+fn validate_sync_scope(scope: &SyncScopeInput) -> Result<(), &'static str> {
+    if scope.mode == "selected"
+        && scope.include_workspaces.is_empty()
+        && !scope.include_standalone
+        && scope.include_sessions.is_empty()
+    {
+        return Err("Select at least one workspace or session, or switch to sync all");
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SaveAdapterPayload {
@@ -215,95 +227,119 @@ pub(super) async fn post_adapters_save(
     State(state): State<AppState>,
     Json(body): Json<SaveAdapterPayload>,
 ) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    if let Some(raw_dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
-        let dir = normalize_user_path(&raw_dir);
-        let mut bound_any = false;
-        if let Ok(parsed) = parse_adapter_yaml(&body.config_yaml) {
-            for (root_id, root_kind) in &parsed.document.roots {
-                if *root_kind == RootKind::AgentData || *root_kind == RootKind::Workspace {
-                    rt.engine.bind_root(
-                        root_id.clone(),
-                        RootBinding {
-                            kind: *root_kind,
-                            local_directory: dir.clone(),
-                        },
-                    );
-                    bound_any = true;
+    if let Some(ref scope_in) = body.sync_scope
+        && let Err(err) = validate_sync_scope(scope_in)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
+    }
+    let (response, scope_saved) = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        if let Some(raw_dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
+            let dir = normalize_user_path(&raw_dir);
+            let mut bound_any = false;
+            if let Ok(parsed) = parse_adapter_yaml(&body.config_yaml) {
+                for (root_id, root_kind) in &parsed.document.roots {
+                    if *root_kind == RootKind::AgentData || *root_kind == RootKind::Workspace {
+                        rt.engine.bind_root(
+                            root_id.clone(),
+                            RootBinding {
+                                kind: *root_kind,
+                                local_directory: dir.clone(),
+                            },
+                        );
+                        bound_any = true;
+                    }
                 }
             }
-        }
-        if !bound_any {
-            rt.engine.bind_root(
-                "agentdata",
-                RootBinding {
-                    kind: RootKind::AgentData,
-                    local_directory: dir,
-                },
-            );
-        }
-    }
-    match rt.engine.activate_adapter_yaml(&body.config_yaml) {
-        Ok(entry) => {
-            let next_display = body
-                .display_name
-                .or_else(|| {
-                    body.sync_scope
-                        .as_ref()
-                        .and_then(|s| s.display_name.clone())
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let local_id = rt.profile.device_id.clone();
-            let local_name = rt.profile.device_name.clone();
-            if let Some(scope_in) = body.sync_scope {
-                let mode = if scope_in.mode == "selected" {
-                    "selected".to_string()
-                } else {
-                    "all".to_string()
-                };
-                let _ = rt.engine.set_synced_adapter_scope(
-                    &local_id,
-                    &local_id,
-                    &local_name,
-                    AdapterSyncScope {
-                        adapter_id: entry.adapter_id.clone(),
-                        display_name: next_display,
-                        mode,
-                        include_workspaces: scope_in.include_workspaces,
-                        include_sessions: scope_in.include_sessions,
-                        include_standalone: scope_in.include_standalone,
+            if !bound_any {
+                rt.engine.bind_root(
+                    "agentdata",
+                    RootBinding {
+                        kind: RootKind::AgentData,
+                        local_directory: dir,
                     },
                 );
-                let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
-            } else if let Some(dn) = next_display {
-                let mut existing = rt
-                    .engine
-                    .adapter_scope(&entry.adapter_id)
-                    .cloned()
-                    .unwrap_or_else(|| AdapterSyncScope::all_for(&entry.adapter_id));
-                existing.display_name = Some(dn);
-                let _ =
-                    rt.engine
-                        .set_synced_adapter_scope(&local_id, &local_id, &local_name, existing);
             }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "operationId": format!("save-{}", Uuid::new_v4()),
-                    "adapterId": entry.adapter_id,
-                    "revision": entry.revision,
-                    "previousRevision": null,
-                    "state": "active",
-                    "replayed": false
-                })),
-            )
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": err.to_string()})),
-        ),
+        match rt.engine.activate_adapter_yaml(&body.config_yaml) {
+            Ok(entry) => {
+                let next_display = body
+                    .display_name
+                    .or_else(|| {
+                        body.sync_scope
+                            .as_ref()
+                            .and_then(|s| s.display_name.clone())
+                    })
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let local_id = rt.profile.device_id.clone();
+                let local_name = rt.profile.device_name.clone();
+                let mut scope_updated = false;
+                if let Some(scope_in) = body.sync_scope {
+                    let mode = if scope_in.mode == "selected" {
+                        "selected".to_string()
+                    } else {
+                        "all".to_string()
+                    };
+                    let _ = rt.engine.set_synced_adapter_scope(
+                        &local_id,
+                        &local_id,
+                        &local_name,
+                        AdapterSyncScope {
+                            adapter_id: entry.adapter_id.clone(),
+                            display_name: next_display,
+                            mode,
+                            include_workspaces: scope_in.include_workspaces,
+                            include_sessions: scope_in.include_sessions,
+                            include_standalone: scope_in.include_standalone,
+                        },
+                    );
+                    let _ =
+                        SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+                    scope_updated = true;
+                } else if let Some(dn) = next_display {
+                    let mut existing = rt
+                        .engine
+                        .adapter_scope(&entry.adapter_id)
+                        .cloned()
+                        .unwrap_or_else(|| AdapterSyncScope::all_for(&entry.adapter_id));
+                    existing.display_name = Some(dn);
+                    let _ = rt.engine.set_synced_adapter_scope(
+                        &local_id,
+                        &local_id,
+                        &local_name,
+                        existing,
+                    );
+                    scope_updated = true;
+                }
+                (
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "operationId": format!("save-{}", Uuid::new_v4()),
+                            "adapterId": entry.adapter_id,
+                            "revision": entry.revision,
+                            "previousRevision": null,
+                            "state": "active",
+                            "replayed": false
+                        })),
+                    ),
+                    scope_updated,
+                )
+            }
+            Err(err) => (
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": err.to_string()})),
+                ),
+                false,
+            ),
+        }
+    };
+    if scope_saved {
+        policies::push_mesh_policies_to_peers(&state, None).await;
     }
+    response
 }
 
 pub(super) async fn get_adapters_schema() -> Json<Value> {
@@ -347,48 +383,60 @@ pub(super) async fn put_adapter_scope(
     AxumPath(adapter_id): AxumPath<String>,
     Json(body): Json<SyncScopeInput>,
 ) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    if !rt.engine.active_adapters().contains_key(&adapter_id) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "adapter not found" })),
-        );
+    if let Err(err) = validate_sync_scope(&body) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
     }
-    let existing_name = rt
-        .engine
-        .adapter_scope(&adapter_id)
-        .and_then(|s| s.display_name.clone());
-    let next_name = body
-        .display_name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or(existing_name);
-    let scope = AdapterSyncScope {
-        adapter_id: adapter_id.clone(),
-        display_name: next_name,
-        mode: if body.mode == "selected" {
-            "selected".to_string()
-        } else {
-            "all".to_string()
-        },
-        include_workspaces: body.include_workspaces,
-        include_sessions: body.include_sessions,
-        include_standalone: body.include_standalone,
+    let result = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        if !rt.engine.active_adapters().contains_key(&adapter_id) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "adapter not found" })),
+            );
+        }
+        let existing_name = rt
+            .engine
+            .adapter_scope(&adapter_id)
+            .and_then(|s| s.display_name.clone());
+        let next_name = body
+            .display_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(existing_name);
+        let scope = AdapterSyncScope {
+            adapter_id: adapter_id.clone(),
+            display_name: next_name,
+            mode: if body.mode == "selected" {
+                "selected".to_string()
+            } else {
+                "all".to_string()
+            },
+            include_workspaces: body.include_workspaces,
+            include_sessions: body.include_sessions,
+            include_standalone: body.include_standalone,
+        };
+        let local_id = rt.profile.device_id.clone();
+        let local_name = rt.profile.device_name.clone();
+        match rt
+            .engine
+            .set_synced_adapter_scope(&local_id, &local_id, &local_name, scope.clone())
+        {
+            Ok(()) => {
+                let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+                Ok(scope)
+            }
+            Err(err) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )),
+        }
     };
-    let local_id = rt.profile.device_id.clone();
-    let local_name = rt.profile.device_name.clone();
-    match rt
-        .engine
-        .set_synced_adapter_scope(&local_id, &local_id, &local_name, scope.clone())
-    {
-        Ok(()) => {
-            let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+    match result {
+        Ok(scope) => {
+            policies::push_mesh_policies_to_peers(&state, None).await;
             (StatusCode::OK, Json(json!(scope)))
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err_resp) => err_resp,
     }
 }
 

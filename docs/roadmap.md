@@ -19,11 +19,12 @@
   - 正式版彻底移除静默回退假演示数据逻辑（仅显式 `forceDemo` / `?demo=1` 启用），拉顺前后端 RPC 与探测超时层级，新增诚实断连状态与重试机制。
   - 所有客户端收敛为 4 栏扁平导航（`会话` / `设备` / `同步内容` / `设置`，最多 1 层子视图）：会话页默认按「应用 → 工作区 / 独立会话 → 会话」三级树展示（支持按应用/按项目/按时间切换、归属面包屑、桌面端键盘导航与移动端全屏二级详情），顶部支持 `+ 添加` 直达向导；设备页合并为单页原地诊断 + 右上角「拓扑视图」与「手机扫码」；同步内容页升级为 2 步人性化向导（点击后通用结构寻找本机 AI 应用或选目录 → 镜像树形勾选「全部会话」或指定工作区/独立会话，采集层精准过滤），并支持随时调整同步范围；设置页按客户端形态裁剪为「常规 / 存储与安全」2 页；全站含桌面托盘菜单、诊断结果、相对时间、AI 提示词与本地 YAML 校验均实现纯原生 `zh-CN` / `en` 双语与不透明 `InfoTooltip`。
 
-- **阶段 5：全网 LWW 同步与校准引擎（Sync & Align）与大数量级视觉交互**
-  - 新增 `loom-core::policy`（`MeshPolicyStore`、规范设备对 `PairSyncPolicy`、4 级规则 `DirectedFlowRule`、按方向隔离 `adapterTargetMap` 的 `DeliveryPolicy` 与 `LwwStamp` 防时钟偏差裁决），并通过 `PeerInfo.policyDigest` 实现平时 0 额外请求、变更即时收敛。
+- **阶段 5：以 AI 应用与路线为中心的 LWW 同步编排（Sync Routes）、多端校准与非对称 NAT 支持**
+  - 完善 `loom-core::policy`（`MeshPolicyStore`、`PairSyncPolicy`、`DirectedFlowRule`、`DeliveryPolicy` 与 `LwwStamp`，并新增以 AI 应用为中心的 `SyncRoute` / `RouteSource` / `RouteTarget` / `ResolvedRouteDelivery`，支持一对多扇出、同设备跨应用路线、跨应用安全接力与 AI 整理、`new_dir` 新建目标工作区及软删除墓碑），并通过 `PeerInfo.policyDigest` 实现平时 0 额外请求、变更即时 LWW 收敛。
   - 新增 Git `origin` 脱敏指纹自动跨目录合并（`session_meta.rs`）、有界凭据过滤的 `SyncBundle.raw_sessions`、保留相对子目录结构的原生 JSONL 写回（兼容 Windows 大小写路径改写）与 `materialized-ledger.json` 防回环账本。
-  - 新增 `/api/v1/peer/policies`、`/api/v1/peer/catalog-summary`、`/api/v1/policies`、`/api/v1/catalog/summary`、`/api/v1/peers/{id}/policy`、`/api/v1/peers/{id}/catalog-summary`、`/api/v1/adapters/{discover-apps,preview-scope,schema}`、`/api/v1/workspaces/{id}/{multi-device-context,consolidate}` 全套控制与 AI 协作接口；支持策略变更自动补发、`queued_running` 自动重试、未映射远端工作区浮现与绑定后即时补写。
-  - 前端抽离通用大数量级 `SyncScopePicker`、`DeliveryPolicySection` 与 `MaterializeAlignModal`，升级 `PeerPolicyModal`、`TopologyCanvas`（方向/暂停可视化并支持点击配置）、`SourcesModule`（未映射远端工作区一键绑定）与 `SessionsModule`（落盘状态胶囊 + 统一写回/多端基准覆盖/AI 商量与自动融合弹窗）。
+  - 在 `loom-bin` 新增 `routes` 守护进程模块（`/api/v1/routes` 与 `/api/v1/routes/{id}`），与 `/api/v1/peer/{policies,catalog-summary}`、`/api/v1/{policies,catalog/summary}`、`/api/v1/peers/{id}/{policy,catalog-summary}`、`/api/v1/adapters/{discover-apps,preview-scope,schema}`、`/api/v1/workspaces/{id}/{multi-device-context,consolidate}` 组成完整控制与 AI 协作接口；支持路线驱动自动投递、`new_dir` 目标目录创建与映射注册、同设备跨应用本地执行、`queued_running` 自动重试及未映射远端工作区绑定后即时补写。
+  - 落地一等非对称双层 NAT 支持：入站节点同步周期主动推送本地目录摘要（`POST /api/v1/peer/catalog-summary` + `pushed_catalog_digest` / `remote_catalog_cache`）、对仅入站节点执行非阻塞后台策略推送（`push_mesh_policies_to_peers`）、入站感知的设备添加/发现/诊断（`Inbound Bidirectional Channel`）、扩展常见上级子网探测前缀，以及 Windows NSIS 安装器 CGNAT（`100.64.0.0/10`）防火墙入站规则。
+  - 前端将导航「同步内容」重命名为「同步」中心：移除旧版 `DeliveryPolicySection` 与 `PeerPolicyModal`，新增 `SyncRouteModal`、`SyncRoutesList`、`AgentSetupWizard`、`ProjectsDisclosureSection`（置顶未映射远端工作区绑定 + 可折叠路径/环境/技能面板）与 `routeHelpers`（配合 `SyncScopePicker` 与 `MaterializeAlignModal`）；升级 `SourcesModule`（承载「按 AI 应用 / 同步路线」双子页、行内路线徽章、路线卡片列表与带零勾选保护的 2 步添加向导）、精简 `DevicesModule`（行内暂停/中转开关、`在线 · 入站通道` 提示、`同步路线 (N)` 快捷跳转）、升级 `TopologyCanvas`（按路线聚合边方向，点击节点/连线跳转筛选 `同步 → 同步路线`）与 `SessionsModule`（零勾选/受阻路线引导、落盘状态胶囊 + 统一写回/多端对齐弹窗）。
 
 ## 后续阶段
 

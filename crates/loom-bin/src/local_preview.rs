@@ -171,7 +171,7 @@ fn is_noise_directory(name: &str) -> bool {
             | "mozilla firefox"
             | "firefox"
             | "chromium"
-            | "braveSoftware"
+            | "bravesoftware"
             | "edge"
             | "safari"
             | "steam"

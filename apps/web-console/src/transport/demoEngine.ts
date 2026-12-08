@@ -1,3 +1,4 @@
+import { createAllFlowRule } from "../lib/routeHelpers";
 import {
   deriveBlocksFromYaml,
   validateAdapterYamlLocal
@@ -33,10 +34,16 @@ import type {
   MultiDeviceContextResponse,
   RefineSessionRequest,
   RefineSessionResponse,
+  RouteDeleteResponse,
+  RouteMutationResponse,
+  RoutesOverviewResponse,
   SaveAdapterResponse,
   SessionRecord,
   SettingsResponse,
   SyncNowResponse,
+  SyncRoute,
+  SyncRouteUpsert,
+  DeviceAppCatalog,
   UhlHandoffResponse,
   ValidateAdapterResponse,
   WorkspaceEnvDiffResponse,
@@ -73,17 +80,6 @@ function normalizePeerUrl(raw: string): string {
     return trimmed;
   }
   return `http://${trimmed}`;
-}
-
-function defaultFlowRule(): DirectedFlowRule {
-  return {
-    enabled: true,
-    mode: "all",
-    includeAdapters: [],
-    includeWorkspaces: [],
-    includeStandaloneAdapters: [],
-    includeSessions: []
-  };
 }
 
 function defaultDeliveryPolicy(): DeliveryPolicy {
@@ -206,8 +202,8 @@ export class DemoLoomEngine {
       peerId,
       pairKey: `${a}::${b}`,
       direction: "bidirectional",
-      inbound: defaultFlowRule(),
-      outbound: defaultFlowRule(),
+      inbound: createAllFlowRule(),
+      outbound: createAllFlowRule(),
       relayEnabled: true,
       delivery: defaultDeliveryPolicy(),
       isCustom: false,
@@ -221,11 +217,141 @@ export class DemoLoomEngine {
   }
 
   getPeers(): PeersResponse {
+    const activeRoutes = this.state.routes.filter((r) => !r.deleted);
     return {
       peers: clone(this.state.peers).map((p) => ({
         ...p,
-        policy: clone(this.peerPolicies.get(p.id) ?? this.defaultPolicyFor(p.id))
+        policy: clone(this.peerPolicies.get(p.id) ?? this.defaultPolicyFor(p.id)),
+        routeCount: activeRoutes.filter(
+          (r) => r.source.deviceId === p.id || r.target.deviceId === p.id
+        ).length
       }))
+    };
+  }
+
+  private buildDeviceAppCatalogs(): DeviceAppCatalog[] {
+    const localSummary = this.buildDemoSummaryForDevice(
+      this.state.overview.localDeviceId,
+      this.state.overview.localDeviceName
+    );
+    const localApps = [...localSummary.apps];
+    for (const adapter of this.state.adapters.adapters) {
+      if (!localApps.some((app) => app.adapterId === adapter.id)) {
+        localApps.push({
+          adapterId: adapter.id,
+          displayName: adapter.displayName || adapter.id,
+          sessionCount: 0,
+          latestUpdatedAt: adapter.updatedAt,
+          workspaces: [],
+          standaloneSessions: []
+        });
+      }
+    }
+    const localCatalog: DeviceAppCatalog = {
+      deviceId: this.state.overview.localDeviceId,
+      deviceName: this.state.overview.localDeviceName,
+      isLocal: true,
+      online: true,
+      platform: "macos",
+      totalSessions: localSummary.totalSessions,
+      cachedOffline: false,
+      apps: localApps
+    };
+    const peerCatalogs: DeviceAppCatalog[] = this.state.peers.map((peer) => {
+      const summary = this.buildDemoSummaryForDevice(peer.id, peer.name);
+      return {
+        deviceId: peer.id,
+        deviceName: peer.name,
+        isLocal: false,
+        online: peer.online,
+        platform: peer.platform,
+        totalSessions: summary.totalSessions,
+        cachedOffline: !peer.online,
+        apps: summary.apps
+      };
+    });
+    return [localCatalog, ...peerCatalogs];
+  }
+
+  getRoutes(): RoutesOverviewResponse {
+    return {
+      routes: clone(this.state.routes.filter((r) => !r.deleted)),
+      catalogs: clone(this.buildDeviceAppCatalogs())
+    };
+  }
+
+  createRoute(payload: SyncRouteUpsert): RouteMutationResponse {
+    const routeId = `route_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 6)}`;
+    const next: SyncRoute = {
+      routeId,
+      name: payload.name ?? null,
+      deleted: false,
+      source: clone(payload.source),
+      target: clone(payload.target),
+      direction: payload.direction,
+      writeMode: payload.writeMode,
+      overwriteStrategy: payload.overwriteStrategy,
+      baselineDeviceId: payload.baselineDeviceId ?? null,
+      aiConsolidateMode: payload.aiConsolidateMode,
+      missingWorkspaceAction: payload.missingWorkspaceAction,
+      stamp: {
+        updatedAtMs: Date.now(),
+        revision: 1,
+        updatedBy: this.state.overview.localDeviceId,
+        updatedByName: this.state.overview.localDeviceName
+      }
+    };
+    this.state.routes = [...this.state.routes, next];
+    this.emit("sync.progress", "SYNC_ROUTE_CREATED", { deviceId: next.target.deviceId });
+    return {
+      route: clone(next),
+      routes: clone(this.state.routes.filter((r) => !r.deleted))
+    };
+  }
+
+  updateRoute(routeId: string, payload: SyncRouteUpsert): RouteMutationResponse {
+    const existing = this.state.routes.find((r) => r.routeId === routeId);
+    const prevRev = existing?.stamp.revision ?? 0;
+    const prevTs = existing?.stamp.updatedAtMs ?? 0;
+    const next: SyncRoute = {
+      routeId,
+      name: payload.name ?? null,
+      deleted: false,
+      source: clone(payload.source),
+      target: clone(payload.target),
+      direction: payload.direction,
+      writeMode: payload.writeMode,
+      overwriteStrategy: payload.overwriteStrategy,
+      baselineDeviceId: payload.baselineDeviceId ?? null,
+      aiConsolidateMode: payload.aiConsolidateMode,
+      missingWorkspaceAction: payload.missingWorkspaceAction,
+      stamp: {
+        updatedAtMs: Math.max(Date.now(), prevTs + 1),
+        revision: prevRev + 1,
+        updatedBy: this.state.overview.localDeviceId,
+        updatedByName: this.state.overview.localDeviceName
+      }
+    };
+    if (existing) {
+      this.state.routes = this.state.routes.map((r) => (r.routeId === routeId ? next : r));
+    } else {
+      this.state.routes = [...this.state.routes, next];
+    }
+    this.emit("sync.progress", "SYNC_ROUTE_UPDATED", { deviceId: next.target.deviceId });
+    return {
+      route: clone(next),
+      routes: clone(this.state.routes.filter((r) => !r.deleted))
+    };
+  }
+
+  deleteRoute(routeId: string): RouteDeleteResponse {
+    const exists = this.state.routes.some((r) => r.routeId === routeId && !r.deleted);
+    this.state.routes = this.state.routes.filter((r) => r.routeId !== routeId);
+    this.emit("sync.progress", "SYNC_ROUTE_DELETED");
+    return {
+      deleted: exists,
+      routeId,
+      routes: clone(this.state.routes.filter((r) => !r.deleted))
     };
   }
 

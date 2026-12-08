@@ -1,8 +1,8 @@
 import {
+  ArrowLeftRight,
   Laptop,
   MessageSquareText,
   Moon,
-  Plug,
   Settings,
   Sun,
   X
@@ -29,14 +29,14 @@ const NAV_ITEMS: NavItem[] = [
     icon: <MessageSquareText className="h-4 w-4" />
   },
   {
+    id: "sources",
+    labelKey: "nav.sources",
+    icon: <ArrowLeftRight className="h-4 w-4" />
+  },
+  {
     id: "devices",
     labelKey: "nav.devices",
     icon: <Laptop className="h-4 w-4" />
-  },
-  {
-    id: "sources",
-    labelKey: "nav.sources",
-    icon: <Plug className="h-4 w-4" />
   },
   {
     id: "settings",

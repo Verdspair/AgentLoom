@@ -26,10 +26,14 @@ import type {
   MultiDeviceContextResponse,
   RefineSessionRequest,
   RefineSessionResponse,
+  RouteDeleteResponse,
+  RouteMutationResponse,
+  RoutesOverviewResponse,
   SaveAdapterResponse,
   SessionRecord,
   SettingsResponse,
   SyncNowResponse,
+  SyncRouteUpsert,
   UhlHandoffResponse,
   ValidateAdapterResponse,
   WorkspaceEnvDiffResponse,
@@ -66,7 +70,8 @@ export const DAEMON_API_PATHS = {
   sessionHandoff: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/handoff`,
   sessionRefine: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/refine`,
   sessionMaterialize: (id: string) => `/api/v1/sessions/${encodeURIComponent(id)}/materialize`,
-  policies: "/api/v1/policies",
+  routes: "/api/v1/routes",
+  routeItem: (id: string) => `/api/v1/routes/${encodeURIComponent(id)}`,
   catalogSummary: "/api/v1/catalog/summary",
   peers: "/api/v1/peers",
   peerDelete: (id: string) => `/api/v1/peers/${encodeURIComponent(id)}`,
@@ -108,7 +113,6 @@ export class LoomTransport {
   private readonly modeListeners = new Set<(mode: ConnectionMode, detail: string) => void>();
   private mode: ConnectionMode;
   private modeDetail: string;
-  private lastEventSeq = 0;
 
   constructor(options: LoomTransportOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -359,7 +363,6 @@ export class LoomTransport {
         try {
           const parsed = JSON.parse(String(event.data)) as LoomEventFrame;
           if (typeof parsed.seq === "number") {
-            this.lastEventSeq = Math.max(this.lastEventSeq, parsed.seq);
             onFrame(parsed);
           }
         } catch {
@@ -467,6 +470,30 @@ export class LoomTransport {
   getLocalCatalogSummary(): Promise<CatalogSummaryResponse> {
     return this.requestWithFallback("GET", DAEMON_API_PATHS.catalogSummary, undefined, () =>
       this.demo.getLocalCatalogSummary()
+    );
+  }
+
+  getRoutes(): Promise<RoutesOverviewResponse> {
+    return this.requestWithFallback("GET", DAEMON_API_PATHS.routes, undefined, () =>
+      this.demo.getRoutes()
+    );
+  }
+
+  createRoute(payload: SyncRouteUpsert): Promise<RouteMutationResponse> {
+    return this.requestWithFallback("POST", DAEMON_API_PATHS.routes, payload, () =>
+      this.demo.createRoute(payload)
+    );
+  }
+
+  updateRoute(routeId: string, payload: SyncRouteUpsert): Promise<RouteMutationResponse> {
+    return this.requestWithFallback("PUT", DAEMON_API_PATHS.routeItem(routeId), payload, () =>
+      this.demo.updateRoute(routeId, payload)
+    );
+  }
+
+  deleteRoute(routeId: string): Promise<RouteDeleteResponse> {
+    return this.requestWithFallback("DELETE", DAEMON_API_PATHS.routeItem(routeId), undefined, () =>
+      this.demo.deleteRoute(routeId)
     );
   }
 
