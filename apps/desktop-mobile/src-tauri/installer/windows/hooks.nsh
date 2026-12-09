@@ -1,5 +1,7 @@
 !macro NSIS_HOOK_PREINSTALL
+  nsExec::ExecToLog 'taskkill /F /IM agentloom-desktop-mobile.exe'
   nsExec::ExecToLog 'taskkill /F /IM loom.exe'
+  Sleep 400
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -7,7 +9,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  nsExec::ExecToLog 'taskkill /F /IM agentloom-desktop-mobile.exe'
   nsExec::ExecToLog 'taskkill /F /IM loom.exe'
+  Sleep 400
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
