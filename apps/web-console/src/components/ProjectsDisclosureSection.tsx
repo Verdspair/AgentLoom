@@ -226,374 +226,353 @@ export function ProjectsDisclosureSection({
             </span>
           </div>
           <span className="shrink-0 rounded-full bg-[var(--loom-surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--loom-text-muted)]">
-            {workspaces.length + globalAssets.length}
+            {workspaces.length}
           </span>
         </button>
 
         {disclosureOpen && (
-          <div className="space-y-4 border-t border-[var(--loom-border)] p-4 sm:p-5">
-            {unmappedWorkspaces.length > 0 && (
-              <div className="overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/35">
-                <div className="flex items-center gap-2 border-b border-[var(--loom-border)] px-4 py-2.5">
-                  <StatusDot tone="warn" />
-                  <h3 className="min-w-0 truncate text-xs font-semibold text-[var(--loom-text-secondary)]">
-                    {t("sources.unmappedTitle", { count: unmappedWorkspaces.length })}
-                  </h3>
-                  <InfoTooltip text={t("sources.unmappedTip")} />
-                </div>
+          <div className="border-t border-[var(--loom-border)]">
+            {mappedWorkspaces.length === 0 && unmappedWorkspaces.length === 0 ? (
+              <p className="px-5 py-6 text-center text-xs text-[var(--loom-text-muted)]">
+                {t("sources.noProjects")}
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--loom-border)]">
+                {unmappedWorkspaces.map((ws) => {
+                  const rowKey = `${ws.id}:${localDeviceId}`;
+                  const draftPath = mappingDrafts[rowKey] ?? "";
+                  const isSaving = savingMappingKey === rowKey;
+                  const isHighlighted = highlightedWsId === ws.id;
+                  const originDevices =
+                    ws.originDevices && ws.originDevices.length > 0
+                      ? ws.originDevices
+                      : ws.mappings.map((m) => m.deviceName);
+                  return (
+                    <div
+                      key={ws.id}
+                      className={`space-y-3 px-4 py-4 transition-colors sm:px-5 ${
+                        isHighlighted ? "bg-[var(--loom-accent-soft)]/50" : ""
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+                        <StatusDot tone="warn" />
+                        <span className="truncate text-[14px] font-semibold text-[var(--loom-text)]">
+                          {ws.name}
+                        </span>
+                        {ws.repoFingerprint && (
+                          <span
+                            title={ws.repoFingerprint}
+                            className="max-w-[180px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
+                          >
+                            {ws.repoFingerprint}
+                          </span>
+                        )}
+                        {originDevices.length > 0 && (
+                          <span className="text-xs text-[var(--loom-text-muted)]">
+                            {t("sources.unmappedFrom", { devices: originDevices.join(", ") })}
+                          </span>
+                        )}
+                        <InfoTooltip text={t("sources.unmappedTip")} />
+                      </div>
 
-                <div className="divide-y divide-[var(--loom-border)]">
-                  {unmappedWorkspaces.map((ws) => {
-                    const rowKey = `${ws.id}:${localDeviceId}`;
-                    const draftPath = mappingDrafts[rowKey] ?? "";
-                    const isSaving = savingMappingKey === rowKey;
-                    const isHighlighted = highlightedWsId === ws.id;
-                    const originDevices =
-                      ws.originDevices && ws.originDevices.length > 0
-                        ? ws.originDevices
-                        : ws.mappings.map((m) => m.deviceName);
-                    return (
-                      <div
-                        key={ws.id}
-                        className={`space-y-2.5 px-4 py-3.5 transition-colors ${
-                          isHighlighted ? "bg-[var(--loom-accent-soft)]/50" : ""
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                          <span className="truncate text-[13.5px] font-semibold text-[var(--loom-text)]">
+                      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                        <input
+                          type="text"
+                          value={draftPath}
+                          placeholder={t("common.chooseFolder")}
+                          onChange={(e) =>
+                            setMappingDrafts((prev) => ({ ...prev, [rowKey]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && draftPath.trim() && !isSaving) {
+                              void handleSaveMapping(ws.id, localDeviceId, draftPath);
+                            }
+                          }}
+                          className="h-11 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9"
+                        />
+                        <div className="flex shrink-0 items-center gap-2">
+                          {canPickDir && (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              className="min-h-[44px] sm:min-h-[34px]"
+                              onClick={async () => {
+                                const dir = await pickNativeDirectory(t("common.chooseFolder"));
+                                if (dir) {
+                                  setMappingDrafts((prev) => ({ ...prev, [rowKey]: dir }));
+                                }
+                              }}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              <span>{t("common.pickDir")}</span>
+                            </ActionButton>
+                          )}
+                          <ActionButton
+                            size="sm"
+                            variant="primary"
+                            disabled={!draftPath.trim() || isSaving}
+                            className="min-h-[44px] sm:min-h-[34px]"
+                            onClick={() => void handleSaveMapping(ws.id, localDeviceId, draftPath)}
+                          >
+                            <span>{isSaving ? t("common.saving") : t("sources.bindLocalDir")}</span>
+                          </ActionButton>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {mappedWorkspaces.map((ws) => {
+                  const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
+                  const isExpanded = Boolean(expandedWorkspaces[ws.id]);
+                  return (
+                    <div key={ws.id}>
+                      <div className="flex flex-col gap-3 px-4 py-4 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                          <span className="truncate text-[14px] font-semibold text-[var(--loom-text)]">
                             {ws.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-xs text-[var(--loom-text-muted)]">
+                            {ws.defaultBranch}
                           </span>
                           {ws.repoFingerprint && (
                             <span
                               title={ws.repoFingerprint}
-                              className="max-w-[180px] truncate rounded-md bg-[var(--loom-surface)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
+                              className="max-w-[160px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
                             >
                               {ws.repoFingerprint}
                             </span>
                           )}
-                          {originDevices.length > 0 && (
-                            <span className="text-xs text-[var(--loom-text-muted)]">
-                              {t("sources.unmappedFrom", { devices: originDevices.join(", ") })}
-                            </span>
-                          )}
                         </div>
 
-                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                          <input
-                            type="text"
-                            value={draftPath}
-                            placeholder={t("common.chooseFolder")}
-                            onChange={(e) =>
-                              setMappingDrafts((prev) => ({ ...prev, [rowKey]: e.target.value }))
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && draftPath.trim() && !isSaving) {
-                                void handleSaveMapping(ws.id, localDeviceId, draftPath);
-                              }
-                            }}
-                            className="h-11 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-8.5 sm:px-2.5"
-                          />
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {canPickDir && (
-                              <ActionButton
-                                size="sm"
-                                variant="secondary"
-                                className="min-h-[44px] sm:min-h-[34px]"
-                                onClick={async () => {
-                                  const dir = await pickNativeDirectory(t("common.chooseFolder"));
-                                  if (dir) {
-                                    setMappingDrafts((prev) => ({ ...prev, [rowKey]: dir }));
-                                  }
-                                }}
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" />
-                                <span>{t("common.pickDir")}</span>
-                              </ActionButton>
-                            )}
-                            <ActionButton
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="max-w-full overflow-x-auto">
+                            <SegmentedControl
                               size="sm"
-                              variant="primary"
-                              disabled={!draftPath.trim() || isSaving}
-                              className="min-h-[44px] sm:min-h-[34px]"
-                              onClick={() => void handleSaveMapping(ws.id, localDeviceId, draftPath)}
-                            >
-                              <span>{isSaving ? t("common.saving") : t("sources.bindLocalDir")}</span>
-                            </ActionButton>
+                              value={currentMode}
+                              onChange={(mode) => void handleChangeSyncMode(ws.id, mode)}
+                              options={[
+                                { value: "history_only", label: t("sources.modeHistoryOnly") },
+                                { value: "diff_aware", label: t("sources.modeDiffAware") },
+                                { value: "local_prepare", label: t("sources.modeLocalPrepare") }
+                              ]}
+                            />
                           </div>
+                          <InfoTooltip text={t("sources.syncModeTip")} />
+                          <ActionButton
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              setExpandedWorkspaces((prev) => ({
+                                ...prev,
+                                [ws.id]: !prev[ws.id]
+                              }))
+                            }
+                          >
+                            <span>
+                              {isExpanded
+                                ? t("sources.collapseProject")
+                                : t("sources.customizeProject")}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            )}
+                          </ActionButton>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
 
-            {mappedWorkspaces.length === 0 && unmappedWorkspaces.length === 0 ? (
-              <p className="py-3 text-center text-xs text-[var(--loom-text-muted)]">
-                {t("sources.noProjects")}
-              </p>
-            ) : (
-              mappedWorkspaces.length > 0 && (
-                <div className="space-y-3">
-                  {mappedWorkspaces.map((ws) => {
-                    const currentMode: WorkspaceSyncMode = ws.syncMode ?? "history_only";
-                    const isExpanded = Boolean(expandedWorkspaces[ws.id]);
-                    return (
-                      <div
-                        key={ws.id}
-                        className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]"
-                      >
-                        <div className="flex flex-col gap-3 px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <span className="truncate text-[14px] font-semibold text-[var(--loom-text)]">
-                              {ws.name}
-                            </span>
-                            <span className="shrink-0 font-mono text-xs text-[var(--loom-text-muted)]">
-                              {ws.defaultBranch}
-                            </span>
-                            {ws.repoFingerprint && (
-                              <span
-                                title={ws.repoFingerprint}
-                                className="max-w-[160px] truncate rounded-md bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--loom-text-muted)]"
-                              >
-                                {ws.repoFingerprint}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <div className="max-w-full overflow-x-auto">
-                              <SegmentedControl
-                                size="sm"
-                                value={currentMode}
-                                onChange={(mode) => void handleChangeSyncMode(ws.id, mode)}
-                                options={[
-                                  { value: "history_only", label: t("sources.modeHistoryOnly") },
-                                  { value: "diff_aware", label: t("sources.modeDiffAware") },
-                                  { value: "local_prepare", label: t("sources.modeLocalPrepare") }
-                                ]}
-                              />
-                            </div>
-                            <InfoTooltip text={t("sources.syncModeTip")} />
-                            <ActionButton
-                              size="sm"
-                              variant="ghost"
-                              onClick={() =>
-                                setExpandedWorkspaces((prev) => ({
-                                  ...prev,
-                                  [ws.id]: !prev[ws.id]
-                                }))
-                              }
-                            >
-                              <span>
-                                {isExpanded
-                                  ? t("sources.collapseProject")
-                                  : t("sources.customizeProject")}
-                              </span>
-                              {isExpanded ? (
-                                <ChevronUp className="h-3.5 w-3.5" />
-                              ) : (
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              )}
-                            </ActionButton>
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="border-t border-[var(--loom-border)]">
-                            <div className="divide-y divide-[var(--loom-border)]">
-                              {ws.mappings.map((mapping) => {
-                                const rowKey = `${ws.id}:${mapping.deviceId}`;
-                                const draftValue = mappingDrafts[rowKey] ?? mapping.physicalRoot;
-                                const isDirty = draftValue !== mapping.physicalRoot;
-                                const isSaving = savingMappingKey === rowKey;
-                                return (
-                                  <div
-                                    key={rowKey}
-                                    className="flex flex-col gap-2.5 px-4 py-3 text-[13px] md:flex-row md:items-center md:justify-between"
-                                  >
-                                    <div className="flex w-full shrink-0 items-center gap-2 md:w-44">
-                                      <StatusDot tone={mapping.verified ? "success" : "warn"} />
-                                      <span className="truncate font-medium text-[var(--loom-text)]">
-                                        {mapping.deviceName}
-                                      </span>
-                                      <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
-                                        {platformLabel(mapping.platform, t)}
-                                      </span>
-                                    </div>
-                                    <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center">
-                                      <input
-                                        type="text"
-                                        value={draftValue}
-                                        onChange={(e) =>
-                                          setMappingDrafts((prev) => ({
-                                            ...prev,
-                                            [rowKey]: e.target.value
-                                          }))
+                      {isExpanded && (
+                        <div className="border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/25">
+                          <div className="divide-y divide-[var(--loom-border)]">
+                            {ws.mappings.map((mapping) => {
+                              const rowKey = `${ws.id}:${mapping.deviceId}`;
+                              const draftValue = mappingDrafts[rowKey] ?? mapping.physicalRoot;
+                              const isDirty = draftValue !== mapping.physicalRoot;
+                              const isSaving = savingMappingKey === rowKey;
+                              return (
+                                <div
+                                  key={rowKey}
+                                  className="flex flex-col gap-2.5 px-4 py-3.5 text-[13px] sm:px-5 md:flex-row md:items-center md:justify-between"
+                                >
+                                  <div className="flex w-full shrink-0 items-center gap-2 md:w-44">
+                                    <StatusDot tone={mapping.verified ? "success" : "warn"} />
+                                    <span className="truncate font-medium text-[var(--loom-text)]">
+                                      {mapping.deviceName}
+                                    </span>
+                                    <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
+                                      {platformLabel(mapping.platform, t)}
+                                    </span>
+                                  </div>
+                                  <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center">
+                                    <input
+                                      type="text"
+                                      value={draftValue}
+                                      onChange={(e) =>
+                                        setMappingDrafts((prev) => ({
+                                          ...prev,
+                                          [rowKey]: e.target.value
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (
+                                          e.key === "Enter" &&
+                                          isDirty &&
+                                          draftValue.trim() &&
+                                          !isSaving
+                                        ) {
+                                          void handleSaveMapping(ws.id, mapping.deviceId, draftValue);
                                         }
-                                        onKeyDown={(e) => {
-                                          if (
-                                            e.key === "Enter" &&
-                                            isDirty &&
-                                            draftValue.trim() &&
-                                            !isSaving
-                                          ) {
-                                            void handleSaveMapping(ws.id, mapping.deviceId, draftValue);
-                                          }
-                                        }}
-                                        className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
-                                      />
-                                      <div className="flex shrink-0 items-center gap-1.5">
-                                        {canPickDir && (
-                                          <ActionButton
-                                            size="sm"
-                                            variant="secondary"
-                                            onClick={async () => {
-                                              const dir = await pickNativeDirectory(
-                                                t("common.chooseFolder")
-                                              );
-                                              if (dir) {
-                                                setMappingDrafts((prev) => ({ ...prev, [rowKey]: dir }));
-                                              }
-                                            }}
-                                          >
-                                            <FolderOpen className="h-3.5 w-3.5" />
-                                            <span>{t("common.pickDir")}</span>
-                                          </ActionButton>
-                                        )}
+                                      }}
+                                      className="h-9 min-w-0 flex-1 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2.5 font-mono text-xs text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none"
+                                    />
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                      {canPickDir && (
                                         <ActionButton
                                           size="sm"
-                                          variant={isDirty ? "primary" : "secondary"}
-                                          disabled={!isDirty || !draftValue.trim() || isSaving}
-                                          onClick={() =>
-                                            void handleSaveMapping(ws.id, mapping.deviceId, draftValue)
-                                          }
+                                          variant="secondary"
+                                          onClick={async () => {
+                                            const dir = await pickNativeDirectory(
+                                              t("common.chooseFolder")
+                                            );
+                                            if (dir) {
+                                              setMappingDrafts((prev) => ({ ...prev, [rowKey]: dir }));
+                                            }
+                                          }}
                                         >
-                                          <span>{isSaving ? t("common.saving") : t("common.save")}</span>
+                                          <FolderOpen className="h-3.5 w-3.5" />
+                                          <span>{t("common.pickDir")}</span>
                                         </ActionButton>
-                                      </div>
+                                      )}
+                                      <ActionButton
+                                        size="sm"
+                                        variant={isDirty ? "primary" : "secondary"}
+                                        disabled={!isDirty || !draftValue.trim() || isSaving}
+                                        onClick={() =>
+                                          void handleSaveMapping(ws.id, mapping.deviceId, draftValue)
+                                        }
+                                      >
+                                        <span>{isSaving ? t("common.saving") : t("common.save")}</span>
+                                      </ActionButton>
                                     </div>
                                   </div>
-                                );
-                              })}
-                            </div>
-
-                            {currentMode !== "history_only" && (
-                              <div className="space-y-3 rounded-b-xl border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-3.5">
-                                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                                  <div className="flex flex-wrap items-center gap-3">
-                                    <span className="text-xs font-medium text-[var(--loom-text-muted)]">
-                                      {locale === "en" ? "Environment" : "运行环境"}
-                                    </span>
-                                    {currentMode === "diff_aware" && ws.environments.length > 0 && (
-                                      <div className="flex flex-wrap items-center gap-2.5">
-                                        {ws.environments.map((env) => {
-                                          const meta = envStatusMeta(env.localStatus, locale);
-                                          return (
-                                            <StatusDot
-                                              key={env.id}
-                                              tone={meta.tone}
-                                              label={`${env.toolchain} · ${meta.label}`}
-                                              className="text-xs"
-                                            />
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-                                  </div>
-                                  <ActionButton
-                                    size="sm"
-                                    variant="secondary"
-                                    disabled={envDiffMutation.isPending}
-                                    onClick={() => void handleOpenEnvModal(ws)}
-                                  >
-                                    <span>{t("sources.envDiff")}</span>
-                                  </ActionButton>
                                 </div>
-
-                                {currentMode === "local_prepare" && ws.environments.length > 0 && (
-                                  <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
-                                    {ws.environments.map((env) => {
-                                      const meta = envStatusMeta(env.localStatus, locale);
-                                      const logs = envLogs[`${ws.id}:${env.id}`];
-                                      return (
-                                        <div key={env.id} className="space-y-2.5 px-4 py-3">
-                                          <div className="flex flex-wrap items-center justify-between gap-3">
-                                            <div className="min-w-0">
-                                              <div className="flex items-center gap-2">
-                                                <StatusDot tone={meta.tone} />
-                                                <span className="text-[13px] font-medium text-[var(--loom-text)]">
-                                                  {env.toolchain}
-                                                </span>
-                                                <span className="text-xs text-[var(--loom-text-muted)]">
-                                                  {meta.label}
-                                                </span>
-                                              </div>
-                                              <div className="mt-0.5 truncate pl-4 font-mono text-xs text-[var(--loom-text-muted)]">
-                                                {env.commandPreview}
-                                              </div>
-                                            </div>
-                                            <ActionButton
-                                              size="sm"
-                                              variant={
-                                                env.localStatus === "matched" ? "secondary" : "primary"
-                                              }
-                                              disabled={prepareEnvMutation.isPending}
-                                              onClick={() =>
-                                                void handlePrepareEnv(ws.id, env.id, env.toolchain)
-                                              }
-                                            >
-                                              {env.localStatus === "matched" ? (
-                                                <>
-                                                  <Check className="h-3.5 w-3.5" />
-                                                  <span>{locale === "en" ? "Re-check" : "重新检查"}</span>
-                                                </>
-                                              ) : (
-                                                <>
-                                                  <Play className="h-3.5 w-3.5" />
-                                                  <span>{t("sources.envPrepare")}</span>
-                                                </>
-                                              )}
-                                            </ActionButton>
-                                          </div>
-                                          {logs && logs.length > 0 && (
-                                            <div className="rounded-lg bg-[var(--loom-surface-subtle)] p-2.5 font-mono text-xs text-[var(--loom-text-secondary)]">
-                                              {logs.map((line, i) => (
-                                                <div key={i}>{line}</div>
-                                              ))}
-                                            </div>
-                                          )}
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                )}
-                              </div>
-                            )}
+                              );
+                            })}
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )
+
+                          {currentMode !== "history_only" && (
+                            <div className="space-y-3 border-t border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-4 sm:px-5">
+                              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                                <div className="flex flex-wrap items-center gap-3">
+                                  <span className="text-xs font-medium text-[var(--loom-text-muted)]">
+                                    {locale === "en" ? "Environment" : "运行环境"}
+                                  </span>
+                                  {currentMode === "diff_aware" && ws.environments.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2.5">
+                                      {ws.environments.map((env) => {
+                                        const meta = envStatusMeta(env.localStatus, locale);
+                                        return (
+                                          <StatusDot
+                                            key={env.id}
+                                            tone={meta.tone}
+                                            label={`${env.toolchain} · ${meta.label}`}
+                                            className="text-xs"
+                                          />
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                                <ActionButton
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={envDiffMutation.isPending}
+                                  onClick={() => void handleOpenEnvModal(ws)}
+                                >
+                                  <span>{t("sources.envDiff")}</span>
+                                </ActionButton>
+                              </div>
+
+                              {currentMode === "local_prepare" && ws.environments.length > 0 && (
+                                <div className="divide-y divide-[var(--loom-border)] rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]">
+                                  {ws.environments.map((env) => {
+                                    const meta = envStatusMeta(env.localStatus, locale);
+                                    const logs = envLogs[`${ws.id}:${env.id}`];
+                                    return (
+                                      <div key={env.id} className="space-y-2.5 px-4 py-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-3">
+                                          <div className="min-w-0">
+                                            <div className="flex items-center gap-2">
+                                              <StatusDot tone={meta.tone} />
+                                              <span className="text-[13px] font-medium text-[var(--loom-text)]">
+                                                {env.toolchain}
+                                              </span>
+                                              <span className="text-xs text-[var(--loom-text-muted)]">
+                                                {meta.label}
+                                              </span>
+                                            </div>
+                                            <div className="mt-0.5 truncate pl-4 font-mono text-xs text-[var(--loom-text-muted)]">
+                                              {env.commandPreview}
+                                            </div>
+                                          </div>
+                                          <ActionButton
+                                            size="sm"
+                                            variant={
+                                              env.localStatus === "matched" ? "secondary" : "primary"
+                                            }
+                                            disabled={prepareEnvMutation.isPending}
+                                            onClick={() =>
+                                              void handlePrepareEnv(ws.id, env.id, env.toolchain)
+                                            }
+                                          >
+                                            {env.localStatus === "matched" ? (
+                                              <>
+                                                <Check className="h-3.5 w-3.5" />
+                                                <span>{locale === "en" ? "Re-check" : "重新检查"}</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Play className="h-3.5 w-3.5" />
+                                                <span>{t("sources.envPrepare")}</span>
+                                              </>
+                                            )}
+                                          </ActionButton>
+                                        </div>
+                                        {logs && logs.length > 0 && (
+                                          <div className="rounded-lg bg-[var(--loom-surface-subtle)] p-2.5 font-mono text-xs text-[var(--loom-text-secondary)]">
+                                            {logs.map((line, i) => (
+                                              <div key={i}>{line}</div>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
 
-            <div className="space-y-2.5 border-t border-[var(--loom-border)] pt-4">
-              <div className="flex items-center justify-between text-xs font-medium text-[var(--loom-text-muted)]">
-                <span>{t("sources.skillsSectionTitle")}</span>
-                <span>{globalAssets.length}</span>
-              </div>
-              {globalAssets.length === 0 ? (
-                <p className="py-3 text-center text-xs text-[var(--loom-text-muted)]">
-                  {t("sources.noSkills")}
-                </p>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {globalAssets.length > 0 && (
+              <div className="space-y-3 border-t border-[var(--loom-border)] px-4 py-4 sm:px-5">
+                <div className="flex items-center justify-between text-xs font-medium text-[var(--loom-text-muted)]">
+                  <span>{t("sources.skillsSectionTitle")}</span>
+                  <span>{globalAssets.length}</span>
+                </div>
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
                   {globalAssets.map((pack) => (
                     <div
                       key={pack.id}
-                      className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/35 p-3.5"
+                      className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/35 p-4"
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2 text-xs text-[var(--loom-text-muted)]">
@@ -621,8 +600,8 @@ export function ProjectsDisclosureSection({
                     </div>
                   ))}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
       </section>

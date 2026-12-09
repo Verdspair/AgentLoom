@@ -16,6 +16,7 @@ use chrono::Utc;
 use loom_net::peer::{LocalPeerIdentity, PeerClient};
 
 use super::peers::{INBOUND_PEER_TTL_SECS, caller_device_id, record_inbound_peer_from_headers};
+use super::sessions::clean_session_summary;
 use super::{AppState, DaemonRuntime};
 
 fn adapter_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
@@ -38,22 +39,30 @@ fn adapter_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
     map
 }
 
-fn workspace_display_map(rt: &DaemonRuntime) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+fn workspace_display_map(rt: &mut DaemonRuntime) -> BTreeMap<String, String> {
+    let index = super::delivery::get_or_build_bundle_metadata_index(rt);
+    let mut map: BTreeMap<String, String> = index
+        .by_workspace
+        .into_iter()
+        .filter_map(|(id, meta)| {
+            let name = meta.workspace_name.trim();
+            (!name.is_empty()).then(|| (id, name.to_string()))
+        })
+        .collect();
     for ws in &rt.workspaces {
         if let (Some(id), Some(name)) = (
             ws.get("id").and_then(Value::as_str),
             ws.get("name").and_then(Value::as_str),
         ) && !name.trim().is_empty()
         {
-            map.insert(id.to_string(), name.to_string());
+            map.insert(id.to_string(), name.trim().to_string());
         }
     }
     map
 }
 
 pub(super) fn build_catalog_summary_for_device(
-    rt: &DaemonRuntime,
+    rt: &mut DaemonRuntime,
     owner_device_id: &str,
     owner_device_name: &str,
     filter_device_id: Option<&str>,
@@ -97,6 +106,14 @@ pub(super) fn build_catalog_summary_for_device(
                 .map(|w| w.session_count)
                 .sum::<usize>()
                 + app.standalone_sessions.len();
+        }
+        for session in app
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.sessions)
+            .chain(&mut app.standalone_sessions)
+        {
+            session.title = clean_session_summary(&session.title, &session.session_ref);
         }
         total += app.session_count;
     }
@@ -178,11 +195,11 @@ pub(super) async fn get_peer_catalog_summary(
     headers: HeaderMap,
 ) -> Json<CatalogSummaryResponse> {
     record_inbound_peer_from_headers(&state, &headers, 0, 0);
-    let rt = state.runtime.lock().expect("runtime mutex");
+    let mut rt = state.runtime.lock().expect("runtime mutex");
     let local_id = rt.profile.device_id.clone();
     let local_name = rt.profile.device_name.clone();
     Json(build_catalog_summary_for_device(
-        &rt,
+        &mut rt,
         &local_id,
         &local_name,
         Some(&local_id),
@@ -352,11 +369,11 @@ pub(super) async fn put_peer_policy(
 pub(super) async fn get_local_catalog_summary(
     State(state): State<AppState>,
 ) -> Json<CatalogSummaryResponse> {
-    let rt = state.runtime.lock().expect("runtime mutex");
+    let mut rt = state.runtime.lock().expect("runtime mutex");
     let local_id = rt.profile.device_id.clone();
     let local_name = rt.profile.device_name.clone();
     Json(build_catalog_summary_for_device(
-        &rt,
+        &mut rt,
         &local_id,
         &local_name,
         Some(&local_id),
@@ -415,13 +432,14 @@ pub(super) async fn get_peer_catalog_summary_proxy(
         return Json(parsed);
     }
 
-    let rt = state.runtime.lock().expect("runtime mutex");
+    let mut rt = state.runtime.lock().expect("runtime mutex");
     if let Some((ts, cached)) = rt.remote_catalog_cache.get(&peer_id) {
         let mut out = cached.clone();
         out.cached_offline = (Utc::now() - *ts).num_seconds() > INBOUND_PEER_TTL_SECS;
         return Json(out);
     }
-    let mut fallback = build_catalog_summary_for_device(&rt, &peer_id, &peer_name, Some(&peer_id));
+    let mut fallback =
+        build_catalog_summary_for_device(&mut rt, &peer_id, &peer_name, Some(&peer_id));
     fallback.cached_offline = !is_inbound_only;
     Json(fallback)
 }

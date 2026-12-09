@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
+  ArrowUpRight,
   FolderOpen,
   Laptop,
   Library,
@@ -10,7 +11,6 @@ import {
   Play,
   Plus,
   Smartphone,
-  Sparkles,
   Trash2
 } from "lucide-react";
 import { useMemo } from "react";
@@ -83,8 +83,8 @@ export function SyncRoutesList({
   const filterDeviceName = filterDeviceId ? resolveDeviceName(filterDeviceId, catalogs) : "";
 
   return (
-    <section className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+    <section className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-0.5">
         <div className="flex items-center gap-2">
           <h2 className="text-[13.5px] font-semibold text-[var(--loom-text)]">
             {t("sync.flowsTitle")}
@@ -108,14 +108,14 @@ export function SyncRoutesList({
       </div>
 
       {flowGroups.length === 0 ? (
-        <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] px-5 py-7 text-center">
+        <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] px-6 py-8 text-center">
           <p className="text-xs leading-relaxed text-[var(--loom-text-muted)]">
             {filterDeviceId
               ? t("routes.emptyFiltered", { device: filterDeviceName })
               : t("sync.flowsEmpty")}
           </p>
           {filterDeviceId && (
-            <div className="mt-3">
+            <div className="mt-3.5">
               <ActionButton size="sm" variant="ghost" onClick={onClearFilter}>
                 <span>{t("common.close")}</span>
               </ActionButton>
@@ -123,7 +123,7 @@ export function SyncRoutesList({
           )}
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {flowGroups.map((group) => {
             if (group.customRoutes.length === 0 && group.hasDefaultFlow) {
               const targetLabel = group.isSourceLocal
@@ -140,15 +140,15 @@ export function SyncRoutesList({
               return (
                 <div
                   key={group.key}
-                  className="flex flex-col gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-3.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-4"
                 >
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-2 text-[13px]">
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--loom-accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--loom-accent-text)]">
                       <span>{t("sync.defaultFlowBadge")}</span>
                       <InfoTooltip text={t("sync.defaultFlowDesc")} />
                     </span>
 
-                    <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 font-medium text-[var(--loom-text)]">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[var(--loom-text)]">
                       <DevicePlatformIcon platform={group.sourcePlatform} />
                       <span className="truncate">
                         {sourceLabel}
@@ -158,48 +158,34 @@ export function SyncRoutesList({
 
                     <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
 
-                    <span className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)] px-2.5 py-1 font-medium text-[var(--loom-text)]">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-[var(--loom-text-secondary)]">
                       <Library className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
                       <span className="truncate">{targetLabel}</span>
                     </span>
                   </div>
 
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                      <ActionButton
-                        size="sm"
-                        variant="secondary"
-                        className="min-h-[44px] sm:min-h-[32px]"
-                        onClick={() =>
-                          onCreateRoute({
-                            sourceDeviceId: group.sourceDeviceId,
-                            sourceAdapterId: group.adapterId,
-                            ...(group.singleWorkspaceId
-                              ? { sourceWorkspaceId: group.singleWorkspaceId }
-                              : {}),
-                            ...(group.defaultFlowTargetDeviceId
-                              ? { targetDeviceId: group.defaultFlowTargetDeviceId }
-                              : {}),
-                            defaultTargetKind: "adapter"
-                          })
-                        }
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>{t("sync.writeToAppBtn")}</span>
-                      </ActionButton>
-                      <ActionButton
-                        size="sm"
-                        variant="ghost"
-                        className="min-h-[44px] sm:min-h-[32px]"
-                        onClick={() =>
-                          onCreateRoute({
-                            sourceDeviceId: group.sourceDeviceId,
-                            sourceAdapterId: group.adapterId
-                          })
-                        }
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        <span>{t("sync.addAnotherTargetBtn")}</span>
-                      </ActionButton>
+                  <div className="flex shrink-0 items-center">
+                    <ActionButton
+                      size="sm"
+                      variant="secondary"
+                      className="min-h-[44px] sm:min-h-[32px]"
+                      onClick={() =>
+                        onCreateRoute({
+                          sourceDeviceId: group.sourceDeviceId,
+                          sourceAdapterId: group.adapterId,
+                          ...(group.singleWorkspaceId
+                            ? { sourceWorkspaceId: group.singleWorkspaceId }
+                            : {}),
+                          ...(group.defaultFlowTargetDeviceId
+                            ? { targetDeviceId: group.defaultFlowTargetDeviceId }
+                            : {}),
+                          defaultTargetKind: "adapter"
+                        })
+                      }
+                    >
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                      <span>{t("sync.writeToAppBtn")}</span>
+                    </ActionButton>
                   </div>
                 </div>
               );
@@ -210,7 +196,7 @@ export function SyncRoutesList({
                 key={group.key}
                 className="overflow-hidden rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)]"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-3 sm:px-5">
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--loom-text)]">
                     <DevicePlatformIcon platform={group.sourcePlatform} />
                     <span className="truncate">{group.sourceDeviceName}</span>
@@ -266,13 +252,13 @@ export function SyncRoutesList({
                     return (
                       <div
                         key={route.routeId}
-                        className={`flex flex-col gap-3 px-4 py-3.5 transition-opacity sm:flex-row sm:items-center sm:justify-between ${
+                        className={`flex flex-col gap-3.5 px-4 py-4 transition-opacity sm:flex-row sm:items-center sm:justify-between sm:px-5 ${
                           paused ? "opacity-70" : ""
                         }`}
                       >
-                        <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="min-w-0 flex-1 space-y-2">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className="inline-flex max-w-full items-center rounded-md bg-[var(--loom-surface-subtle)] px-2 py-1 font-medium text-[var(--loom-text)]">
+                            <span className="inline-flex max-w-full items-center rounded-md bg-[var(--loom-surface-subtle)] px-2.5 py-1 font-medium text-[var(--loom-text)]">
                               <span className="truncate">{scopeSummary}</span>
                             </span>
 
@@ -292,14 +278,14 @@ export function SyncRoutesList({
                               )}
                             </span>
 
-                            <span className="inline-flex max-w-full items-center rounded-md bg-[var(--loom-surface-subtle)] px-2 py-1 font-medium text-[var(--loom-text)]">
+                            <span className="inline-flex max-w-full items-center rounded-md bg-[var(--loom-surface-subtle)] px-2.5 py-1 font-medium text-[var(--loom-text)]">
                               <span className="truncate">
                                 {tgtDevice} · {tgtSummary}
                               </span>
                             </span>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2.5">
                             <span
                               className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium ${
                                 paused

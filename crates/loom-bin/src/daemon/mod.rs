@@ -351,11 +351,12 @@ impl AppState {
             }
 
             let catalog_push_payload = {
-                let rt = self.runtime.lock().expect("runtime mutex");
+                let mut rt = self.runtime.lock().expect("runtime mutex");
+                let local_device_name = rt.profile.device_name.clone();
                 let summary = policies::build_catalog_summary_for_device(
-                    &rt,
+                    &mut rt,
                     &local_device_id,
-                    &rt.profile.device_name,
+                    &local_device_name,
                     Some(&local_device_id),
                 );
                 let val = serde_json::to_value(&summary).unwrap_or(Value::Null);

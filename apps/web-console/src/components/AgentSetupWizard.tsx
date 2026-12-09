@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -68,6 +69,7 @@ export type AgentWizardInitial =
 
 export interface AgentSetupWizardProps {
   initial: AgentWizardInitial;
+  existingAdapters?: AdapterSummary[];
   sharedTemplates: SharedAdapterTemplate[];
   mcpCommandTemplate: string;
   onClose: () => void;
@@ -77,6 +79,15 @@ const SELECT_CLS =
   "h-11 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 text-[13px] text-[var(--loom-text)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9";
 const INPUT_MONO_CLS =
   "h-11 w-full rounded-lg border border-[var(--loom-border)] bg-[var(--loom-surface)] px-3 font-mono text-xs text-[var(--loom-text)] placeholder:text-[var(--loom-text-muted)] focus:border-[var(--loom-accent)] focus:outline-none sm:h-9";
+
+function normalizeDirPath(dir?: string | null): string {
+  if (!dir) {
+    return "";
+  }
+  const replaced = dir.trim().replace(/\\/g, "/");
+  const noTrail = replaced.length > 1 ? replaced.replace(/\/+$/, "") : replaced;
+  return /^[a-zA-Z]:/.test(noTrail) ? noTrail.toLowerCase() : noTrail;
+}
 
 function buildFlowRuleFromScope(
   adapterId: string,
@@ -97,6 +108,7 @@ function buildFlowRuleFromScope(
 
 export function AgentSetupWizard({
   initial,
+  existingAdapters = [],
   sharedTemplates,
   mcpCommandTemplate,
   onClose
@@ -204,9 +216,24 @@ export function AgentSetupWizard({
     setEditorDryRun(null);
   };
 
+  const findMatchingExistingAdapter = (app: DiscoveredLocalApp): AdapterSummary | undefined => {
+    const normAppDir = normalizeDirPath(app.dataDir);
+    return existingAdapters.find((adapter) => {
+      if (adapter.id === app.appId) {
+        return true;
+      }
+      const normAdapterDir = normalizeDirPath(adapter.dataDir);
+      return Boolean(normAppDir && normAdapterDir && normAppDir === normAdapterDir);
+    });
+  };
+
   const handlePreviewAndOpenScope = async (
     directoryPath: string,
-    options?: { preferredDisplayName?: string; targetKey?: string }
+    options?: {
+      preferredDisplayName?: string;
+      targetKey?: string;
+      existingAdapter?: AdapterSummary;
+    }
   ) => {
     const trimmed = directoryPath.trim();
     if (!trimmed) {
@@ -220,14 +247,34 @@ export function AgentSetupWizard({
     setLoadingPreviewTarget(targetKey);
     try {
       const preview = await previewScopeMutation.mutateAsync(trimmed);
-      setEditingScopeAdapterId(null);
+      const normInput = normalizeDirPath(trimmed);
+      const normPreview = normalizeDirPath(preview.dataDir);
+      const matched =
+        options?.existingAdapter ??
+        existingAdapters.find((adapter) => {
+          const normAdapter = normalizeDirPath(adapter.dataDir);
+          return (
+            Boolean(
+              normAdapter &&
+                ((normPreview && normAdapter === normPreview) ||
+                  (normInput && normAdapter === normInput))
+            ) || adapter.id === preview.suggestedAdapterId
+          );
+        });
+      setEditingScopeAdapterId(matched?.id ?? null);
       setScopePreview(preview);
       setScopeDisplayName(
-        options?.preferredDisplayName?.trim() ||
+        matched?.syncScope?.displayName?.trim() ||
+          matched?.displayName?.trim() ||
+          options?.preferredDisplayName?.trim() ||
           preview.suggestedDisplayName ||
           preview.suggestedAdapterId
       );
-      setWizardFlowRule(createAllFlowRule());
+      setWizardFlowRule(
+        matched
+          ? buildFlowRuleFromScope(preview.suggestedAdapterId, matched.syncScope)
+          : createAllFlowRule()
+      );
       setStep("choose_scope");
     } catch (err) {
       pushToast({
@@ -738,10 +785,10 @@ export function AgentSetupWizard({
         className="loom-surface flex h-[100dvh] w-full flex-col overflow-hidden rounded-none shadow-xl sm:h-auto sm:max-h-[88vh] sm:max-w-2xl sm:rounded-xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="shrink-0 space-y-3 border-b border-[var(--loom-border)] px-4 py-4 sm:px-6">
+        <div className="shrink-0 space-y-3.5 border-b border-[var(--loom-border)] px-5 py-4 sm:px-6">
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
-              {step === "choose_scope" && !editingScopeAdapterId && (
+              {step === "choose_scope" && initial.kind === "add" && (
                 <button
                   type="button"
                   aria-label={t("sources.backToApps")}
@@ -786,16 +833,16 @@ export function AgentSetupWizard({
           )}
         </div>
 
-        <div className="loom-scrollbar flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="loom-scrollbar flex-1 overflow-y-auto px-5 py-5 sm:px-6 sm:py-6">
           {step === "pick_method" && activeMethodTab === "discover" && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               {clientRuntime.isMobileClient && (
-                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
+                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3.5 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
                   {t("sources.mobileWizardNotice")}
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <ActionButton
                   variant="primary"
                   disabled={discoverLocalAppsMutation.isPending}
@@ -813,17 +860,18 @@ export function AgentSetupWizard({
               </div>
 
               {discoveredApps === null ? null : discoveredApps.length === 0 ? (
-                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-3.5 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
+                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/50 px-4 py-4 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
                   {t("sources.noLocalAppsFound")}
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="space-y-3.5">
                   <div className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sources.foundLocalAppsCount", { count: discoveredApps.length })}
                   </div>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                     {discoveredApps.map((app) => {
                       const cardKey = `app:${app.appId}:${app.dataDir}`;
+                      const matchedAdapter = findMatchingExistingAdapter(app);
                       const isLoading =
                         previewScopeMutation.isPending && loadingPreviewTarget === cardKey;
                       return (
@@ -834,29 +882,42 @@ export function AgentSetupWizard({
                           onClick={() =>
                             void handlePreviewAndOpenScope(app.dataDir, {
                               preferredDisplayName: app.displayName,
-                              targetKey: cardKey
+                              targetKey: cardKey,
+                              existingAdapter: matchedAdapter
                             })
                           }
-                          className="group flex min-h-[44px] cursor-pointer flex-col justify-between gap-2.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-3.5 text-left transition-all hover:border-[var(--loom-accent)] hover:bg-[var(--loom-surface-hover)] disabled:cursor-wait disabled:opacity-70"
+                          className="group flex min-h-[44px] cursor-pointer flex-col justify-between gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] p-4 text-left transition-all hover:border-[var(--loom-accent)] hover:bg-[var(--loom-surface-hover)] disabled:cursor-wait disabled:opacity-70"
                         >
-                          <div className="space-y-1.5">
-                            <div className="flex items-start justify-between gap-2">
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2.5">
                               <div className="flex min-w-0 items-center gap-2.5">
                                 <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]">
                                   <Cpu className="h-4 w-4" />
                                 </span>
                                 <div className="min-w-0">
-                                  <div className="truncate text-[13.5px] font-semibold text-[var(--loom-text)]">
-                                    {app.displayName}
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate text-[13.5px] font-semibold text-[var(--loom-text)]">
+                                      {matchedAdapter?.displayName || app.displayName}
+                                    </span>
+                                    {matchedAdapter && (
+                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--loom-success-soft)] px-2 py-0.5 text-xs font-medium text-[var(--loom-success)]">
+                                        <Check className="h-3 w-3" />
+                                        <span>{t("sources.alreadyAddedBadge")}</span>
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="truncate font-mono text-xs text-[var(--loom-text-muted)]">
                                     {app.dataDir}
                                   </div>
                                 </div>
                               </div>
-                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] px-2 py-1 text-xs font-medium text-[var(--loom-text-secondary)] group-hover:bg-[var(--loom-accent-soft)] group-hover:text-[var(--loom-accent-text)]">
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[var(--loom-surface-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--loom-text-secondary)] group-hover:bg-[var(--loom-accent-soft)] group-hover:text-[var(--loom-accent-text)]">
                                 <span>
-                                  {isLoading ? t("sources.scanning") : t("sources.selectAppBtn")}
+                                  {isLoading
+                                    ? t("sources.scanning")
+                                    : matchedAdapter
+                                      ? t("sources.manageScope")
+                                      : t("sources.selectAppBtn")}
                                 </span>
                                 <ChevronRight className="h-3.5 w-3.5" />
                               </span>
@@ -880,7 +941,7 @@ export function AgentSetupWizard({
                             </div>
                           </div>
                           {app.sampleWorkspaces.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
+                            <div className="flex flex-wrap gap-1.5">
                               {app.sampleWorkspaces.map((wsName) => (
                                 <span
                                   key={wsName}
@@ -901,7 +962,7 @@ export function AgentSetupWizard({
           )}
 
           {step === "pick_method" && activeMethodTab === "reuse" && (
-            <div className="space-y-2.5">
+            <div className="space-y-3.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
                 <span>{t("sync.wizardTabReuse", { count: sharedTemplates.length })}</span>
                 <InfoTooltip text={t("sources.sharedTip")} />
@@ -910,7 +971,7 @@ export function AgentSetupWizard({
                 {sharedTemplates.map((tpl) => (
                   <div
                     key={`${tpl.fromPeerId}-${tpl.id}`}
-                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+                    className="flex flex-wrap items-center justify-between gap-3.5 px-4 py-4 sm:px-5"
                   >
                     <div className="min-w-0">
                       <div className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
@@ -938,7 +999,7 @@ export function AgentSetupWizard({
           )}
 
           {step === "pick_method" && activeMethodTab === "ai" && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div className="flex flex-wrap items-center gap-2">
                 <CopyActionButton
                   variant="primary"
@@ -988,7 +1049,7 @@ export function AgentSetupWizard({
           )}
 
           {step === "pick_method" && activeMethodTab === "manual" && (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div className="space-y-2.5">
                 <div className="text-xs font-medium text-[var(--loom-text-muted)]">
                   {t("sources.orPickFolder")}
@@ -1066,8 +1127,8 @@ export function AgentSetupWizard({
           )}
 
           {step === "choose_scope" && scopePreview && (
-            <div className="space-y-5">
-              <div className="flex flex-col gap-3 border-b border-[var(--loom-border)] pb-4 sm:flex-row sm:items-end sm:justify-between">
+            <div className="space-y-6">
+              <div className="flex flex-col gap-4 border-b border-[var(--loom-border)] pb-5 sm:flex-row sm:items-end sm:justify-between">
                 <label className="min-w-0 flex-1 space-y-1">
                   <span className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sources.appDisplayName")}
@@ -1155,7 +1216,7 @@ export function AgentSetupWizard({
         </div>
 
         {step === "choose_scope" && scopePreview && (
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--loom-border)] bg-[var(--loom-surface)] px-4 py-3.5 sm:px-6">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2.5 border-t border-[var(--loom-border)] bg-[var(--loom-surface)] px-5 py-4 sm:px-6">
             {!editingScopeAdapterId && (
               <ActionButton
                 variant="secondary"

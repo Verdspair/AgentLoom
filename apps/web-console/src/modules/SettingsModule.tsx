@@ -246,24 +246,26 @@ export function SettingsModule() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2 sm:px-5 lg:px-6">
-        <div className="flex flex-wrap items-center gap-4">
-          <h1 className="text-[18px] font-semibold tracking-tight">{t("settings.title")}</h1>
-          <SegmentedControl<SettingsTab>
-            size="sm"
-            value={activeTab}
-            onChange={openSettingsTab}
-            options={[
-              { value: "general", label: t("settings.tabGeneral") },
-              { value: "storage", label: t("settings.tabStorage") }
-            ]}
-          />
+      <div className="shrink-0 border-b border-[var(--loom-border)]">
+        <div className="mx-auto flex min-h-14 w-full max-w-3xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-5 lg:px-6">
+          <div className="flex flex-wrap items-center gap-4">
+            <h1 className="text-[18px] font-semibold tracking-tight">{t("settings.title")}</h1>
+            <SegmentedControl<SettingsTab>
+              size="sm"
+              value={activeTab}
+              onChange={openSettingsTab}
+              options={[
+                { value: "general", label: t("settings.tabGeneral") },
+                { value: "storage", label: t("settings.tabStorage") }
+              ]}
+            />
+          </div>
         </div>
       </div>
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {activeTab === "general" && (
-          <div className="mx-auto w-full max-w-2xl space-y-6 px-4 py-6 sm:px-5 lg:px-6">
+          <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-5 lg:px-6">
             <section className="space-y-2.5">
               <h2 className="text-xs font-medium text-[var(--loom-text-muted)]">
                 {t("settings.sectionAppearance")}
@@ -480,7 +482,7 @@ export function SettingsModule() {
         )}
 
         {activeTab === "storage" && (
-          <div className="mx-auto w-full max-w-3xl space-y-7 px-4 py-6 sm:px-5 lg:px-6">
+          <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-5 lg:px-6">
             <section className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--loom-text-muted)]">

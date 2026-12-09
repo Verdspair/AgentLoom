@@ -118,6 +118,50 @@ function isStandaloneSession(session: SessionRecord): boolean {
   return isStandaloneWorkspace(session.workspaceId, session.workspaceName);
 }
 
+const LEGACY_UUID_PREFIX_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s*:\s*/i;
+
+function normalizeComparableText(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function formatDisplayTitle(rawTitle: string): string {
+  const stripped = rawTitle.replace(LEGACY_UUID_PREFIX_RE, "").trim();
+  return stripped || rawTitle.trim();
+}
+
+function hasVisibleBranch(session: SessionRecord, standalone: boolean): boolean {
+  const branch = session.branch.trim();
+  if (standalone || branch.length === 0) {
+    return false;
+  }
+  return branch !== "main" || session.status === "forked";
+}
+
+function buildHandoffPreview(markdown: string, displayTitle: string): string {
+  const normalizedTitle = normalizeComparableText(displayTitle);
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  while (lines.length > 0 && lines[0].trim().length === 0) {
+    lines.shift();
+  }
+  if (lines.length > 1) {
+    const firstHeading = lines[0].replace(/^#+\s*/, "");
+    if (normalizeComparableText(firstHeading) === normalizedTitle) {
+      lines.shift();
+      while (lines.length > 0 && lines[0].trim().length === 0) {
+        lines.shift();
+      }
+    }
+  }
+  const cleaned = lines.join("\n").trim();
+  const content = cleaned || markdown.trim();
+  const maxChars = 1200;
+  if (content.length <= maxChars) {
+    return content;
+  }
+  return `${content.slice(0, maxChars).trimEnd()}…`;
+}
+
 function parseSessionTimestamp(iso: string): number {
   const parsed = Date.parse(iso);
   return Number.isNaN(parsed) ? 0 : parsed;
@@ -748,7 +792,9 @@ export function SessionsModule() {
     return displayedSessions[0] ?? visibleSessions[0] ?? null;
   }, [allSessions, displayedSessions, hasActiveFilter, selectedId, visibleSessions]);
 
-  const { data: handoffData } = useSessionHandoffQuery(selectedSession?.id ?? null);
+  const { data: handoffData, isLoading: handoffLoading } = useSessionHandoffQuery(
+    selectedSession?.id ?? null
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1185,22 +1231,65 @@ export function SessionsModule() {
     const status = sessionStatusMeta(session.status, locale);
     const standalone = isStandaloneSession(session);
     const scopeLabel = standalone ? t("sessions.standaloneLabel") : session.workspaceName.trim();
-    const showBranch = !standalone && session.branch.trim().length > 0;
+    const displayTitle = formatDisplayTitle(session.title);
+    const branchLabel = session.branch.trim();
+    const showBranch = hasVisibleBranch(session, standalone);
     const isLocalDevice = Boolean(localDeviceId && session.deviceId === localDeviceId);
     const refinerEnabled = Boolean(settings?.refiner.enabled);
-    const showAlignAction =
-      !standalone && ((session.multiDeviceCount ?? 0) > 1 || peerCount > 0);
-    const showMoreMenu = !refinerEnabled || Boolean(session.latestSnapshotId);
+    const showAlignAction = !standalone && (session.multiDeviceCount ?? 0) > 1;
+    const showMoreMenu =
+      Boolean(handoffData?.mcpResourceUri) || !refinerEnabled || Boolean(session.latestSnapshotId);
     const fullRecordContent = handoffData
       ? handoffFormat === "markdown"
         ? handoffData.markdown
         : JSON.stringify(handoffData.jsonPayload, null, 2)
       : session.summary;
 
+    const normalizedTitle = normalizeComparableText(displayTitle);
+    const normalizedRawTitle = normalizeComparableText(session.title);
+    const cleanedSummary = formatDisplayTitle(session.summary ?? "");
+    const normalizedSummary = normalizeComparableText(cleanedSummary);
+    const summaryDistinct =
+      normalizedSummary.length > 0 &&
+      normalizedSummary !== normalizedTitle &&
+      normalizedSummary !== normalizedRawTitle;
+    const seenHighlights = new Set<string>();
+    const distinctHighlights = (handoffData?.jsonPayload?.highlights ?? []).filter((item) => {
+      const normalizedItem = normalizeComparableText(item);
+      if (
+        normalizedItem.length === 0 ||
+        normalizedItem === normalizedTitle ||
+        normalizedItem === normalizedRawTitle ||
+        normalizedItem === normalizedSummary ||
+        seenHighlights.has(normalizedItem)
+      ) {
+        return false;
+      }
+      seenHighlights.add(normalizedItem);
+      return true;
+    });
+    const seenTasks = new Set<string>();
+    const openTasks = (handoffData?.jsonPayload?.openTasks ?? []).filter((item) => {
+      const normalizedItem = normalizeComparableText(item);
+      if (normalizedItem.length === 0 || seenTasks.has(normalizedItem)) {
+        return false;
+      }
+      seenTasks.add(normalizedItem);
+      return true;
+    });
+    const showSummarySection =
+      summaryDistinct || Boolean(!session.canResumeLocally && session.resumeBlockedReason);
+    const hasStructuredSummary =
+      showSummarySection || distinctHighlights.length > 0 || openTasks.length > 0;
+    const handoffPreview =
+      !hasStructuredSummary && handoffData?.markdown?.trim()
+        ? buildHandoffPreview(handoffData.markdown, displayTitle)
+        : "";
+
     return (
       <div className="space-y-6">
         <div>
-          <div className="mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
+          <div className="mb-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs font-medium text-[var(--loom-text-muted)]">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="inline-flex items-center gap-1">
                 <Cpu className="h-3.5 w-3.5 shrink-0" />
@@ -1218,15 +1307,15 @@ export function SessionsModule() {
             </div>
             {renderDeliveryStatusCapsule(session)}
           </div>
-          <h2 className="text-[19px] font-semibold tracking-tight text-[var(--loom-text)]">
-            {session.title}
+          <h2 className="break-words [overflow-wrap:anywhere] text-[18px] leading-snug font-semibold tracking-tight text-[var(--loom-text)]">
+            {displayTitle}
           </h2>
-          <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-[var(--loom-text-secondary)]">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-[var(--loom-text-secondary)]">
             <StatusDot tone={status.tone} label={status.label} />
             {showBranch && (
               <>
                 <span className="text-[var(--loom-border-strong)]">·</span>
-                <span className="font-mono text-xs">{session.branch}</span>
+                <span className="font-mono text-xs">{branchLabel}</span>
               </>
             )}
             <span className="text-[var(--loom-border-strong)]">·</span>
@@ -1247,32 +1336,16 @@ export function SessionsModule() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1">
-            <ActionButton
-              variant="primary"
-              disabled={!handoffData && !session.summary}
-              onClick={() => void handleQuickCopyHandoff()}
-              className="min-h-[44px] sm:min-h-9"
-            >
-              {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
-            </ActionButton>
-            <ActionButton
-              variant="ghost"
-              disabled={!handoffData?.mcpResourceUri}
-              title={t("sessions.copyResourceUri")}
-              aria-label={t("sessions.copyResourceUri")}
-              onClick={() => void handleCopyResourceUri()}
-              className="min-h-[44px] px-2.5 sm:min-h-9"
-            >
-              {copiedUri ? (
-                <Check className="h-3.5 w-3.5 text-[var(--loom-success)]" />
-              ) : (
-                <Link2 className="h-3.5 w-3.5" />
-              )}
-            </ActionButton>
-          </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <ActionButton
+            variant="primary"
+            disabled={!handoffData && !session.summary}
+            onClick={() => void handleQuickCopyHandoff()}
+            className="min-h-[44px] sm:min-h-9"
+          >
+            {copiedQuick ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copiedQuick ? t("common.copied") : t("sessions.copyHandoff")}</span>
+          </ActionButton>
 
           <ActionButton
             variant="secondary"
@@ -1295,7 +1368,11 @@ export function SessionsModule() {
           )}
 
           {refinerEnabled && (
-            <ActionButton variant="ghost" onClick={openRefineModal}>
+            <ActionButton
+              variant="ghost"
+              onClick={openRefineModal}
+              className="min-h-[44px] sm:min-h-9"
+            >
               <Sparkles className="h-3.5 w-3.5" />
               <span>{t("sessions.refine")}</span>
             </ActionButton>
@@ -1305,7 +1382,7 @@ export function SessionsModule() {
             <ActionButton
               variant="ghost"
               onClick={() => openConflictsModal(session.forkConflictId)}
-              className="border-[var(--loom-warn)]/30 bg-[var(--loom-warn-soft)] text-[var(--loom-warn)] hover:bg-[var(--loom-warn-soft)] hover:text-[var(--loom-warn)]"
+              className="min-h-[44px] border-[var(--loom-warn)]/30 bg-[var(--loom-warn-soft)] text-[var(--loom-warn)] hover:bg-[var(--loom-warn-soft)] hover:text-[var(--loom-warn)] sm:min-h-9"
             >
               <GitFork className="h-3.5 w-3.5" />
               <span>{t("sessions.resolveFork")}</span>
@@ -1319,12 +1396,29 @@ export function SessionsModule() {
                 aria-label={t("sessions.moreActions")}
                 title={t("sessions.moreActions")}
                 onClick={() => setMoreMenuOpen((prev) => !prev)}
-                className="px-2.5"
+                className="min-h-[44px] px-2.5 sm:min-h-9"
               >
                 <MoreHorizontal className="h-4 w-4" />
               </ActionButton>
               {moreMenuOpen && (
-                <div className="loom-surface absolute top-10 right-0 z-20 w-44 rounded-lg py-1 shadow-lg sm:right-auto sm:left-0">
+                <div className="loom-surface absolute top-full right-0 z-20 mt-1.5 w-48 rounded-lg py-1 shadow-lg sm:right-auto sm:left-0">
+                  {handoffData?.mcpResourceUri && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void handleCopyResourceUri();
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
+                    >
+                      {copiedUri ? (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--loom-success)]" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
+                      )}
+                      <span>{copiedUri ? t("common.copied") : t("sessions.copyResourceUri")}</span>
+                    </button>
+                  )}
                   {!refinerEnabled && (
                     <button
                       type="button"
@@ -1334,7 +1428,7 @@ export function SessionsModule() {
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
-                      <Sparkles className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
                       <span>{t("sessions.refine")}</span>
                     </button>
                   )}
@@ -1347,7 +1441,7 @@ export function SessionsModule() {
                       }}
                       className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-[13px] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                     >
-                      <RotateCcw className="h-3.5 w-3.5 text-[var(--loom-text-muted)]" />
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0 text-[var(--loom-text-muted)]" />
                       <span>{t("sessions.restoreSnapshot")}</span>
                     </button>
                   )}
@@ -1357,7 +1451,7 @@ export function SessionsModule() {
           )}
         </div>
 
-        <div className="space-y-5 border-t border-[var(--loom-border)] pt-5">
+        <div className="space-y-6 border-t border-[var(--loom-border)] pt-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <SegmentedControl
               size="sm"
@@ -1371,50 +1465,96 @@ export function SessionsModule() {
           </div>
 
           {detailTab === "summary" ? (
-            <div className="space-y-5">
-              <div>
-                <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
-                  {t("sessions.summary")}
-                </h3>
-                <p className="mt-2 text-[14px] leading-relaxed text-[var(--loom-text)]">
-                  {session.summary}
-                </p>
-                {!session.canResumeLocally && session.resumeBlockedReason && (
-                  <p className="mt-2.5 text-[13px] text-[var(--loom-warn)]">
-                    {session.resumeBlockedReason}
-                  </p>
-                )}
-              </div>
+            <div className="space-y-6">
+              {showSummarySection && (
+                <div>
+                  {summaryDistinct && (
+                    <>
+                      <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                        {t("sessions.summary")}
+                      </h3>
+                      <p className="mt-2 break-words text-[14px] leading-relaxed text-[var(--loom-text)]">
+                        {cleanedSummary}
+                      </p>
+                    </>
+                  )}
+                  {!session.canResumeLocally && session.resumeBlockedReason && (
+                    <p
+                      className={`${summaryDistinct ? "mt-2.5" : ""} text-[13px] text-[var(--loom-warn)]`}
+                    >
+                      {session.resumeBlockedReason}
+                    </p>
+                  )}
+                </div>
+              )}
 
-              {handoffData && (handoffData.jsonPayload?.highlights ?? []).length > 0 && (
+              {distinctHighlights.length > 0 && (
                 <div>
                   <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sessions.highlights")}
                   </h3>
-                  <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                    {(handoffData.jsonPayload?.highlights ?? []).map((item) => (
+                  <ul className="mt-2.5 space-y-2.5 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                    {distinctHighlights.map((item) => (
                       <li key={item} className="flex items-start gap-2.5">
                         <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--loom-border-strong)]" />
-                        <span>{item}</span>
+                        <span className="break-words">{item}</span>
                       </li>
                     ))}
                   </ul>
                 </div>
               )}
 
-              {handoffData && (handoffData.jsonPayload?.openTasks ?? []).length > 0 && (
+              {openTasks.length > 0 && (
                 <div>
                   <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
                     {t("sessions.openTasks")}
                   </h3>
-                  <ul className="mt-2 space-y-2 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
-                    {(handoffData.jsonPayload?.openTasks ?? []).map((task) => (
+                  <ul className="mt-2.5 space-y-2.5 text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                    {openTasks.map((task) => (
                       <li key={task} className="flex items-start gap-2.5">
                         <span className="mt-1.5 h-3.5 w-3.5 shrink-0 rounded border border-[var(--loom-border-strong)]" />
-                        <span>{task}</span>
+                        <span className="break-words">{task}</span>
                       </li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {!hasStructuredSummary && handoffPreview && (
+                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-medium text-[var(--loom-text-muted)]">
+                      {t("sessions.handoffPreview")}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab("full")}
+                      className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[var(--loom-accent-text)] transition-colors hover:underline"
+                    >
+                      <span>{t("sessions.viewFullRecord")}</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="loom-scrollbar mt-3 max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[var(--loom-text-secondary)]">
+                    {handoffPreview}
+                  </div>
+                </div>
+              )}
+
+              {!hasStructuredSummary && !handoffPreview && (
+                <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/40 px-4 py-4 text-xs text-[var(--loom-text-muted)]">
+                  {handoffLoading ? (
+                    <span>{locale === "en" ? "Loading..." : "加载中..."}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDetailTab("full")}
+                      className="inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--loom-accent-text)] transition-colors hover:underline"
+                    >
+                      <span>{t("sessions.viewFullRecord")}</span>
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1459,14 +1599,14 @@ export function SessionsModule() {
     const status = sessionStatusMeta(session.status, locale);
     const standalone = isStandaloneSession(session);
     const scopeLabel = standalone ? t("sessions.standaloneLabel") : session.workspaceName.trim();
+    const displayTitle = formatDisplayTitle(session.title);
+    const branchLabel = session.branch.trim();
     const isLocal = Boolean(localDeviceId && session.deviceId === localDeviceId);
-    const showBranch = !standalone && session.branch.trim().length > 0;
+    const showBranch = hasVisibleBranch(session, standalone);
     const paddingClass =
-      mode === "app"
-        ? "py-2.5 pr-4 pl-3.5 sm:pr-5 sm:pl-4"
-        : mode === "workspace"
-          ? "py-2.5 pr-4 pl-3.5 sm:pr-5 sm:pl-4"
-          : "px-4 py-3 sm:px-5";
+      mode === "time"
+        ? "px-4 py-3 sm:px-5"
+        : "px-3.5 py-3 sm:px-4";
 
     return (
       <button
@@ -1486,7 +1626,7 @@ export function SessionsModule() {
             setMobileDetailOpen(true);
           }
         }}
-        className={`flex min-h-[48px] w-full cursor-pointer flex-col justify-center border-b border-l-2 border-b-[var(--loom-border)] text-left transition-colors ${paddingClass} ${
+        className={`flex min-h-[52px] w-full cursor-pointer flex-col justify-center border-b border-l-2 border-b-[var(--loom-border)] text-left transition-colors ${paddingClass} ${
           active
             ? "border-l-[var(--loom-accent)] bg-[var(--loom-selection)]"
             : "border-l-transparent hover:bg-[var(--loom-surface-subtle)]/70"
@@ -1496,7 +1636,7 @@ export function SessionsModule() {
           <div className="flex min-w-0 items-center gap-2">
             <StatusDot tone={status.tone} />
             <span className="truncate text-[13.5px] font-medium text-[var(--loom-text)]">
-              {session.title}
+              {displayTitle}
             </span>
           </div>
           <span className="shrink-0 text-xs text-[var(--loom-text-muted)]">
@@ -1505,7 +1645,7 @@ export function SessionsModule() {
         </div>
 
         {mode === "app" ? (
-          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+          <div className="mt-1.5 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
             <span className="truncate">{session.deviceName}</span>
             {isLocal && (
               <span className="shrink-0 rounded bg-[var(--loom-surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--loom-text-secondary)]">
@@ -1517,12 +1657,12 @@ export function SessionsModule() {
             {showBranch && (
               <>
                 <span className="shrink-0">·</span>
-                <span className="truncate font-mono text-xs">{session.branch}</span>
+                <span className="truncate font-mono text-xs">{branchLabel}</span>
               </>
             )}
           </div>
         ) : mode === "workspace" ? (
-          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+          <div className="mt-1.5 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
             <span className="truncate">
               {session.agentLabel} · {session.deviceName}
             </span>
@@ -1533,9 +1673,15 @@ export function SessionsModule() {
             )}
             <span className="shrink-0">·</span>
             <span className="shrink-0">{t("sessions.turns", { count: session.turnCount })}</span>
+            {showBranch && (
+              <>
+                <span className="shrink-0">·</span>
+                <span className="truncate font-mono text-xs">{branchLabel}</span>
+              </>
+            )}
           </div>
         ) : (
-          <div className="mt-1 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
+          <div className="mt-1.5 flex w-full items-center gap-1.5 pl-4 text-xs text-[var(--loom-text-muted)]">
             <span className="truncate">
               {session.agentLabel} · {scopeLabel} · {session.deviceName}
             </span>
@@ -1577,7 +1723,7 @@ export function SessionsModule() {
               {selectedSession.agentLabel} › {selectedScopeLabel}
             </span>
           </div>
-          <div className="loom-scrollbar flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+          <div className="loom-scrollbar flex-1 overflow-y-auto px-5 py-6 sm:px-7">
             <div className="mx-auto max-w-3xl">{renderSessionDetail(selectedSession)}</div>
           </div>
         </div>
@@ -2168,7 +2314,7 @@ export function SessionsModule() {
 
                 <div className="loom-scrollbar hidden min-w-0 flex-1 overflow-y-auto lg:block">
                   {selectedSession ? (
-                    <div className="max-w-3xl px-8 py-7">
+                    <div className="max-w-3xl px-5 py-6 sm:px-7">
                       {renderSessionDetail(selectedSession)}
                     </div>
                   ) : (

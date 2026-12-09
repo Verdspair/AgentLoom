@@ -83,6 +83,27 @@ export function isMobilePlatform(platform: string | undefined): boolean {
   return normalized === "android" || normalized === "android-apk" || normalized === "ios";
 }
 
+export function canDeviceCrossApp(cat?: DeviceAppCatalog | null): boolean {
+  return (cat?.apps.length ?? 0) >= 2;
+}
+
+export function isOnlyStandaloneRouteSource(
+  source: SyncRoute["source"],
+  sourceApp: CatalogSummaryApp | null
+): boolean {
+  return (
+    source.scopeMode === "selected" &&
+    source.includeWorkspaces.length === 0 &&
+    (source.includeStandalone || source.includeSessions.length > 0) &&
+    (source.includeSessions.length === 0 ||
+      (sourceApp
+        ? source.includeSessions.every((sid) =>
+            sourceApp.standaloneSessions.some((ss) => ss.sessionRef === sid)
+          )
+        : false))
+  );
+}
+
 export function isZeroSelectionScope(scope?: AdapterSyncScope | null): boolean {
   if (!scope || scope.mode !== "selected") {
     return false;
@@ -271,7 +292,12 @@ export function formatRouteWriteStrategy(route: SyncRoute, t: TranslateFn): stri
     return t("routes.writeShortLibrary");
   }
   if (route.writeMode === "new_copy") {
-    return t("routes.writeShortNewCopy");
+    const isCrossApp =
+      route.target.targetKind === "adapter" &&
+      Boolean(route.source.adapterId) &&
+      Boolean(route.target.targetAdapterId) &&
+      route.source.adapterId !== route.target.targetAdapterId;
+    return isCrossApp ? t("routes.writeShortHandoff") : t("routes.writeShortNewCopy");
   }
   return route.overwriteStrategy === "ai_consolidate"
     ? t("routes.writeShortAi")
@@ -596,6 +622,9 @@ export function pickDefaultTargetApp(
     return "";
   }
   if (sameDevice) {
+    if (!canDeviceCrossApp(targetCat)) {
+      return "";
+    }
     return apps.find((a) => a.adapterId !== sourceAdapter)?.adapterId ?? "";
   }
   return apps.find((a) => a.adapterId === sourceAdapter)?.adapterId ?? apps[0]?.adapterId ?? "";
@@ -675,7 +704,15 @@ export function buildInitialRouteDraft(
     };
   }
 
-  const srcDev = preset?.sourceDeviceId || defaultLocal?.deviceId || "";
+  const fallbackSrcCat =
+    defaultLocal && defaultLocal.apps.length > 0
+      ? defaultLocal
+      : (catalogs.find(
+          (c) =>
+            c.apps.length > 0 &&
+            (!preset?.targetDeviceId || c.deviceId !== preset.targetDeviceId)
+        ) ?? defaultLocal);
+  const srcDev = preset?.sourceDeviceId || fallbackSrcCat?.deviceId || "";
   const srcCat = catalogs.find((c) => c.deviceId === srcDev) ?? defaultLocal;
   const initSrcAdapter = preset?.sourceAdapterId || srcCat?.apps[0]?.adapterId || "";
   const srcKnown = Boolean(initSrcAdapter && srcCat?.apps.some((a) => a.adapterId === initSrcAdapter));
@@ -689,6 +726,10 @@ export function buildInitialRouteDraft(
   const initTargetKind: RouteTargetKind =
     !tgtMobile && preset?.defaultTargetKind === "adapter" ? "adapter" : "library";
   const sameDevice = Boolean(srcDev) && srcDev === tgtDev;
+  const initTargetAdapter =
+    sameDevice && !canDeviceCrossApp(tgtCat)
+      ? ""
+      : pickDefaultTargetApp(tgtCat, sameDevice, initSrcAdapter);
 
   return {
     sourceDeviceId: srcDev,
@@ -710,7 +751,7 @@ export function buildInitialRouteDraft(
       : createAllFlowRule(),
     targetDeviceId: tgtDev,
     targetKind: initTargetKind,
-    targetAdapterId: pickDefaultTargetApp(tgtCat, sameDevice, initSrcAdapter),
+    targetAdapterId: initTargetAdapter,
     manualTargetAdapter: false,
     customTargetAdapterId: "",
     workspaceMode: preset?.sourceStandalone ? "standalone" : "auto_match",
@@ -799,16 +840,40 @@ export function applySourceDeviceChange(
   catalogs: DeviceAppCatalog[]
 ): RouteDraft {
   const nextCat = catalogs.find((c) => c.deviceId === nextDeviceId);
+  const nextSourceAdapter = nextCat?.apps[0]?.adapterId ?? "";
+  const sameDev = nextDeviceId === draft.targetDeviceId;
+  const tgtCat = catalogs.find((c) => c.deviceId === draft.targetDeviceId);
+  const nextTargetAdapter = sameDev
+    ? canDeviceCrossApp(tgtCat)
+      ? draft.targetAdapterId && draft.targetAdapterId !== nextSourceAdapter
+        ? draft.targetAdapterId
+        : pickDefaultTargetApp(tgtCat, true, nextSourceAdapter)
+      : ""
+    : draft.targetAdapterId || pickDefaultTargetApp(tgtCat, false, nextSourceAdapter);
+  const effTarget = draft.manualTargetAdapter
+    ? draft.customTargetAdapterId.trim()
+    : nextTargetAdapter;
+  const nextCross =
+    draft.targetKind === "adapter" &&
+    Boolean(nextSourceAdapter) &&
+    Boolean(effTarget) &&
+    nextSourceAdapter !== effTarget;
+  const nextWriteMode: DeliveryMode =
+    nextCross && draft.writeMode === "overwrite" && draft.overwriteStrategy !== "ai_consolidate"
+      ? "new_copy"
+      : draft.writeMode;
   return {
     ...draft,
     sourceDeviceId: nextDeviceId,
-    sourceAdapterId: nextCat?.apps[0]?.adapterId ?? "",
+    sourceAdapterId: nextSourceAdapter,
     manualSourceAdapter: false,
     customSourceAdapterId: "",
     scopeMode: "all",
     scopeRule: createAllFlowRule(),
+    targetAdapterId: nextTargetAdapter,
+    writeMode: nextWriteMode,
     direction:
-      nextDeviceId === draft.targetDeviceId && draft.direction === "bidirectional"
+      sameDev && draft.direction === "bidirectional"
         ? "one_way"
         : draft.direction,
     baselineDeviceId:
@@ -827,20 +892,141 @@ export function applyTargetDeviceChange(
   const nextKind: RouteTargetKind = mobile ? "library" : draft.targetKind;
   const sameDev = nextDeviceId === draft.sourceDeviceId;
   const disallowBidir = sameDev || mobile || nextKind === "library";
+  const nextTargetAdapter =
+    sameDev && !canDeviceCrossApp(nextCat)
+      ? ""
+      : pickDefaultTargetApp(nextCat, sameDev, effSourceAdapter);
+  const nextCross =
+    nextKind === "adapter" &&
+    Boolean(effSourceAdapter) &&
+    Boolean(nextTargetAdapter) &&
+    effSourceAdapter !== nextTargetAdapter;
+  const nextWriteMode: DeliveryMode = mobile
+    ? "library_only"
+    : nextCross && draft.writeMode === "overwrite" && draft.overwriteStrategy !== "ai_consolidate"
+      ? "new_copy"
+      : draft.writeMode;
   return {
     ...draft,
     targetDeviceId: nextDeviceId,
     targetKind: nextKind,
-    writeMode: mobile ? "library_only" : draft.writeMode,
+    writeMode: nextWriteMode,
     direction:
       disallowBidir && draft.direction === "bidirectional" ? "one_way" : draft.direction,
-    targetAdapterId: pickDefaultTargetApp(nextCat, sameDev, effSourceAdapter),
+    targetAdapterId: nextTargetAdapter,
     manualTargetAdapter: false,
     customTargetAdapterId: "",
     baselineDeviceId:
       draft.baselineDeviceId !== draft.sourceDeviceId && draft.baselineDeviceId !== nextDeviceId
         ? draft.sourceDeviceId
         : draft.baselineDeviceId
+  };
+}
+
+function sanitizeCrossAppWriteMode(
+  targetKind: RouteTargetKind,
+  sourceAdapter: string,
+  targetAdapter: string,
+  writeMode: DeliveryMode,
+  overwriteStrategy: OverwriteStrategy
+): DeliveryMode {
+  const isCross =
+    targetKind === "adapter" &&
+    Boolean(sourceAdapter) &&
+    Boolean(targetAdapter) &&
+    sourceAdapter !== targetAdapter;
+  if (isCross && writeMode === "overwrite" && overwriteStrategy !== "ai_consolidate") {
+    return "new_copy";
+  }
+  return writeMode;
+}
+
+export function applySourceAdapterChange(
+  draft: RouteDraft,
+  nextSourceAdapter: string,
+  targetCatalog: DeviceAppCatalog | null
+): RouteDraft {
+  const sameDev = Boolean(draft.sourceDeviceId) && draft.sourceDeviceId === draft.targetDeviceId;
+  const nextTargetAdapter =
+    sameDev && !draft.manualTargetAdapter && draft.targetAdapterId === nextSourceAdapter
+      ? pickDefaultTargetApp(targetCatalog ?? undefined, true, nextSourceAdapter)
+      : draft.targetAdapterId;
+  const effTarget = draft.manualTargetAdapter
+    ? draft.customTargetAdapterId.trim()
+    : nextTargetAdapter;
+  return {
+    ...draft,
+    sourceAdapterId: nextSourceAdapter,
+    manualSourceAdapter: false,
+    customSourceAdapterId: "",
+    scopeMode: "all",
+    scopeRule: createAllFlowRule(),
+    targetAdapterId: nextTargetAdapter,
+    writeMode: sanitizeCrossAppWriteMode(
+      draft.targetKind,
+      nextSourceAdapter,
+      effTarget,
+      draft.writeMode,
+      draft.overwriteStrategy
+    )
+  };
+}
+
+export function applyTargetAdapterChange(
+  draft: RouteDraft,
+  nextTargetAdapter: string,
+  effSourceAdapter: string
+): RouteDraft {
+  return {
+    ...draft,
+    targetAdapterId: nextTargetAdapter,
+    manualTargetAdapter: false,
+    customTargetAdapterId: "",
+    writeMode: sanitizeCrossAppWriteMode(
+      "adapter",
+      effSourceAdapter,
+      nextTargetAdapter,
+      draft.writeMode,
+      draft.overwriteStrategy
+    )
+  };
+}
+
+export function applyTargetKindChange(
+  draft: RouteDraft,
+  nextKind: RouteTargetKind,
+  effSourceAdapter: string,
+  targetCatalog: DeviceAppCatalog | null
+): RouteDraft {
+  const sameDev = Boolean(draft.sourceDeviceId) && draft.sourceDeviceId === draft.targetDeviceId;
+  const nextTargetAdapter =
+    nextKind === "adapter" && !draft.manualTargetAdapter && !draft.targetAdapterId
+      ? sameDev && !canDeviceCrossApp(targetCatalog)
+        ? ""
+        : pickDefaultTargetApp(targetCatalog ?? undefined, sameDev, effSourceAdapter)
+      : draft.targetAdapterId;
+  const effTarget = draft.manualTargetAdapter
+    ? draft.customTargetAdapterId.trim()
+    : nextTargetAdapter;
+  const baseWriteMode: DeliveryMode =
+    nextKind === "library"
+      ? "library_only"
+      : draft.writeMode === "library_only"
+        ? "new_copy"
+        : draft.writeMode;
+  return {
+    ...draft,
+    targetKind: nextKind,
+    targetAdapterId: nextTargetAdapter,
+    writeMode: sanitizeCrossAppWriteMode(
+      nextKind,
+      effSourceAdapter,
+      effTarget,
+      baseWriteMode,
+      draft.overwriteStrategy
+    ),
+    direction:
+      nextKind === "library" && draft.direction === "bidirectional" ? "one_way" : draft.direction
   };
 }
 
@@ -876,12 +1062,25 @@ export function buildRouteUpsertPayload(
   canBidirectional: boolean,
   editingRoute: SyncRoute | null
 ): SyncRouteUpsert {
-  const effectiveWriteMode: DeliveryMode =
+  const isCrossApp =
+    draftTarget.targetKind === "adapter" &&
+    Boolean(draftSource.adapterId) &&
+    Boolean(draftTarget.targetAdapterId) &&
+    draftSource.adapterId !== draftTarget.targetAdapterId;
+  const rawWriteMode: DeliveryMode =
     draft.targetKind === "library"
       ? "library_only"
       : draft.writeMode === "library_only"
         ? "new_copy"
         : draft.writeMode;
+  const effectiveWriteMode: DeliveryMode =
+    isCrossApp && rawWriteMode === "overwrite" && draft.overwriteStrategy !== "ai_consolidate"
+      ? "new_copy"
+      : rawWriteMode;
+  const effectiveOverwriteStrategy: OverwriteStrategy =
+    isCrossApp && effectiveWriteMode === "overwrite"
+      ? "ai_consolidate"
+      : draft.overwriteStrategy;
   return {
     name: editingRoute?.name ?? null,
     source: draftSource,
@@ -889,9 +1088,9 @@ export function buildRouteUpsertPayload(
     direction:
       !canBidirectional && draft.direction === "bidirectional" ? "one_way" : draft.direction,
     writeMode: effectiveWriteMode,
-    overwriteStrategy: draft.overwriteStrategy,
+    overwriteStrategy: effectiveOverwriteStrategy,
     baselineDeviceId:
-      effectiveWriteMode === "overwrite" && draft.overwriteStrategy === "baseline_device"
+      effectiveWriteMode === "overwrite" && effectiveOverwriteStrategy === "baseline_device"
         ? draft.baselineDeviceId || draft.sourceDeviceId
         : null,
     aiConsolidateMode: draft.aiConsolidateMode,

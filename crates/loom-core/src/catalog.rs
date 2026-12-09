@@ -747,14 +747,14 @@ impl CatalogIndex {
 fn extract_record_summary(rec: &Value) -> String {
     let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("Record");
     match kind {
-        "SessionDigest" => {
-            let goal = rec
-                .pointer("/goal/text")
-                .and_then(Value::as_str)
-                .unwrap_or("session digest");
-            let session = rec.get("sessionRef").and_then(Value::as_str).unwrap_or("");
-            format!("{session}: {goal}")
-        }
+        "SessionDigest" => rec
+            .pointer("/goal/text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|goal| !goal.is_empty())
+            .or_else(|| rec.get("sessionRef").and_then(Value::as_str).map(str::trim))
+            .unwrap_or_default()
+            .to_string(),
         "TaskGraph" => {
             let graph = rec.get("graphRef").and_then(Value::as_str).unwrap_or("");
             let count = rec
@@ -828,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn session_digest_summary_uses_trimmed_goal_without_session_prefix() {
+        let mut digest = json!({
+            "kind": "SessionDigest",
+            "sessionRef": "41ed8411-6089-4d80-9a3b-327ae24bd374",
+            "goal": {"text": "  Verify catalog titles\n"}
+        });
+        assert_eq!(extract_record_summary(&digest), "Verify catalog titles");
+
+        digest["goal"]["text"] = json!("   ");
+        assert_eq!(
+            extract_record_summary(&digest),
+            "41ed8411-6089-4d80-9a3b-327ae24bd374"
+        );
+    }
+
+    #[test]
     fn publishes_searches_reports_cleans_and_rebuilds_consistently() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("catalog.sqlite");
@@ -844,6 +860,7 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].workspace_id, "demo-app");
+        assert_eq!(hits[0].summary, "Refactor websocket reconnect queue");
 
         let report = catalog
             .build_daily_report("2026-12-02", Some("demo-app"))

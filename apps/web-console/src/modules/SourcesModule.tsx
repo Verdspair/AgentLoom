@@ -334,32 +334,34 @@ export function SourcesModule() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2.5 sm:px-5 lg:px-6">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--loom-text)]">
-            {t("sources.title")}
-          </h1>
+      <div className="shrink-0 border-b border-[var(--loom-border)]">
+        <div className="mx-auto flex min-h-14 w-full max-w-4xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:px-8">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-[18px] font-semibold tracking-tight text-[var(--loom-text)]">
+              {t("sources.title")}
+            </h1>
 
-          {routeFilterDeviceId && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--loom-accent)]/35 bg-[var(--loom-accent-soft)] px-3 py-1 text-xs font-medium text-[var(--loom-accent-text)]">
-              <span>{t("routes.filteredByDevice", { device: filterDeviceName })}</span>
-              <button
-                type="button"
-                aria-label={t("common.close")}
-                onClick={() => setRouteFilterDeviceId(null)}
-                className="cursor-pointer rounded-full p-0.5 hover:bg-[var(--loom-surface)]/50"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          )}
+            {routeFilterDeviceId && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--loom-accent)]/35 bg-[var(--loom-accent-soft)] px-3 py-1 text-xs font-medium text-[var(--loom-accent-text)]">
+                <span>{t("routes.filteredByDevice", { device: filterDeviceName })}</span>
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  onClick={() => setRouteFilterDeviceId(null)}
+                  className="cursor-pointer rounded-full p-0.5 hover:bg-[var(--loom-surface)]/50"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-5 sm:py-6 lg:px-6">
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+        <div className="mx-auto w-full max-w-4xl space-y-7 px-4 py-6 sm:px-6 sm:py-7 lg:px-8">
+          <section className="space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-0.5">
               <div className="flex items-center gap-2">
                 <h2 className="text-[13.5px] font-semibold text-[var(--loom-text)]">
                   {t("sync.localAppsTitle")}
@@ -378,16 +380,12 @@ export function SourcesModule() {
                 onClick={() => openWizard({ kind: "add" })}
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>
-                  {peerTemplates.length > 0
-                    ? t("sync.addLocalAppWithTemplates", { count: peerTemplates.length })
-                    : t("sync.addLocalAppBtn")}
-                </span>
+                <span>{t("sync.addLocalAppBtn")}</span>
               </ActionButton>
             </div>
 
             {adapters.length === 0 ? (
-              <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] px-5 py-5 text-center text-xs leading-relaxed text-[var(--loom-text-muted)]">
+              <div className="rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface)] px-5 py-6 text-center text-xs leading-relaxed text-[var(--loom-text-muted)]">
                 {t("sync.localAppsEmpty")}
               </div>
             ) : (
@@ -406,7 +404,7 @@ export function SourcesModule() {
                   return (
                     <div
                       key={adapter.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+                      className="flex flex-wrap items-center justify-between gap-3.5 px-4 py-4 sm:px-5"
                     >
                       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                         <StatusDot tone={adapter.state === "active" ? "success" : "warn"} />
@@ -555,6 +553,7 @@ export function SourcesModule() {
         <AgentSetupWizard
           key={wizardKey}
           initial={wizardInitial}
+          existingAdapters={adapters}
           sharedTemplates={peerTemplates}
           mcpCommandTemplate={adaptersData?.mcpStatus.commandTemplate ?? "loom mcp --mode adapter"}
           onClose={handleCloseWizard}

@@ -499,49 +499,53 @@ export function DevicesModule() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--loom-border)] px-4 py-2 sm:px-5 lg:px-6">
-        <h1 className="text-[18px] font-semibold tracking-tight">{t("devices.title")}</h1>
-        <div className="flex flex-wrap items-center gap-2">
-          {!runtime.isMobileClient && (
-            <ActionButton variant="ghost" size="sm" onClick={() => openDevicesView(isTopologyView ? "list" : "topology")}>
-              {isTopologyView ? <List className="h-3.5 w-3.5" /> : <Network className="h-3.5 w-3.5" />}
-              <span>{isTopologyView ? t("devices.listBtn") : t("devices.topologyBtn")}</span>
+      <div className="shrink-0 border-b border-[var(--loom-border)]">
+        <div
+          className={`mx-auto flex min-h-14 w-full ${isTopologyView ? "max-w-5xl" : "max-w-4xl"} flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-5 lg:px-6`}
+        >
+          <h1 className="text-[18px] font-semibold tracking-tight">{t("devices.title")}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            {!runtime.isMobileClient && (
+              <ActionButton variant="ghost" size="sm" onClick={() => openDevicesView(isTopologyView ? "list" : "topology")}>
+                {isTopologyView ? <List className="h-3.5 w-3.5" /> : <Network className="h-3.5 w-3.5" />}
+                <span>{isTopologyView ? t("devices.listBtn") : t("devices.topologyBtn")}</span>
+              </ActionButton>
+            )}
+            <ActionButton
+              variant={addDeviceOpen && peers.length > 0 && !isTopologyView ? "secondary" : "ghost"}
+              size="sm"
+              onClick={() => {
+                if (isTopologyView) {
+                  openDevicesView("list");
+                  setAddDeviceOpen(true);
+                } else if (peers.length === 0) {
+                  peerUrlInputRef.current?.focus();
+                } else {
+                  setAddDeviceOpen((open) => !open);
+                }
+              }}
+              className="min-h-[44px] sm:min-h-0"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t("devices.addDeviceBtn")}</span>
             </ActionButton>
-          )}
-          <ActionButton
-            variant={addDeviceOpen && peers.length > 0 && !isTopologyView ? "secondary" : "ghost"}
-            size="sm"
-            onClick={() => {
-              if (isTopologyView) {
-                openDevicesView("list");
-                setAddDeviceOpen(true);
-              } else if (peers.length === 0) {
-                peerUrlInputRef.current?.focus();
-              } else {
-                setAddDeviceOpen((open) => !open);
-              }
-            }}
-            className="min-h-[44px] sm:min-h-0"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{t("devices.addDeviceBtn")}</span>
-          </ActionButton>
-          <ActionButton
-            variant="primary"
-            size="sm"
-            disabled={syncNowMutation.isPending}
-            onClick={() => void handleSyncNow()}
-            className="min-h-[44px] sm:min-h-0"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
-            <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
-          </ActionButton>
+            <ActionButton
+              variant="primary"
+              size="sm"
+              disabled={syncNowMutation.isPending}
+              onClick={() => void handleSyncNow()}
+              className="min-h-[44px] sm:min-h-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncNowMutation.isPending ? "animate-spin" : ""}`} />
+              <span>{syncNowMutation.isPending ? t("common.syncing") : t("common.sync")}</span>
+            </ActionButton>
+          </div>
         </div>
       </div>
 
       <div className="loom-scrollbar flex-1 overflow-y-auto">
         {isTopologyView ? (
-          <div className="mx-auto w-full max-w-5xl space-y-4 px-4 py-5 sm:px-5 lg:px-6">
+          <div className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6 sm:px-5 lg:px-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <ActionButton size="sm" variant="ghost" onClick={() => openDevicesView("list")}>
                 <ArrowLeft className="h-3.5 w-3.5" />
@@ -558,7 +562,7 @@ export function DevicesModule() {
             />
           </div>
         ) : (
-          <div className="mx-auto w-full max-w-4xl space-y-5 px-4 py-5 sm:px-5 lg:px-6">
+          <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-5 lg:px-6">
             <section className="space-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">

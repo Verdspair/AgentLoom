@@ -21,7 +21,9 @@ use loom_core::policy::{
     PairSyncPolicy, ResolvedRouteDelivery, RouteDirection, RouteTargetKind, SyncRoute,
     WorkspaceTargetMode, is_standalone_workspace_id,
 };
-use loom_core::session_meta::{detect_git_origin_fingerprint, sanitize_workspace_slug};
+use loom_core::session_meta::{
+    detect_git_origin_fingerprint, sanitize_workspace_slug, workspace_name_from_path,
+};
 use loom_core::store::{AuthorityStore, sha256_prefixed};
 use loom_core::uhl::format_utc_millis;
 use serde_json::{Value, json};
@@ -1804,7 +1806,7 @@ fn record_workspace_bundle_meta(
         && !name.trim().is_empty()
         && (ws_entry.workspace_name.is_empty() || ws_entry.workspace_name == ws_entry.workspace_id)
     {
-        ws_entry.workspace_name = name.to_string();
+        ws_entry.workspace_name = name.trim().to_string();
     }
     if let Some(fp) = repo_fingerprint
         && ws_entry.repo_fingerprint.is_none()
@@ -1862,10 +1864,21 @@ fn build_bundle_metadata_index(rt: &DaemonRuntime, bundle_ids: &[String]) -> Bun
                 .or_default()
                 .insert(bundle.origin_device.clone());
 
+            let trimmed_ws_name = raw.workspace_name.trim();
+            let resolved_ws_name =
+                if trimmed_ws_name.is_empty() || trimmed_ws_name == raw.workspace_id {
+                    raw.workspace_path
+                        .as_deref()
+                        .and_then(workspace_name_from_path)
+                        .map(|(_, name)| name)
+                } else {
+                    Some(trimmed_ws_name.to_string())
+                };
+
             record_workspace_bundle_meta(
                 &mut index,
                 &raw.workspace_id,
-                Some(&raw.workspace_name),
+                resolved_ws_name.as_deref(),
                 raw.repo_fingerprint.as_deref(),
                 &bundle.origin_device,
                 bundle.published_at,

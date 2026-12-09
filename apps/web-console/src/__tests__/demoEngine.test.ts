@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyTargetAdapterChange,
+  applyTargetDeviceChange,
   buildInitialRouteDraft,
   buildRouteDraftTarget,
+  buildRouteUpsertPayload,
+  canDeviceCrossApp,
   createAllFlowRule,
   isInvalidFolderName,
+  isOnlyStandaloneRouteSource,
   pickDefaultTargetApp,
   routeMatchesApp,
   routeMatchesStandalone,
@@ -344,5 +349,282 @@ describe("DemoLoomEngine simplified zero-admin workflows", () => {
     const editDraft = buildInitialRouteDraft(catalogs, "dev_mac", editing);
     const builtTarget = buildRouteDraftTarget(editDraft, "demo-cli", editing);
     expect(builtTarget.targetWorkspaceId).toBe("ws_keep_me");
+  });
+
+  it("handles 0-app source fallback, canDeviceCrossApp, isOnlyStandaloneRouteSource, and cross-app safety", () => {
+    const now = new Date().toISOString();
+    const richApp = {
+      adapterId: "demo-cli",
+      displayName: "Demo CLI",
+      sessionCount: 3,
+      latestUpdatedAt: now,
+      workspaces: [
+        {
+          workspaceId: "ws_1",
+          workspaceName: "project-a",
+          sessionCount: 1,
+          latestUpdatedAt: now,
+          sessions: [
+            {
+              sessionRef: "sess_ws_1",
+              recordId: "sess_ws_1",
+              title: "Workspace chat",
+              workspaceId: "ws_1",
+              isStandalone: false,
+              updatedAt: now
+            }
+          ]
+        }
+      ],
+      standaloneSessions: [
+        {
+          sessionRef: "sess_solo_1",
+          recordId: "sess_solo_1",
+          title: "Quick note",
+          workspaceId: "__standalone__",
+          isStandalone: true,
+          updatedAt: now
+        },
+        {
+          sessionRef: "solo-1",
+          recordId: "solo-1",
+          title: "Follow-up note",
+          workspaceId: "__standalone__",
+          isStandalone: true,
+          updatedAt: now
+        }
+      ]
+    };
+
+    const secondApp = {
+      adapterId: "demo-ide",
+      displayName: "Demo IDE",
+      sessionCount: 1,
+      latestUpdatedAt: now,
+      workspaces: [],
+      standaloneSessions: []
+    };
+
+    const catalogs = [
+      {
+        deviceId: "dev_mac",
+        deviceName: "mac-local",
+        isLocal: true,
+        online: true,
+        platform: "macos",
+        totalSessions: 0,
+        cachedOffline: false,
+        apps: []
+      },
+      {
+        deviceId: "dev_win",
+        deviceName: "win-peer",
+        isLocal: false,
+        online: true,
+        platform: "windows",
+        totalSessions: 3,
+        cachedOffline: false,
+        apps: [richApp]
+      },
+      {
+        deviceId: "dev_linux",
+        deviceName: "linux-dual",
+        isLocal: false,
+        online: true,
+        platform: "linux",
+        totalSessions: 4,
+        cachedOffline: false,
+        apps: [richApp, secondApp]
+      }
+    ];
+
+    expect(canDeviceCrossApp(null)).toBe(false);
+    expect(canDeviceCrossApp(catalogs[0])).toBe(false);
+    expect(canDeviceCrossApp(catalogs[1])).toBe(false);
+    expect(canDeviceCrossApp(catalogs[2])).toBe(true);
+
+    const noPresetDraft = buildInitialRouteDraft(catalogs, "dev_mac", null);
+    expect(noPresetDraft.sourceDeviceId).toBe("dev_win");
+    expect(noPresetDraft.sourceAdapterId).toBe("demo-cli");
+    expect(noPresetDraft.targetDeviceId).toBe("dev_mac");
+
+    const sameSingleTarget = applyTargetDeviceChange(
+      noPresetDraft,
+      "dev_win",
+      "demo-cli",
+      catalogs
+    );
+    expect(sameSingleTarget.targetAdapterId).toBe("");
+
+    const sameDualDraft = buildInitialRouteDraft(catalogs, "dev_linux", null, {
+      sourceDeviceId: "dev_linux",
+      sourceAdapterId: "demo-cli",
+      targetDeviceId: "dev_linux",
+      defaultTargetKind: "adapter"
+    });
+    expect(sameDualDraft.targetAdapterId).toBe("demo-ide");
+    expect(sameDualDraft.direction).toBe("one_way");
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "all",
+          includeWorkspaces: [],
+          includeStandalone: true,
+          includeSessions: []
+        },
+        richApp
+      )
+    ).toBe(false);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: true,
+          includeSessions: []
+        },
+        richApp
+      )
+    ).toBe(true);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: true,
+          includeSessions: ["sess_solo_1"]
+        },
+        richApp
+      )
+    ).toBe(true);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: true,
+          includeSessions: ["sess_ws_1"]
+        },
+        richApp
+      )
+    ).toBe(false);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: ["ws_1"],
+          includeStandalone: true,
+          includeSessions: []
+        },
+        richApp
+      )
+    ).toBe(false);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: false,
+          includeSessions: ["solo-1"]
+        },
+        richApp
+      )
+    ).toBe(true);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: false,
+          includeSessions: ["solo-1"]
+        },
+        null
+      )
+    ).toBe(false);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: false,
+          includeSessions: []
+        },
+        richApp
+      )
+    ).toBe(false);
+
+    expect(
+      isOnlyStandaloneRouteSource(
+        {
+          deviceId: "dev_win",
+          adapterId: "demo-cli",
+          scopeMode: "selected",
+          includeWorkspaces: [],
+          includeStandalone: false,
+          includeSessions: ["solo-1", "sess_ws_1"]
+        },
+        richApp
+      )
+    ).toBe(false);
+
+    const overwriteSameApp = {
+      ...sameDualDraft,
+      targetDeviceId: "dev_win",
+      targetAdapterId: "demo-cli",
+      writeMode: "overwrite" as const,
+      overwriteStrategy: "baseline_device" as const,
+      baselineDeviceId: "dev_linux"
+    };
+    const switchedToCross = applyTargetAdapterChange(overwriteSameApp, "demo-ide", "demo-cli");
+    expect(switchedToCross.writeMode).toBe("new_copy");
+
+    const sanitizedCrossPayload = buildRouteUpsertPayload(
+      overwriteSameApp,
+      {
+        deviceId: "dev_linux",
+        adapterId: "demo-cli",
+        scopeMode: "all",
+        includeWorkspaces: [],
+        includeStandalone: true,
+        includeSessions: []
+      },
+      {
+        deviceId: "dev_win",
+        targetKind: "adapter",
+        targetAdapterId: "demo-ide",
+        workspaceMode: "auto_match",
+        targetWorkspaceId: null,
+        targetWorkspacePath: null,
+        newWorkspaceName: null
+      },
+      true,
+      null
+    );
+    expect(sanitizedCrossPayload.writeMode).toBe("new_copy");
+    expect(sanitizedCrossPayload.baselineDeviceId).toBeNull();
   });
 });

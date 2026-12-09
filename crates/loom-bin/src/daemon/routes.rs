@@ -77,7 +77,7 @@ fn validate_route_upsert(input: &SyncRouteUpsert) -> Result<Option<String>, Stri
 }
 
 pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
-    let rt = state.runtime.lock().expect("runtime mutex");
+    let mut rt = state.runtime.lock().expect("runtime mutex");
     let now = Utc::now();
     let local_id = rt.profile.device_id.clone();
     let local_name = rt.profile.device_name.clone();
@@ -91,7 +91,7 @@ pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
         .collect();
 
     let local_summary =
-        build_catalog_summary_for_device(&rt, &local_id, &local_name, Some(&local_id));
+        build_catalog_summary_for_device(&mut rt, &local_id, &local_name, Some(&local_id));
     let mut catalogs: Vec<DeviceAppCatalog> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     seen_ids.insert(local_id.clone());
@@ -106,7 +106,8 @@ pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
         apps: local_summary.apps,
     });
 
-    for peer in &rt.peers {
+    let peers = rt.peers.clone();
+    for peer in &peers {
         if !seen_ids.insert(peer.id.clone()) {
             continue;
         }
@@ -122,7 +123,7 @@ pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
                 (cached.clone(), stale)
             } else {
                 (
-                    build_catalog_summary_for_device(&rt, &peer.id, &peer.name, Some(&peer.id)),
+                    build_catalog_summary_for_device(&mut rt, &peer.id, &peer.name, Some(&peer.id)),
                     !online,
                 )
             };
@@ -138,7 +139,8 @@ pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
         });
     }
 
-    for inbound in rt.inbound_peers.values() {
+    let inbound_peers: Vec<_> = rt.inbound_peers.values().cloned().collect();
+    for inbound in &inbound_peers {
         if (now - inbound.last_seen_at).num_seconds() > INBOUND_PEER_TTL_SECS {
             continue;
         }
@@ -151,7 +153,7 @@ pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
             .map(|(_, cached)| cached.clone())
             .unwrap_or_else(|| {
                 build_catalog_summary_for_device(
-                    &rt,
+                    &mut rt,
                     &inbound.device_id,
                     &inbound.device_name,
                     Some(&inbound.device_id),

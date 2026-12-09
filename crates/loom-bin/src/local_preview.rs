@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -105,6 +106,27 @@ fn is_noise_directory(name: &str) -> bool {
             | ".svn"
             | ".venv"
             | "venv"
+            | "kernel-venv"
+            | "site-packages"
+            | "file-history"
+            | "shell-snapshots"
+            | "session-artifacts"
+            | "session-leases"
+            | "rlm-ledger"
+            | "daemon-workers"
+            | "host-actions"
+            | "snapshots"
+            | "artifacts"
+            | "leases"
+            | "ledger"
+            | "workers"
+            | "ipc"
+            | "sites"
+            | "entries"
+            | "entry"
+            | "memories"
+            | "memory"
+            | "security-resources"
             | "node_modules"
             | "target"
             | "__pycache__"
@@ -195,8 +217,19 @@ fn is_noise_directory(name: &str) -> bool {
             | "callhistorydb"
             | "addressbook"
             | "mail"
-            | "messages"
-    )
+    ) || lower.ends_with("-venv")
+        || lower.ends_with("_venv")
+        || lower.starts_with("venv.")
+        || lower.contains(".backup-")
+}
+
+fn dir_priority_rank(name: &str) -> u8 {
+    match name {
+        "sessions" | "session" | "projects" | "conversations" | "chats" | "chat" | "threads"
+        | "transcripts" | "history" | "rollout" | "audit-log" | "audit_log" => 0,
+        "agent" | "agents" | "data" | "messages" | "workspaces" | "storage" | "state" => 1,
+        _ => 2,
+    }
 }
 
 fn is_generic_container_name(name: &str) -> bool {
@@ -323,14 +356,14 @@ fn collect_sessions_bfs(
     max_sessions: usize,
     deadline: Instant,
 ) -> (Vec<(PathBuf, SessionFileMeta)>, BTreeSet<String>, bool) {
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    queue.push_back((root.to_path_buf(), 0));
+    let mut queue: BinaryHeap<Reverse<(u8, usize, PathBuf)>> = BinaryHeap::new();
+    queue.push(Reverse((0, 0, root.to_path_buf())));
     let mut found: Vec<(PathBuf, SessionFileMeta)> = Vec::new();
     let mut denied: BTreeSet<String> = BTreeSet::new();
     let mut visited = 0usize;
     let mut partial = false;
 
-    while let Some((dir, depth)) = queue.pop_front() {
+    while let Some(Reverse((rank, depth, dir))) = queue.pop() {
         if Instant::now() >= deadline || visited >= max_entries || found.len() >= max_sessions {
             partial = true;
             break;
@@ -338,7 +371,6 @@ fn collect_sessions_bfs(
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut subdirs = Vec::new();
         for entry_res in read_dir {
             if Instant::now() >= deadline || visited >= max_entries || found.len() >= max_sessions {
                 partial = true;
@@ -369,7 +401,13 @@ fn collect_sessions_bfs(
             }
             if meta.is_dir() {
                 if depth < max_depth && !is_noise_directory(name) {
-                    subdirs.push(path);
+                    let lower_name = name.to_ascii_lowercase();
+                    let child_rank = if depth > 0 && rank == 0 {
+                        0
+                    } else {
+                        dir_priority_rank(&lower_name)
+                    };
+                    queue.push(Reverse((child_rank, depth + 1, path)));
                 }
             } else if meta.is_file()
                 && is_candidate_session_file(name)
@@ -377,10 +415,6 @@ fn collect_sessions_bfs(
             {
                 found.push((path, session_meta));
             }
-        }
-        subdirs.sort();
-        for sub in subdirs {
-            queue.push_back((sub, depth + 1));
         }
     }
     (found, denied, partial)
@@ -612,8 +646,8 @@ pub fn discover_local_apps_in_home(home: &Path, max_duration: Duration) -> Vec<D
         if Instant::now() >= deadline {
             break;
         }
-        let per_app_deadline = deadline.min(Instant::now() + Duration::from_millis(180));
-        let (files, _denied, _partial) = collect_sessions_bfs(&cand, 5, 350, 60, per_app_deadline);
+        let per_app_deadline = deadline.min(Instant::now() + Duration::from_millis(450));
+        let (files, _denied, _partial) = collect_sessions_bfs(&cand, 5, 1200, 60, per_app_deadline);
         if files.is_empty() {
             continue;
         }
@@ -665,12 +699,38 @@ pub fn discover_local_apps() -> Vec<DiscoveredLocalApp> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    discover_local_apps_in_home(&home, Duration::from_millis(4500))
+    discover_local_apps_in_home(&home, Duration::from_secs(8))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_sessions_despite_large_runtime_directories() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let agent_dir = fake_home.path().join(".sample-coder").join("agent");
+        for name in ["kernel-venv", "session-artifacts"] {
+            let runtime_dir = agent_dir.join(name);
+            fs::create_dir_all(&runtime_dir).unwrap();
+            for index in 0..400 {
+                fs::write(runtime_dir.join(format!("dummy-{index}.txt")), "").unwrap();
+            }
+        }
+        let sessions_dir = agent_dir.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::write(
+            sessions_dir.join("chat.jsonl"),
+            "{\"session_id\":\"sample-session\",\"role\":\"user\",\"text\":\"Hello\"}\n",
+        )
+        .unwrap();
+
+        let discovered = discover_local_apps_in_home(fake_home.path(), Duration::from_secs(2));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].app_id, "sample-coder");
+        assert_eq!(discovered[0].session_count, 1);
+        assert_eq!(Path::new(&discovered[0].data_dir), sessions_dir);
+    }
 
     #[test]
     fn discovers_generic_app_dirs_and_previews_workspaces_and_standalone() {
@@ -715,5 +775,39 @@ mod tests {
         assert_eq!(preview.workspaces[0].workspace_name, "AlphaProj");
         assert_eq!(preview.standalone_sessions.len(), 1);
         assert_eq!(preview.standalone_sessions[0].title, "Quick DNS lookup");
+    }
+
+    #[test]
+    fn discovers_messages_dir_and_prioritizes_nested_sessions_over_unknown_dirs() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let app_root = fake_home.path().join(".sample-agent");
+        let unknown_dir = app_root.join("aaa-custom-runtime");
+        fs::create_dir_all(&unknown_dir).unwrap();
+        for index in 0..1400 {
+            fs::write(unknown_dir.join(format!("blob-{index}.txt")), "").unwrap();
+        }
+        let nested_sessions = app_root.join("agent").join("sessions").join("2026");
+        fs::create_dir_all(&nested_sessions).unwrap();
+        fs::write(
+            nested_sessions.join("nested.jsonl"),
+            "{\"session_id\":\"nested-1\",\"role\":\"user\",\"text\":\"Nested session\"}\n",
+        )
+        .unwrap();
+
+        let msg_app = fake_home.path().join(".msg-agent").join("messages");
+        fs::create_dir_all(&msg_app).unwrap();
+        fs::write(
+            msg_app.join("m1.jsonl"),
+            "{\"session_id\":\"msg-1\",\"role\":\"user\",\"text\":\"Message log\"}\n",
+        )
+        .unwrap();
+
+        let discovered = discover_local_apps_in_home(fake_home.path(), Duration::from_secs(2));
+        let ids: BTreeSet<&str> = discovered.iter().map(|a| a.app_id.as_str()).collect();
+        assert!(ids.contains("sample-agent"));
+        assert!(ids.contains("msg-agent"));
+        let msg_entry = discovered.iter().find(|a| a.app_id == "msg-agent").unwrap();
+        assert_eq!(Path::new(&msg_entry.data_dir), msg_app);
+        assert_eq!(msg_entry.session_count, 1);
     }
 }
