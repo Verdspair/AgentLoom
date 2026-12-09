@@ -273,7 +273,7 @@ export class DemoLoomEngine {
     return [localCatalog, ...peerCatalogs];
   }
 
-  getRoutes(): RoutesOverviewResponse {
+  getRoutes(_refresh?: boolean): RoutesOverviewResponse {
     return {
       routes: clone(this.state.routes.filter((r) => !r.deleted)),
       catalogs: clone(this.buildDeviceAppCatalogs())

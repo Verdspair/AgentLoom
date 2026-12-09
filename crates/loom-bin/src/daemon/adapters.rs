@@ -12,6 +12,7 @@ use loom_adapter::{
 };
 use loom_core::engine::{AdapterSyncScope, DryRunLayerOptions};
 use loom_core::env_coord::WorkspaceSyncMode;
+use loom_core::event_bus::LoomEventKind;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::uhl::format_utc_millis;
 use serde::Deserialize;
@@ -253,7 +254,7 @@ pub(super) async fn post_adapters_save(
     {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
     }
-    let (response, scope_saved) = {
+    let (response, saved) = {
         let mut rt = state.runtime.lock().expect("runtime mutex");
         if let Some(raw_dir) = body.agent_data_dir.filter(|s| !s.trim().is_empty()) {
             let dir = normalize_user_path(&raw_dir);
@@ -295,7 +296,6 @@ pub(super) async fn post_adapters_save(
                     .filter(|s| !s.is_empty());
                 let local_id = rt.profile.device_id.clone();
                 let local_name = rt.profile.device_name.clone();
-                let mut scope_updated = false;
                 if let Some(scope_in) = body.sync_scope {
                     let mode = if scope_in.mode == "selected" {
                         "selected".to_string()
@@ -318,7 +318,6 @@ pub(super) async fn post_adapters_save(
                     capture_adapter_immediately(&mut rt, &entry.adapter_id);
                     let _ =
                         SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
-                    scope_updated = true;
                 } else if let Some(dn) = next_display {
                     let mut existing = rt
                         .engine
@@ -333,7 +332,6 @@ pub(super) async fn post_adapters_save(
                         existing,
                     );
                     capture_adapter_immediately(&mut rt, &entry.adapter_id);
-                    scope_updated = true;
                 }
                 (
                     (
@@ -347,7 +345,7 @@ pub(super) async fn post_adapters_save(
                             "replayed": false
                         })),
                     ),
-                    scope_updated,
+                    true,
                 )
             }
             Err(err) => (
@@ -359,8 +357,11 @@ pub(super) async fn post_adapters_save(
             ),
         }
     };
-    if scope_saved {
-        policies::push_mesh_policies_to_peers(&state, None).await;
+    if saved {
+        tokio::join!(
+            policies::push_mesh_policies_to_peers(&state, None),
+            policies::push_catalog_summary_to_peers(&state),
+        );
     }
     response
 }
@@ -457,7 +458,10 @@ pub(super) async fn put_adapter_scope(
     };
     match result {
         Ok(scope) => {
-            policies::push_mesh_policies_to_peers(&state, None).await;
+            tokio::join!(
+                policies::push_mesh_policies_to_peers(&state, None),
+                policies::push_catalog_summary_to_peers(&state),
+            );
             (StatusCode::OK, Json(json!(scope)))
         }
         Err(err_resp) => err_resp,
@@ -666,55 +670,98 @@ pub(super) async fn post_adapters_apply(
     State(state): State<AppState>,
     Json(body): Json<DirectApplyPayload>,
 ) -> impl IntoResponse {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    if let (Some(plan_id), Some(digest)) = (body.plan_id, body.config_digest) {
-        let scope = Scope {
-            workspace_id: "default-workspace".into(),
-            device_id: rt.profile.device_id.clone(),
-        };
-        let env = rt.engine.apply_adapter(&ApplyRequest {
-            api_version: 1,
-            scope,
-            plan_id,
-            config_digest: digest,
-            base_revision: body.base_revision,
-            approval_token: String::new(),
-            operation_id: body
-                .operation_id
-                .clone()
-                .unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
-        });
-        if let Some(res) = env.result {
-            return (
-                StatusCode::OK,
-                Json(serde_json::to_value(res).unwrap_or(Value::Null)),
-            );
+    let (response, applied) = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        let applied_result =
+            if let (Some(plan_id), Some(digest)) = (body.plan_id, body.config_digest) {
+                let scope = Scope {
+                    workspace_id: "default-workspace".into(),
+                    device_id: rt.profile.device_id.clone(),
+                };
+                let env = rt.engine.apply_adapter(&ApplyRequest {
+                    api_version: 1,
+                    scope,
+                    plan_id,
+                    config_digest: digest,
+                    base_revision: body.base_revision,
+                    approval_token: String::new(),
+                    operation_id: body
+                        .operation_id
+                        .clone()
+                        .unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
+                });
+                env.result.map(|res| {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::to_value(res).unwrap_or(Value::Null)),
+                    )
+                })
+            } else {
+                None
+            };
+        if let Some(ok_resp) = applied_result {
+            (ok_resp, true)
+        } else {
+            match rt.engine.activate_adapter_yaml(&body.config_yaml) {
+                Ok(entry) => (
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "operationId": body.operation_id.unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
+                            "adapterId": entry.adapter_id,
+                            "revision": entry.revision,
+                            "previousRevision": null,
+                            "state": "active",
+                            "replayed": false
+                        })),
+                    ),
+                    true,
+                ),
+                Err(err) => (
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": err.to_string()})),
+                    ),
+                    false,
+                ),
+            }
         }
+    };
+    if applied {
+        tokio::join!(
+            policies::push_mesh_policies_to_peers(&state, None),
+            policies::push_catalog_summary_to_peers(&state),
+        );
     }
-    match rt.engine.activate_adapter_yaml(&body.config_yaml) {
-        Ok(entry) => (
-            StatusCode::OK,
-            Json(json!({
-                "operationId": body.operation_id.unwrap_or_else(|| format!("op-{}", Uuid::new_v4())),
-                "adapterId": entry.adapter_id,
-                "revision": entry.revision,
-                "previousRevision": null,
-                "state": "active",
-                "replayed": false
-            })),
-        ),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": err.to_string()})),
-        ),
-    }
+    response
 }
 
 pub(super) async fn delete_adapter(
     State(state): State<AppState>,
     AxumPath(adapter_id): AxumPath<String>,
 ) -> Json<Value> {
-    let mut rt = state.runtime.lock().expect("runtime mutex");
-    let deleted = rt.engine.remove_adapter(&adapter_id).unwrap_or(false);
+    let deleted = {
+        let mut rt = state.runtime.lock().expect("runtime mutex");
+        let deleted = rt.engine.remove_adapter(&adapter_id).unwrap_or(false);
+        if deleted {
+            let local_id = rt.profile.device_id.clone();
+            rt.bundle_index_cache = None;
+            let _ = SyncPipeline::reconcile_catalog_with_policies(&mut rt.engine, &local_id);
+            rt.engine.event_bus.publish(
+                LoomEventKind::ConfigChanged,
+                None,
+                Some(adapter_id.clone()),
+                "adapter removed",
+                false,
+            );
+        }
+        deleted
+    };
+    if deleted {
+        tokio::join!(
+            policies::push_mesh_policies_to_peers(&state, None),
+            policies::push_catalog_summary_to_peers(&state),
+        );
+    }
     Json(json!({"deleted": deleted, "adapterId": adapter_id}))
 }

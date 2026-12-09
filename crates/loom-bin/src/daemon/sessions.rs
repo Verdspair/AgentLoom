@@ -1168,6 +1168,11 @@ mod tests {
         let nco_raw_jsonl = json!({"role":"user", "text":"Prepare nco plan"}).to_string();
         {
             let mut rt = state.runtime.lock().unwrap();
+            rt.engine
+                .activate_adapter_yaml(
+                    "version: 1\nkind: Adapter\nid: test-adapter\nroots:\n  agentdata: agentData\nsources:\n  s1:\n    kind: textLog\n    encoding: jsonl\n    rootId: agentdata\n    glob: [sessions, '*.jsonl']\n    fields:\n      id: /record_id\n      sessionId: /session_id\n      role: /role\n      text: /message/text\n",
+                )
+                .unwrap();
             let device_id = rt.profile.device_id.clone();
             let bundle = SyncBundle {
                 version: 1,
@@ -1267,7 +1272,11 @@ mod tests {
                     .unwrap();
             }
         }
-        let Json(cold_routes) = super::super::routes::get_routes(State(state.clone())).await;
+        let Json(cold_routes) = super::super::routes::get_routes(
+            State(state.clone()),
+            Query(super::super::routes::RoutesQuery::default()),
+        )
+        .await;
         let Json(handoff) =
             get_session_handoff(State(state.clone()), AxumPath("s-fixture".into())).await;
         assert_eq!(handoff["workspaceName"], "示例sample");
@@ -1300,7 +1309,11 @@ mod tests {
         let nco_markdown = nco_handoff["markdown"].as_str().unwrap();
         assert!(nco_markdown.contains("## Highlights\n\n- Use deterministic index cache\n"));
 
-        let Json(warm_routes) = super::super::routes::get_routes(State(state)).await;
+        let Json(warm_routes) = super::super::routes::get_routes(
+            State(state),
+            Query(super::super::routes::RoutesQuery::default()),
+        )
+        .await;
         for routes in [cold_routes, warm_routes] {
             let workspaces = routes["catalogs"][0]["apps"][0]["workspaces"]
                 .as_array()

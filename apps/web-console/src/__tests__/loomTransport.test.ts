@@ -249,4 +249,34 @@ describe("LoomTransport simplified zero-auth daemon REST contract", () => {
     expect(transport.getConnectionMode()).toBe("daemon-http");
     expect(transport.isDemoMode()).toBe(false);
   });
+
+  it("appends ?refresh=true to /api/v1/routes only when refresh is requested", async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      requestedUrls.push(typeof input === "string" ? input : input.toString());
+      return new Response(JSON.stringify({ routes: [], catalogs: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    };
+
+    const transport = new LoomTransport({
+      baseUrl: "http://127.0.0.1:18790",
+      fetchFn: mockFetch
+    });
+
+    await transport.getRoutes();
+    await transport.getRoutes(false);
+    await transport.getRoutes(true);
+
+    expect(requestedUrls).toEqual([
+      "http://127.0.0.1:18790/api/v1/routes",
+      "http://127.0.0.1:18790/api/v1/routes",
+      "http://127.0.0.1:18790/api/v1/routes?refresh=true"
+    ]);
+
+    const demoTransport = new LoomTransport({ forceDemo: true });
+    const demoRoutes = await demoTransport.getRoutes(true);
+    expect(Array.isArray(demoRoutes.catalogs)).toBe(true);
+  });
 });

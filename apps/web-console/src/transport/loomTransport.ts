@@ -473,9 +473,10 @@ export class LoomTransport {
     );
   }
 
-  getRoutes(): Promise<RoutesOverviewResponse> {
-    return this.requestWithFallback("GET", DAEMON_API_PATHS.routes, undefined, () =>
-      this.demo.getRoutes()
+  getRoutes(refresh?: boolean): Promise<RoutesOverviewResponse> {
+    const path = refresh ? `${DAEMON_API_PATHS.routes}?refresh=true` : DAEMON_API_PATHS.routes;
+    return this.requestWithFallback("GET", path, undefined, () =>
+      this.demo.getRoutes(refresh)
     );
   }
 

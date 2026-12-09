@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   X
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useDiscoverLocalAppsMutation,
   useDryRunAdapterMutation,
@@ -63,7 +63,7 @@ type WizardMethodTab = "discover" | "reuse" | "ai" | "manual";
 type EditorView = "form" | "yaml";
 
 export type AgentWizardInitial =
-  | { kind: "add" }
+  | { kind: "add"; autoDiscover?: boolean }
   | { kind: "scope"; preview: AppScopePreviewResponse; existingAdapter?: AdapterSummary }
   | { kind: "yaml"; configYaml: string; agentDataDir: string };
 
@@ -134,6 +134,9 @@ export function AgentSetupWizard({
         : "pick_method"
   );
   const [methodTab, setMethodTab] = useState<WizardMethodTab>(() => {
+    if (initial.kind === "add" && initial.autoDiscover) {
+      return "discover";
+    }
     if (clientRuntime.isMobileClient) {
       return sharedTemplates.length > 0 ? "reuse" : "manual";
     }
@@ -304,6 +307,17 @@ export function AgentSetupWizard({
       });
     }
   };
+
+  const autoDiscoverStartedRef = useRef(false);
+  const autoDiscoverFnRef = useRef(handleFindLocalApps);
+  autoDiscoverFnRef.current = handleFindLocalApps;
+
+  useEffect(() => {
+    if (initial.kind === "add" && initial.autoDiscover && !autoDiscoverStartedRef.current) {
+      autoDiscoverStartedRef.current = true;
+      void autoDiscoverFnRef.current();
+    }
+  }, [initial]);
 
   const handleReusePeerTemplate = (tpl: SharedAdapterTemplate) => {
     handleYamlEdit(tpl.configYaml);

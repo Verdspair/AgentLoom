@@ -3726,4 +3726,711 @@ sources:
         sync_task.abort();
         srv3.abort();
     }
+
+    #[tokio::test]
+    async fn adapter_add_and_delete_push_catalog_summary_and_routes_refresh_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = tmp.path().join("node-a");
+        let data_b = tmp.path().join("node-b");
+
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: data_a,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+        let state_b = AppState::open(&DaemonConfig {
+            data_dir: data_b,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-win".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let dev_id_a = state_a.runtime.lock().unwrap().profile.device_id.clone();
+        let dev_id_b = state_b.runtime.lock().unwrap().profile.device_id.clone();
+        let state_b_ref = state_b.clone();
+        let mut rx_b = state_b_ref
+            .runtime
+            .lock()
+            .unwrap()
+            .engine
+            .event_bus
+            .subscribe();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            axum::serve(listener_b, build_router(state_b, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let add_peer_resp = client
+            .post(format!("http://{addr_a}/api/v1/peers"))
+            .json(&json!({"baseUrl": format!("http://{addr_b}")}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_peer_resp.status(), StatusCode::OK);
+        assert!(state_b_ref.runtime.lock().unwrap().peers.is_empty());
+
+        let seq_before_add = state_b_ref
+            .runtime
+            .lock()
+            .unwrap()
+            .engine
+            .event_bus
+            .latest_seq();
+        let yaml_x = "version: 1
+kind: Adapter
+id: demo-app-x
+roots:
+  agentdata: agentData
+sources:
+  s1:
+    kind: textLog
+    encoding: jsonl
+    rootId: agentdata
+    glob: [sessions, '*.jsonl']
+    fields:
+      id: /record_id
+      sessionId: /session_id
+      role: /role
+      text: /message/text
+";
+        let save_x_resp = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({"configYaml": yaml_x}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_x_resp.status(), StatusCode::OK);
+
+        let routes_b_after_add: Value = client
+            .get(format!("http://{addr_b}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node_a_catalog_on_b = routes_b_after_add["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("node_a catalog present on node_b");
+        assert!(
+            node_a_catalog_on_b["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-x")
+        );
+
+        let events_after_add = state_b_ref
+            .runtime
+            .lock()
+            .unwrap()
+            .engine
+            .event_bus
+            .events_since(seq_before_add);
+        assert!(events_after_add.iter().any(|evt| {
+            evt.kind == loom_core::event_bus::LoomEventKind::ConfigChanged
+                && evt.reason.contains("peer catalog updated")
+                && evt.reason.contains(&dev_id_a)
+        }));
+        let mut received_config_changed = false;
+        while let Ok(evt) = rx_b.try_recv() {
+            if evt.kind == loom_core::event_bus::LoomEventKind::ConfigChanged
+                && evt.reason.contains("peer catalog updated")
+            {
+                received_config_changed = true;
+            }
+        }
+        assert!(received_config_changed);
+
+        let seq_before_del = state_b_ref
+            .runtime
+            .lock()
+            .unwrap()
+            .engine
+            .event_bus
+            .latest_seq();
+        let del_x_resp: Value = client
+            .delete(format!("http://{addr_a}/api/v1/adapters/demo-app-x"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_x_resp["deleted"], true);
+
+        let routes_b_after_del: Value = client
+            .get(format!("http://{addr_b}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node_a_catalog_after_del = routes_b_after_del["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("node_a catalog still present on node_b");
+        assert!(
+            !node_a_catalog_after_del["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-x")
+        );
+        let events_after_del = state_b_ref
+            .runtime
+            .lock()
+            .unwrap()
+            .engine
+            .event_bus
+            .events_since(seq_before_del);
+        assert!(events_after_del.iter().any(|evt| {
+            evt.kind == loom_core::event_bus::LoomEventKind::ConfigChanged
+                && evt.reason.contains("peer catalog updated")
+        }));
+
+        let yaml_y = "version: 1
+kind: Adapter
+id: demo-app-y
+roots:
+  agentdata: agentData
+sources:
+  s1:
+    kind: textLog
+    encoding: jsonl
+    rootId: agentdata
+    glob: [sessions, '*.jsonl']
+    fields:
+      id: /record_id
+      sessionId: /session_id
+      role: /role
+      text: /message/text
+";
+        let save_y_resp = client
+            .post(format!("http://{addr_b}/api/v1/adapters/save"))
+            .json(&json!({"configYaml": yaml_y}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_y_resp.status(), StatusCode::OK);
+
+        let routes_a_before_refresh: Value = client
+            .get(format!("http://{addr_a}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node_b_before_refresh = routes_a_before_refresh["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_b)
+            .expect("node_b catalog present on node_a");
+        assert!(
+            !node_b_before_refresh["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-y")
+        );
+
+        let routes_a_refreshed: Value = client
+            .get(format!("http://{addr_a}/api/v1/routes?refresh=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node_b_after_refresh = routes_a_refreshed["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_b)
+            .expect("node_b catalog present on node_a after refresh");
+        assert!(
+            node_b_after_refresh["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-y")
+        );
+
+        let del_y_resp = client
+            .delete(format!("http://{addr_b}/api/v1/adapters/demo-app-y"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_y_resp.status(), StatusCode::OK);
+
+        let routes_a_refresh_num_resp = client
+            .get(format!("http://{addr_a}/api/v1/routes?refresh=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(routes_a_refresh_num_resp.status(), StatusCode::OK);
+        let routes_a_refresh_num: Value = routes_a_refresh_num_resp.json().await.unwrap();
+        let node_b_after_del_y = routes_a_refresh_num["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_b)
+            .expect("node_b catalog present on node_a after refresh=1");
+        assert!(
+            !node_b_after_del_y["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-y")
+        );
+
+        let agent_z_dir = tmp.path().join("app-z-data");
+        std::fs::create_dir_all(agent_z_dir.join("sessions")).unwrap();
+        std::fs::write(
+            agent_z_dir.join("sessions/chat.jsonl"),
+            "{\"record_id\":\"rz1\",\"session_id\":\"sz-1\",\"role\":\"user\",\"message\":{\"text\":\"captured session before delete\"}}\n",
+        )
+        .unwrap();
+        let yaml_z = "version: 1
+kind: Adapter
+id: demo-app-z
+roots:
+  agentdata-z: agentData
+sources:
+  s1:
+    kind: textLog
+    encoding: jsonl
+    rootId: agentdata-z
+    glob: [sessions, '*.jsonl']
+    fields:
+      id: /record_id
+      sessionId: /session_id
+      role: /role
+      text: /message/text
+";
+        let save_z_resp = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({
+                "configYaml": yaml_z,
+                "agentDataDir": agent_z_dir.to_string_lossy(),
+                "displayName": "Demo App Z"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_z_resp.status(), StatusCode::OK);
+
+        let routes_a_with_z: Value = client
+            .get(format!("http://{addr_a}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let local_a_with_z = routes_a_with_z["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("local node_a catalog present");
+        let app_z_local = local_a_with_z["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|app| app["adapterId"] == "demo-app-z")
+            .expect("demo-app-z present locally");
+        assert_eq!(app_z_local["sessionCount"], 1);
+        assert_eq!(local_a_with_z["totalSessions"], 1);
+
+        let routes_b_with_z: Value = client
+            .get(format!("http://{addr_b}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_a_with_z = routes_b_with_z["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("remote node_a catalog present on node_b");
+        let app_z_remote = remote_a_with_z["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|app| app["adapterId"] == "demo-app-z")
+            .expect("demo-app-z pushed to node_b");
+        assert_eq!(app_z_remote["sessionCount"], 1);
+        assert_eq!(remote_a_with_z["totalSessions"], 1);
+
+        let del_z_resp: Value = client
+            .delete(format!("http://{addr_a}/api/v1/adapters/demo-app-z"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_z_resp["deleted"], true);
+
+        let routes_a_after_del_z: Value = client
+            .get(format!("http://{addr_a}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let local_a_after_del_z = routes_a_after_del_z["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("local node_a catalog present after delete");
+        assert!(
+            !local_a_after_del_z["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-z")
+        );
+        assert_eq!(local_a_after_del_z["totalSessions"], 0);
+
+        let routes_b_after_del_z: Value = client
+            .get(format!("http://{addr_b}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_a_after_del_z = routes_b_after_del_z["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("remote node_a catalog present on node_b after delete");
+        assert!(
+            !remote_a_after_del_z["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-z")
+        );
+        assert_eq!(remote_a_after_del_z["totalSessions"], 0);
+
+        let yaml_apply = "version: 1
+kind: Adapter
+id: demo-app-apply
+roots:
+  agentdata-apply: agentData
+sources:
+  s1:
+    kind: textLog
+    encoding: jsonl
+    rootId: agentdata-apply
+    glob: [sessions, '*.jsonl']
+    fields:
+      id: /record_id
+      sessionId: /session_id
+      role: /role
+      text: /message/text
+";
+        let apply_resp = client
+            .post(format!("http://{addr_a}/api/v1/adapters/apply"))
+            .json(&json!({"configYaml": yaml_apply}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+
+        let routes_b_after_apply: Value = client
+            .get(format!("http://{addr_b}/api/v1/routes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remote_a_after_apply = routes_b_after_apply["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == dev_id_a)
+            .expect("remote node_a catalog present on node_b after apply");
+        assert!(
+            remote_a_after_apply["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|app| app["adapterId"] == "demo-app-apply")
+        );
+
+        srv_a.abort();
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_pull_preserves_fresher_inbound_push_and_push_targets_deduplicate_by_device_id()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_a = AppState::open(&DaemonConfig {
+            data_dir: tmp.path().join("node-a"),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            enable_webui: false,
+            webui_dist: None,
+            device_name: "alice-mac".into(),
+            sync_interval_secs: 0,
+            enable_mdns: false,
+        })
+        .unwrap();
+
+        let pull_started = Arc::new(tokio::sync::Notify::new());
+        let release_pull = Arc::new(tokio::sync::Notify::new());
+        let primary_catalog_hits = Arc::new(AtomicUsize::new(0));
+        let primary_policy_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+
+        let pull_started_srv = Arc::clone(&pull_started);
+        let release_pull_srv = Arc::clone(&release_pull);
+        let primary_catalog_srv = Arc::clone(&primary_catalog_hits);
+        let primary_policy_srv = Arc::clone(&primary_policy_hits);
+        let primary_router = Router::new()
+            .route(
+                "/api/v1/peer/catalog-summary",
+                get(move || {
+                    let pull_started = Arc::clone(&pull_started_srv);
+                    let release_pull = Arc::clone(&release_pull_srv);
+                    async move {
+                        pull_started.notify_one();
+                        release_pull.notified().await;
+                        Json(json!({
+                            "deviceId": "peer-race",
+                            "deviceName": "peer-race",
+                            "totalSessions": 0,
+                            "cachedOffline": false,
+                            "apps": [{
+                                "adapterId": "stale-app",
+                                "displayName": "Stale App",
+                                "sessionCount": 0,
+                                "latestUpdatedAt": "",
+                                "workspaces": [],
+                                "standaloneSessions": []
+                            }]
+                        }))
+                    }
+                })
+                .post(move || {
+                    let hits = Arc::clone(&primary_catalog_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"stored": true}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/peer/policies",
+                post(move || {
+                    let hits = Arc::clone(&primary_policy_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"merged": false}))
+                    }
+                }),
+            );
+
+        let secondary_cat_srv = Arc::clone(&secondary_hits);
+        let secondary_pol_srv = Arc::clone(&secondary_hits);
+        let secondary_router = Router::new()
+            .route(
+                "/api/v1/peer/catalog-summary",
+                post(move || {
+                    let hits = Arc::clone(&secondary_cat_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"stored": true}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/peer/policies",
+                post(move || {
+                    let hits = Arc::clone(&secondary_pol_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"merged": false}))
+                    }
+                }),
+            );
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_srv = tokio::spawn(async move {
+            axum::serve(primary_listener, primary_router).await.unwrap();
+        });
+
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let secondary_srv = tokio::spawn(async move {
+            axum::serve(secondary_listener, secondary_router)
+                .await
+                .unwrap();
+        });
+
+        let now = Utc::now();
+        {
+            let mut rt = state_a.runtime.lock().unwrap();
+            rt.peers.push(PeerConfig {
+                id: "peer-race".into(),
+                name: "peer-race".into(),
+                base_url: format!("http://{primary_addr}"),
+                platform: "linux".into(),
+                added_at: now,
+            });
+            rt.inbound_peers.insert(
+                "peer-race".into(),
+                InboundPeerSeen {
+                    device_id: "peer-race".into(),
+                    device_name: "peer-race".into(),
+                    platform: "linux".into(),
+                    version: None,
+                    protocol_version: None,
+                    listen_url: format!("http://{secondary_addr}"),
+                    first_seen_at: now,
+                    last_seen_at: now,
+                    received_bundles: 0,
+                    served_bundles: 0,
+                },
+            );
+        }
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            axum::serve(listener_a, build_router(state_a, false, None))
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pull_client = client.clone();
+        let refresh_task = tokio::spawn(async move {
+            pull_client
+                .get(format!("http://{addr_a}/api/v1/routes?refresh=true"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        });
+
+        pull_started.notified().await;
+
+        let push_resp = client
+            .post(format!("http://{addr_a}/api/v1/peer/catalog-summary"))
+            .header("x-agentloom-device-id", "peer-race")
+            .header("x-agentloom-device-name", "peer-race")
+            .header("x-agentloom-platform", "linux")
+            .header("x-agentloom-listen-url", format!("http://{secondary_addr}"))
+            .json(&json!({
+                "deviceId": "peer-race",
+                "deviceName": "peer-race",
+                "totalSessions": 0,
+                "cachedOffline": false,
+                "apps": [{
+                    "adapterId": "fresh-app",
+                    "displayName": "Fresh App",
+                    "sessionCount": 0,
+                    "latestUpdatedAt": "",
+                    "workspaces": [],
+                    "standaloneSessions": []
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push_resp.status(), StatusCode::OK);
+
+        release_pull.notify_one();
+
+        let refreshed_routes = refresh_task.await.unwrap();
+        let peer_catalog = refreshed_routes["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["deviceId"] == "peer-race")
+            .expect("peer-race catalog present");
+        let apps = peer_catalog["apps"].as_array().unwrap();
+        assert!(apps.iter().any(|app| app["adapterId"] == "fresh-app"));
+        assert!(!apps.iter().any(|app| app["adapterId"] == "stale-app"));
+
+        let yaml = "version: 1
+kind: Adapter
+id: dedup-test-app
+roots:
+  agentdata-dedup: agentData
+sources:
+  s1:
+    kind: textLog
+    encoding: jsonl
+    rootId: agentdata-dedup
+    glob: [sessions, '*.jsonl']
+    fields:
+      id: /record_id
+      sessionId: /session_id
+      role: /role
+      text: /message/text
+";
+        let save_resp = client
+            .post(format!("http://{addr_a}/api/v1/adapters/save"))
+            .json(&json!({"configYaml": yaml}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        assert_eq!(primary_catalog_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_policy_hits.load(Ordering::SeqCst), 1);
+        tokio::task::yield_now().await;
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 0);
+
+        srv_a.abort();
+        primary_srv.abort();
+        secondary_srv.abort();
+    }
 }

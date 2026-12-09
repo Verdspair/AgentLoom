@@ -87,6 +87,85 @@ export function canDeviceCrossApp(cat?: DeviceAppCatalog | null): boolean {
   return (cat?.apps.length ?? 0) >= 2;
 }
 
+export function getSelectableTargetApps(
+  cat: DeviceAppCatalog | null | undefined,
+  sameDevice: boolean,
+  sourceAdapter: string
+): CatalogSummaryApp[] {
+  const apps = cat?.apps ?? [];
+  if (!sameDevice) {
+    return apps;
+  }
+  if (!sourceAdapter) {
+    return apps.length >= 2 ? apps : [];
+  }
+  return apps.filter((a) => a.adapterId !== sourceAdapter);
+}
+
+export function countSelectableTargetApps(
+  cat: DeviceAppCatalog | null | undefined,
+  sameDevice: boolean,
+  sourceAdapter: string
+): number {
+  return getSelectableTargetApps(cat, sameDevice, sourceAdapter).length;
+}
+
+export function formatAdapterScopeBadge(
+  scope: AdapterSyncScope | null | undefined,
+  t: TranslateFn
+): string {
+  if (!scope || scope.mode !== "selected") {
+    return t("sources.scopeBadgeAll");
+  }
+  const parts: string[] = [];
+  if (scope.includeWorkspaces.length > 0) {
+    parts.push(t("sources.scopePartWorkspaces", { count: scope.includeWorkspaces.length }));
+  }
+  if (scope.includeSessions.length > 0) {
+    parts.push(t("sources.scopePartSessions", { count: scope.includeSessions.length }));
+  }
+  if (scope.includeStandalone) {
+    parts.push(t("sources.scopePartStandalone"));
+  }
+  if (parts.length === 0) {
+    return t("sources.zeroSelectionBadge");
+  }
+  return `${t("sources.scopeSelectedPrefix")}${parts.join(" · ")}`;
+}
+
+export function formatTargetDeviceOptionLabel(
+  cat: DeviceAppCatalog,
+  sourceDeviceId: string,
+  sourceAdapterId: string,
+  targetKind: RouteTargetKind,
+  t: TranslateFn
+): string {
+  const offlineSuffix = !cat.online ? ` · ${t("devices.offline")}` : "";
+  if (targetKind !== "adapter" || isMobilePlatform(cat.platform)) {
+    const base = cat.isLocal
+      ? `${cat.deviceName} (${t("devices.localDeviceFallback")})`
+      : cat.deviceName;
+    return `${base}${offlineSuffix}`;
+  }
+  const isSameDevice = Boolean(sourceDeviceId) && cat.deviceId === sourceDeviceId;
+  const selectable = countSelectableTargetApps(cat, isSameDevice, sourceAdapterId);
+  let base: string;
+  if (selectable > 0) {
+    base = cat.isLocal
+      ? t("routes.targetOptLocalApps", { device: cat.deviceName, count: selectable })
+      : t("routes.targetOptRemoteApps", { device: cat.deviceName, count: selectable });
+  } else if (isSameDevice && cat.apps.length > 0) {
+    base = cat.isLocal
+      ? t("routes.targetOptSameLocalNeedSecond", { device: cat.deviceName })
+      : t("routes.targetOptSameRemoteNeedSecond", { device: cat.deviceName });
+  } else if (cat.isLocal) {
+    base = t("routes.targetOptLocalNoApps", { device: cat.deviceName });
+  } else {
+    base = t("routes.targetOptRemoteNoApps", { device: cat.deviceName });
+  }
+  return `${base}${offlineSuffix}`;
+}
+
 export function isOnlyStandaloneRouteSource(
   source: SyncRoute["source"],
   sourceApp: CatalogSummaryApp | null
@@ -717,11 +796,30 @@ export function buildInitialRouteDraft(
   const initSrcAdapter = preset?.sourceAdapterId || srcCat?.apps[0]?.adapterId || "";
   const srcKnown = Boolean(initSrcAdapter && srcCat?.apps.some((a) => a.adapterId === initSrcAdapter));
   const hasPresetScope = Boolean((preset?.sourceWorkspaceId || preset?.sourceStandalone) && initSrcAdapter);
-  const tgtDev =
+  const initialTgtDev =
     preset?.targetDeviceId ||
     (srcDev === defaultLocal?.deviceId ? defaultRemote?.deviceId : defaultLocal?.deviceId) ||
     srcDev;
-  const tgtCat = catalogs.find((c) => c.deviceId === tgtDev);
+  let tgtDev = initialTgtDev;
+  let tgtCat = catalogs.find((c) => c.deviceId === tgtDev);
+  if (
+    !preset?.targetDeviceId &&
+    preset?.defaultTargetKind === "adapter" &&
+    (isMobilePlatform(tgtCat?.platform) ||
+      countSelectableTargetApps(tgtCat, Boolean(srcDev) && srcDev === tgtDev, initSrcAdapter) === 0)
+  ) {
+    const readyPeers = catalogs.filter(
+      (c) =>
+        c.deviceId !== srcDev &&
+        !isMobilePlatform(c.platform) &&
+        countSelectableTargetApps(c, false, initSrcAdapter) > 0
+    );
+    const preferred = readyPeers.find((c) => c.online) ?? readyPeers[0];
+    if (preferred) {
+      tgtDev = preferred.deviceId;
+      tgtCat = preferred;
+    }
+  }
   const tgtMobile = isMobilePlatform(tgtCat?.platform);
   const initTargetKind: RouteTargetKind =
     !tgtMobile && preset?.defaultTargetKind === "adapter" ? "adapter" : "library";

@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   useCreateRouteMutation,
   useDeleteRouteMutation,
+  useRefreshRoutesMutation,
   useSyncNowMutation,
   useUpdateRouteMutation
 } from "../hooks/useLoomApi";
@@ -30,9 +31,10 @@ import {
   buildInitialRouteDraft,
   buildRouteDraftTarget,
   buildRouteUpsertPayload,
-  canDeviceCrossApp,
   formatRouteScopeSummary,
   formatRouteTargetSummary,
+  formatTargetDeviceOptionLabel,
+  getSelectableTargetApps,
   isInvalidFolderName,
   isMobilePlatform,
   isOnlyStandaloneRouteSource,
@@ -63,7 +65,7 @@ export interface SyncRouteModalProps {
   preset?: SyncRoutePreset | null;
   catalogs: DeviceAppCatalog[];
   localDeviceId: string;
-  onRequestAddLocalApp?: () => void;
+  onRequestAddLocalApp?: (options?: { autoDiscover?: boolean }) => void;
   disableEscape?: boolean;
   onClose: () => void;
 }
@@ -150,6 +152,7 @@ export function SyncRouteModal({
   const createRouteMutation = useCreateRouteMutation();
   const updateRouteMutation = useUpdateRouteMutation();
   const deleteRouteMutation = useDeleteRouteMutation();
+  const refreshRoutesMutation = useRefreshRoutesMutation();
   const syncNowMutation = useSyncNowMutation();
 
   const [draft, setDraft] = useState<RouteDraft>(() => buildInitialRouteDraft(catalogs, localDeviceId, editingRoute, preset));
@@ -158,9 +161,12 @@ export function SyncRouteModal({
 
   const latestPropsRef = useRef({ catalogs, editingRoute, preset });
   latestPropsRef.current = { catalogs, editingRoute, preset };
+  const refreshRoutesRef = useRef(refreshRoutesMutation.mutateAsync);
+  refreshRoutesRef.current = refreshRoutesMutation.mutateAsync;
   const initTrackerRef = useRef({ open: false, routeId: null as string | null, presetKey: "" });
   const prevTargetAppsRef = useRef({ deviceId: "", appIds: [] as string[] });
   const awaitingNewLocalAppRef = useRef(false);
+  const prevDisableEscapeRef = useRef(disableEscape);
 
   const editingRouteId = editingRoute?.routeId ?? null;
   const presetKey = serializeRoutePreset(preset);
@@ -178,10 +184,12 @@ export function SyncRouteModal({
     if (!open) {
       initTrackerRef.current.open = false;
       awaitingNewLocalAppRef.current = false;
+      prevTargetAppsRef.current = { deviceId: "", appIds: [] };
       return;
     }
     const prev = initTrackerRef.current;
-    if (!prev.open || prev.routeId !== editingRouteId || prev.presetKey !== presetKey) {
+    const justOpened = !prev.open;
+    if (justOpened || prev.routeId !== editingRouteId || prev.presetKey !== presetKey) {
       initTrackerRef.current = { open: true, routeId: editingRouteId, presetKey };
       const latest = latestPropsRef.current;
       const nextDraft = buildInitialRouteDraft(latest.catalogs, localDeviceId, latest.editingRoute, latest.preset);
@@ -191,6 +199,9 @@ export function SyncRouteModal({
       prevTargetAppsRef.current = { deviceId: nextDraft.targetDeviceId, appIds: (initTgtCat?.apps ?? []).map((a) => a.adapterId) };
       awaitingNewLocalAppRef.current = false;
     }
+    if (justOpened) {
+      void refreshRoutesRef.current().catch(() => {});
+    }
   }, [editingRouteId, localDeviceId, open, presetKey]);
 
   const sourceCatalog = useMemo(() => catalogs.find((c) => c.deviceId === draft.sourceDeviceId) ?? null, [catalogs, draft.sourceDeviceId]);
@@ -199,25 +210,8 @@ export function SyncRouteModal({
   const effTargetAdapter =
     draft.targetKind === "adapter" ? (draft.manualTargetAdapter ? draft.customTargetAdapterId.trim() : draft.targetAdapterId.trim()) : "";
   const sourceApp = useMemo(() => sourceCatalog?.apps.find((a) => a.adapterId === effSourceAdapter) ?? null, [effSourceAdapter, sourceCatalog]);
+  const sourceApps = useMemo(() => sourceCatalog?.apps ?? [], [sourceCatalog]);
   const targetApps = useMemo(() => targetCatalog?.apps ?? [], [targetCatalog]);
-
-  useEffect(() => {
-    if (!open) return;
-    const currentIds = targetApps.map((a) => a.adapterId);
-    const prev = prevTargetAppsRef.current;
-    if (prev.deviceId === draft.targetDeviceId) {
-      const added = currentIds.filter((id) => !prev.appIds.includes(id));
-      if (added.length > 0 && (awaitingNewLocalAppRef.current || (!draft.manualTargetAdapter && !draft.targetAdapterId))) {
-        const sameDev = Boolean(draft.sourceDeviceId) && draft.sourceDeviceId === draft.targetDeviceId;
-        const picked = sameDev ? added.find((id) => id !== effSourceAdapter) : added[0];
-        if (picked) {
-          setDraft((d) => applyTargetAdapterChange(d, picked, effSourceAdapter));
-          awaitingNewLocalAppRef.current = false;
-        }
-      }
-    }
-    prevTargetAppsRef.current = { deviceId: draft.targetDeviceId, appIds: currentIds };
-  }, [draft.manualTargetAdapter, draft.sourceDeviceId, draft.targetAdapterId, draft.targetDeviceId, effSourceAdapter, open, targetApps]);
 
   const isSameDevice = Boolean(draft.sourceDeviceId) && draft.sourceDeviceId === draft.targetDeviceId;
   const isTargetMobile = isMobilePlatform(targetCatalog?.platform);
@@ -225,13 +219,138 @@ export function SyncRouteModal({
   const canBidirectional = !isSameDevice && !isTargetMobile && draft.targetKind === "adapter";
   const isSameDeviceSameApp =
     isSameDevice && draft.targetKind === "adapter" && Boolean(effSourceAdapter) && effSourceAdapter === effTargetAdapter;
-  const hasValidTargetApp = Boolean(effTargetAdapter) && !isSameDeviceSameApp;
-  const isCrossApp = draft.targetKind === "adapter" && hasValidTargetApp && Boolean(effSourceAdapter) && effSourceAdapter !== effTargetAdapter;
 
   const selectableTargetApps = useMemo(
-    () => (isSameDevice ? targetApps.filter((a) => a.adapterId !== effSourceAdapter) : targetApps),
-    [effSourceAdapter, isSameDevice, targetApps]
+    () => getSelectableTargetApps(targetCatalog, isSameDevice, effSourceAdapter),
+    [effSourceAdapter, isSameDevice, targetCatalog]
   );
+  const hasValidSourceApp =
+    Boolean(effSourceAdapter) &&
+    (draft.manualSourceAdapter || sourceApps.some((a) => a.adapterId === effSourceAdapter));
+  const hasValidTargetApp =
+    draft.targetKind === "adapter" &&
+    !isSameDeviceSameApp &&
+    Boolean(effTargetAdapter) &&
+    (draft.manualTargetAdapter || selectableTargetApps.some((a) => a.adapterId === effTargetAdapter));
+  const isCrossApp = draft.targetKind === "adapter" && hasValidTargetApp && Boolean(effSourceAdapter) && effSourceAdapter !== effTargetAdapter;
+
+  useEffect(() => {
+    const wasDisabled = prevDisableEscapeRef.current;
+    prevDisableEscapeRef.current = disableEscape;
+    if (!open || !wasDisabled || disableEscape || !awaitingNewLocalAppRef.current) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      awaitingNewLocalAppRef.current = false;
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [disableEscape, open]);
+
+  useEffect(() => {
+    if (!open || draft.manualSourceAdapter) {
+      return;
+    }
+    const sourceStillValid =
+      Boolean(draft.sourceAdapterId) &&
+      sourceApps.some((a) => a.adapterId === draft.sourceAdapterId);
+    if (sourceStillValid) {
+      return;
+    }
+    const nextSourceId = sourceApps[0]?.adapterId ?? "";
+    if (nextSourceId === draft.sourceAdapterId) {
+      return;
+    }
+    setDraft((d) => {
+      if (
+        d.sourceDeviceId !== draft.sourceDeviceId ||
+        d.sourceAdapterId !== draft.sourceAdapterId ||
+        d.manualSourceAdapter
+      ) {
+        return d;
+      }
+      return applySourceAdapterChange(d, nextSourceId, targetCatalog);
+    });
+  }, [draft.manualSourceAdapter, draft.sourceAdapterId, draft.sourceDeviceId, open, sourceApps, targetCatalog]);
+
+  useEffect(() => {
+    if (!open || !awaitingNewLocalAppRef.current) {
+      return;
+    }
+    if (!isTargetLocal || draft.targetKind !== "adapter") {
+      return;
+    }
+    const prev = prevTargetAppsRef.current;
+    if (prev.deviceId !== draft.targetDeviceId) {
+      awaitingNewLocalAppRef.current = false;
+      return;
+    }
+    const currentIds = selectableTargetApps.map((a) => a.adapterId);
+    const added = currentIds.filter((id) => !prev.appIds.includes(id));
+    if (added.length > 0) {
+      const picked = isSameDevice
+        ? added[0]
+        : (added.find((id) => id === effSourceAdapter) ?? added[0]);
+      if (picked) {
+        awaitingNewLocalAppRef.current = false;
+        prevTargetAppsRef.current = {
+          deviceId: draft.targetDeviceId,
+          appIds: targetApps.map((a) => a.adapterId)
+        };
+        setDraft((d) => {
+          if (d.targetDeviceId !== draft.targetDeviceId || d.targetKind !== "adapter") {
+            return d;
+          }
+          return applyTargetAdapterChange(d, picked, effSourceAdapter);
+        });
+      }
+    }
+  }, [draft.targetDeviceId, draft.targetKind, effSourceAdapter, isSameDevice, isTargetLocal, open, selectableTargetApps, targetApps]);
+
+  useEffect(() => {
+    if (!open || draft.targetKind !== "adapter" || draft.manualTargetAdapter) {
+      return;
+    }
+    const targetStillValid =
+      Boolean(draft.targetAdapterId) &&
+      selectableTargetApps.some((a) => a.adapterId === draft.targetAdapterId);
+    if (targetStillValid) {
+      return;
+    }
+    const nextTargetId =
+      selectableTargetApps.find((a) => a.adapterId === effSourceAdapter)?.adapterId ??
+      selectableTargetApps[0]?.adapterId ??
+      "";
+    if (nextTargetId === draft.targetAdapterId) {
+      return;
+    }
+    setDraft((d) => {
+      if (
+        d.sourceDeviceId !== draft.sourceDeviceId ||
+        d.sourceAdapterId !== draft.sourceAdapterId ||
+        d.manualSourceAdapter !== draft.manualSourceAdapter ||
+        d.customSourceAdapterId !== draft.customSourceAdapterId ||
+        d.targetDeviceId !== draft.targetDeviceId ||
+        d.targetKind !== "adapter" ||
+        d.manualTargetAdapter ||
+        d.targetAdapterId !== draft.targetAdapterId
+      ) {
+        return d;
+      }
+      return applyTargetAdapterChange(d, nextTargetId, effSourceAdapter);
+    });
+  }, [
+    draft.customSourceAdapterId,
+    draft.manualSourceAdapter,
+    draft.manualTargetAdapter,
+    draft.sourceAdapterId,
+    draft.sourceDeviceId,
+    draft.targetAdapterId,
+    draft.targetDeviceId,
+    draft.targetKind,
+    effSourceAdapter,
+    open,
+    selectableTargetApps
+  ]);
 
   const resolvedScope = useMemo(
     () => resolveRouteDraftScope(draft.scopeMode, draft.scopeRule, effSourceAdapter, sourceApp),
@@ -264,7 +383,7 @@ export function SyncRouteModal({
 
   const canSave =
     Boolean(draft.sourceDeviceId) &&
-    Boolean(effSourceAdapter) &&
+    hasValidSourceApp &&
     Boolean(draft.targetDeviceId) &&
     (draft.targetKind === "library" || hasValidTargetApp) &&
     !isZeroSelection &&
@@ -272,10 +391,14 @@ export function SyncRouteModal({
     !createRouteMutation.isPending &&
     !updateRouteMutation.isPending;
 
-  const handleRequestAddLocalApp = () => {
+  const handleRequestAddLocalApp = (autoDiscover: boolean) => {
     if (!onRequestAddLocalApp) return;
+    prevTargetAppsRef.current = {
+      deviceId: draft.targetDeviceId,
+      appIds: targetApps.map((a) => a.adapterId)
+    };
     awaitingNewLocalAppRef.current = true;
-    onRequestAddLocalApp();
+    onRequestAddLocalApp({ autoDiscover });
   };
 
   const handleSave = async () => {
@@ -311,7 +434,6 @@ export function SyncRouteModal({
   const srcDevName = sourceCatalog?.deviceName ?? (draft.sourceDeviceId || "...");
   const srcAppName = sourceApp?.displayName ?? (effSourceAdapter || "...");
   const tgtDevName = targetCatalog?.deviceName ?? (draft.targetDeviceId || "...");
-  const sourceApps = sourceCatalog?.apps ?? [];
   const effectiveWriteSegment: "new_copy" | "overwrite" = draft.writeMode === "overwrite" ? "overwrite" : "new_copy";
   const crossAppHandoffValue: CrossAppHandoffChoice =
     draft.writeMode === "overwrite" && draft.overwriteStrategy === "ai_consolidate" ? "ai_consolidate" : "handoff_file";
@@ -365,13 +487,22 @@ export function SyncRouteModal({
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 rounded-lg bg-[var(--loom-surface-subtle)] px-3.5 py-2.5 text-xs">
-            <span className="inline-flex min-w-0 items-center gap-2 font-medium text-[var(--loom-text)]">
-              <span className="truncate">{srcDevName} · {srcAppName} · {scopeSummaryText}</span>
-              <button type="button" onClick={() => setSourceExpanded((v) => !v)} className="shrink-0 cursor-pointer font-medium text-[var(--loom-accent-text)] hover:underline">
-                {sourceExpanded ? t("common.done") : t("common.edit")}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/65 px-4 py-3 text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 rounded-md border border-[var(--loom-border)] bg-[var(--loom-surface)] px-2 py-0.5 text-xs font-medium text-[var(--loom-text-muted)]">
+                {t("routes.previewSourceTag")}
+              </span>
+              <span title={`${srcDevName} · ${srcAppName} · ${scopeSummaryText}`} className="truncate font-medium text-[var(--loom-text)]">
+                {srcDevName} · {srcAppName} · {scopeSummaryText}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSourceExpanded((v) => !v)}
+                className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-xs font-medium text-[var(--loom-accent-text)] transition-colors hover:bg-[var(--loom-accent-soft)]"
+              >
+                {sourceExpanded ? t("common.done") : t("routes.changeSourceBtn")}
               </button>
-            </span>
+            </div>
             <span className="inline-flex shrink-0 items-center text-[var(--loom-text-muted)]">
               {draft.direction === "bidirectional" ? (
                 <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--loom-accent-text)]" />
@@ -381,7 +512,14 @@ export function SyncRouteModal({
                 <ArrowRight className="h-3.5 w-3.5 text-[var(--loom-accent-text)]" />
               )}
             </span>
-            <span className="truncate font-medium text-[var(--loom-text)]">{tgtDevName} · {targetSummaryText}</span>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 rounded-md bg-[var(--loom-accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--loom-accent-text)]">
+                {t("routes.previewTargetTag")}
+              </span>
+              <span title={`${tgtDevName} · ${targetSummaryText}`} className="truncate font-medium text-[var(--loom-text)]">
+                {tgtDevName} · {targetSummaryText}
+              </span>
+            </div>
           </div>
         </div>
 
@@ -452,20 +590,19 @@ export function SyncRouteModal({
           <div className="space-y-4 py-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <FieldBlock label={t("routes.targetDeviceLabel")}>
-                <select value={draft.targetDeviceId} onChange={(e) => setDraft((d) => applyTargetDeviceChange(d, e.target.value, effSourceAdapter, catalogs))} className={SELECT_CLS}>
-                  {catalogs.map((cat) => {
-                    const isCatSource = cat.deviceId === draft.sourceDeviceId;
-                    const optionLabel = isCatSource
-                      ? canDeviceCrossApp(cat)
-                        ? `${cat.deviceName} (${t("routes.sameDeviceCrossApp")})`
-                        : t("routes.sameDeviceSingleAppOption", { device: cat.deviceName })
-                      : `${cat.deviceName}${cat.isLocal ? ` (${t("devices.localDeviceFallback")})` : ""}`;
-                    return (
-                      <option key={cat.deviceId} value={cat.deviceId}>
-                        {optionLabel}{!cat.online ? ` · ${t("devices.offline")}` : ""}
-                      </option>
-                    );
-                  })}
+                <select
+                  value={draft.targetDeviceId}
+                  onChange={(e) => {
+                    awaitingNewLocalAppRef.current = false;
+                    setDraft((d) => applyTargetDeviceChange(d, e.target.value, effSourceAdapter, catalogs));
+                  }}
+                  className={SELECT_CLS}
+                >
+                  {catalogs.map((cat) => (
+                    <option key={cat.deviceId} value={cat.deviceId}>
+                      {formatTargetDeviceOptionLabel(cat, draft.sourceDeviceId, effSourceAdapter, draft.targetKind, t)}
+                    </option>
+                  ))}
                 </select>
               </FieldBlock>
 
@@ -474,7 +611,10 @@ export function SyncRouteModal({
                   size="sm"
                   fullWidth
                   value={draft.targetKind}
-                  onChange={(nextKind) => setDraft((d) => applyTargetKindChange(d, nextKind, effSourceAdapter, targetCatalog))}
+                  onChange={(nextKind) => {
+                    awaitingNewLocalAppRef.current = false;
+                    setDraft((d) => applyTargetKindChange(d, nextKind, effSourceAdapter, targetCatalog));
+                  }}
                   options={[{ value: "library", label: t("routes.targetKindLibrary") }, { value: "adapter", label: t("routes.targetKindAdapter"), disabled: isTargetMobile }]}
                 />
               </FieldBlock>
@@ -484,44 +624,46 @@ export function SyncRouteModal({
               <FieldBlock
                 label={t("routes.targetAppLabel")}
                 right={
-                  <button type="button" onClick={() => patch({ manualTargetAdapter: !draft.manualTargetAdapter })} className="cursor-pointer text-xs text-[var(--loom-text-muted)] hover:text-[var(--loom-text)]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      awaitingNewLocalAppRef.current = false;
+                      patch({ manualTargetAdapter: !draft.manualTargetAdapter });
+                    }}
+                    className="cursor-pointer text-xs text-[var(--loom-text-muted)] hover:text-[var(--loom-text)]"
+                  >
                     {draft.manualTargetAdapter ? t("routes.manualAdapterCancel") : t("routes.manualAdapterToggle")}
                   </button>
                 }
               >
                 <div className="space-y-3">
-                  {targetApps.length > 0 && (
+                  {selectableTargetApps.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2">
-                      {targetApps.map((app) => {
-                        const isSourceSelf = isSameDevice && app.adapterId === effSourceAdapter;
-                        const selected = !isSourceSelf && !draft.manualTargetAdapter && draft.targetAdapterId === app.adapterId;
+                      {selectableTargetApps.map((app) => {
+                        const selected = !draft.manualTargetAdapter && draft.targetAdapterId === app.adapterId;
                         return (
                           <button
                             key={app.adapterId}
                             type="button"
-                            disabled={isSourceSelf}
                             onClick={() => {
-                              if (!isSourceSelf) setDraft((d) => applyTargetAdapterChange(d, app.adapterId, effSourceAdapter));
+                              awaitingNewLocalAppRef.current = false;
+                              setDraft((d) => applyTargetAdapterChange(d, app.adapterId, effSourceAdapter));
                             }}
-                            className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors sm:min-h-[34px] ${
-                              isSourceSelf
-                                ? "cursor-not-allowed border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/60 text-[var(--loom-text-muted)] opacity-70"
-                                : selected
-                                  ? "cursor-pointer border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
-                                  : "cursor-pointer border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
+                            className={`inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors sm:min-h-[34px] ${
+                              selected
+                                ? "border-[var(--loom-accent)] bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
+                                : "border-[var(--loom-border)] bg-[var(--loom-surface)] text-[var(--loom-text)] hover:bg-[var(--loom-surface-subtle)]"
                             }`}
                           >
                             <span>{app.displayName}</span>
-                            {isSourceSelf ? (
-                              <span className="text-xs text-[var(--loom-text-muted)]">({t("routes.sourceAppTag")})</span>
-                            ) : (
-                              app.sessionCount > 0 && <span className="text-xs text-[var(--loom-text-muted)]">{app.sessionCount}</span>
+                            {app.sessionCount > 0 && (
+                              <span className="text-xs text-[var(--loom-text-muted)]">{app.sessionCount}</span>
                             )}
                           </button>
                         );
                       })}
-                      {selectableTargetApps.length > 0 && isTargetLocal && onRequestAddLocalApp && (
-                        <button type="button" onClick={handleRequestAddLocalApp} className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-lg border border-dashed border-[var(--loom-border-strong)] px-3.5 py-1.5 text-xs font-medium text-[var(--loom-text-secondary)] transition-colors hover:border-[var(--loom-accent)] hover:text-[var(--loom-text)] sm:min-h-[34px]">
+                      {isTargetLocal && onRequestAddLocalApp && (
+                        <button type="button" onClick={() => handleRequestAddLocalApp(false)} className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-lg border border-dashed border-[var(--loom-border-strong)] px-3.5 py-1.5 text-xs font-medium text-[var(--loom-text-secondary)] transition-colors hover:border-[var(--loom-accent)] hover:text-[var(--loom-text)] sm:min-h-[34px]">
                           <Plus className="h-3.5 w-3.5" />
                           <span>{t("routes.addLocalAppInline")}</span>
                         </button>
@@ -530,22 +672,45 @@ export function SyncRouteModal({
                   )}
 
                   {selectableTargetApps.length === 0 && !draft.manualTargetAdapter && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 px-4 py-3.5 text-xs leading-relaxed text-[var(--loom-text-secondary)]">
-                      <span>
-                        {isSameDevice && targetApps.length > 0
-                          ? isTargetLocal
-                            ? t("routes.sameDeviceNeedSecondApp", { app: srcAppName })
-                            : t("routes.remoteSameDeviceNeedSecondApp", { device: tgtDevName, app: srcAppName })
-                          : isTargetLocal
-                            ? t("routes.targetNoApps", { device: tgtDevName })
-                            : t("routes.targetRemoteNoApps", { device: tgtDevName })}
-                      </span>
-                      {isTargetLocal && onRequestAddLocalApp && (
-                        <ActionButton size="sm" variant="secondary" className="min-h-[44px] sm:min-h-[32px]" onClick={handleRequestAddLocalApp}>
+                    <div className="flex flex-wrap items-center justify-between gap-3.5 rounded-xl border border-[var(--loom-border)] bg-[var(--loom-surface-subtle)]/55 px-4 py-3.5 text-xs leading-relaxed">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        {isSameDevice && targetApps.length > 0 ? (
+                          <div className="text-[var(--loom-text-secondary)]">
+                            {isTargetLocal
+                              ? t("routes.sameDeviceNeedSecondApp", { device: tgtDevName, app: srcAppName })
+                              : t("routes.remoteSameDeviceNeedSecondApp", { device: tgtDevName, app: srcAppName })}
+                          </div>
+                        ) : (
+                          <>
+                            <div className="font-medium text-[var(--loom-text)]">
+                              {t("routes.targetNoApps", { device: tgtDevName })}
+                            </div>
+                            {!isTargetLocal && (
+                              <div className="text-[var(--loom-text-muted)]">
+                                {t("routes.targetRemoteAutoAppear", { device: tgtDevName })}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      {isTargetLocal && onRequestAddLocalApp ? (
+                        <ActionButton size="sm" variant="secondary" className="min-h-[44px] shrink-0 sm:min-h-[34px]" onClick={() => handleRequestAddLocalApp(true)}>
                           <Plus className="h-3.5 w-3.5" />
-                          <span>{isSameDevice && targetApps.length > 0 ? t("routes.addLocalAppInline") : t("routes.goAddLocalApp")}</span>
+                          <span>{t("routes.scanAndAddLocalApp")}</span>
                         </ActionButton>
-                      )}
+                      ) : !isTargetLocal && !isSameDevice ? (
+                        <ActionButton
+                          size="sm"
+                          variant="secondary"
+                          className="min-h-[44px] shrink-0 sm:min-h-[34px]"
+                          onClick={() => {
+                            awaitingNewLocalAppRef.current = false;
+                            setDraft((d) => applyTargetKindChange(d, "library", effSourceAdapter, targetCatalog));
+                          }}
+                        >
+                          <span>{t("routes.switchToLibraryBtn")}</span>
+                        </ActionButton>
+                      ) : null}
                     </div>
                   )}
 

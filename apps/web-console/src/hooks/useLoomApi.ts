@@ -163,6 +163,16 @@ export function useRoutesQuery() {
   });
 }
 
+export function useRefreshRoutesMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => loomTransport.getRoutes(true),
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.routes, data);
+    }
+  });
+}
+
 export function useCreateRouteMutation() {
   const queryClient = useQueryClient();
   return useMutation({

@@ -168,8 +168,8 @@ Layer 1 主要按需请求和刷新。可延期的 APK 任务受 WorkManager、D
 ### 3. 去中心化多跳同步（Gossip）、`SyncRoute` LWW 复制与非对称 NAT 目录推送
 - 所有节点地位完全平等，不依赖中心协调器或云端账号。
 - 对等同步列表同时汇总本地 `outbox/` 与已校验入库的 `inbox/` 同步包，支持 `A ↔ B ↔ C` 多跳接力扩散；受 `PairSyncPolicy`（设备对暂停/恢复与 `relayEnabled` 中转开关）、`MeshPolicyStore` 中的以 AI 应用为中心 **`SyncRoute`**（支持一对多扇出、同设备跨应用路线、软删除墓碑与 `LwwStamp`）以及 `materialized-ledger.json` 防回环账本保护。
-- `/api/v1/routes` 与 `/api/v1/routes/{id}` 提供路线增删改查、目标 `new_dir` 目录创建与路线驱动补发回放；`MeshPolicyStore`（含 `pair_policies`、`adapter_scopes` 与 `sync_routes`）经 `PeerInfo.policyDigest` 触发增量比对，通过 `/api/v1/peer/policies` 实现全网 LWW 自动收敛，并结合 `/api/v1/peer/catalog-summary` 实现按需预过滤。
-- **非对称双层 NAT 入站目录推送与非阻塞策略同步**：在二级路由等单向可达场景下，出站端在同步周期通过 `pushed_catalog_digest` 检测变化后主动调用 `POST /api/v1/peer/catalog-summary` 推送本机目录摘要，被连端写入 `remote_catalog_cache` 并为 180 秒 TTL 内的入站活跃节点直接返回实时目录；策略与路线变更通过 `push_mesh_policies_to_peers` 对仅入站节点执行非阻塞后台投递，不拖慢控制面响应。
+- `/api/v1/routes`（支持 `GET /api/v1/routes?refresh=true` 按需并发拉取对等端 `/api/v1/peer/catalog-summary` 刷新远端目录缓存）与 `/api/v1/routes/{id}` 提供路线增删改查、目标 `new_dir` 目录创建与路线驱动补发回放；`MeshPolicyStore`（含 `pair_policies`、`adapter_scopes` 与 `sync_routes`）经 `PeerInfo.policyDigest` 触发增量比对，通过 `/api/v1/peer/policies` 实现全网 LWW 自动收敛，并结合 `/api/v1/peer/catalog-summary` 实现按需预过滤。
+- **非对称双层 NAT 入站目录推送与非阻塞策略同步**：在二级路由等单向可达场景下，出站端除同步周期通过 `pushed_catalog_digest` 检测变化后调用 `POST /api/v1/peer/catalog-summary` 推送本机目录摘要外，在适配器保存、范围更新或删除时还会立即触发 `push_catalog_summary_to_peers`（与 `push_mesh_policies_to_peers` 一并向出站节点短超时推送、向仅入站节点执行非阻塞后台投递，不拖慢控制面响应）；被连端写入 `remote_catalog_cache` 并为 180 秒 TTL 内的入站活跃节点直接返回实时目录，且当远端目录发生变化时发布 `ConfigChanged` 事件经 WebSocket 广播，驱动对等端实时刷新。
 
 
 ### 4. 零 SSH 互联、入站感知与零手敲上手体验

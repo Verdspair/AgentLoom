@@ -1,18 +1,22 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use loom_core::event_bus::LoomEventKind;
 use loom_core::pipeline::SyncPipeline;
 use loom_core::policy::{
-    CatalogSummaryApp, RouteTargetKind, SyncRoute, SyncRouteUpsert, WorkspaceTargetMode,
+    CatalogSummaryApp, CatalogSummaryResponse, RouteTargetKind, SyncRoute, SyncRouteUpsert,
+    WorkspaceTargetMode,
 };
 use loom_core::session_meta::sanitize_workspace_slug;
-use serde::Serialize;
+use loom_net::peer::PeerClient;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::AppState;
@@ -21,7 +25,9 @@ use super::delivery::{
     validate_new_workspace_name,
 };
 use super::peers::INBOUND_PEER_TTL_SECS;
-use super::policies::{build_catalog_summary_for_device, push_mesh_policies_to_peers};
+use super::policies::{
+    build_catalog_summary_for_device, local_peer_identity, push_mesh_policies_to_peers,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,9 +82,100 @@ fn validate_route_upsert(input: &SyncRouteUpsert) -> Result<Option<String>, Stri
     Ok(None)
 }
 
-pub(super) async fn get_routes(State(state): State<AppState>) -> Json<Value> {
+#[derive(Default, Deserialize)]
+pub(super) struct RoutesQuery {
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    pub refresh: bool,
+}
+
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes") => {
+            Ok(true)
+        }
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("no") => {
+            Ok(false)
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid boolean flag: {other}"
+        ))),
+    }
+}
+
+async fn fetch_remote_catalogs(
+    state: &AppState,
+) -> (DateTime<Utc>, Vec<(String, CatalogSummaryResponse)>) {
+    let (targets, identity) = {
+        let rt = state.runtime.lock().expect("runtime mutex");
+        let targets: Vec<(String, String)> = rt
+            .peers
+            .iter()
+            .map(|p| (p.id.clone(), p.base_url.clone()))
+            .collect();
+        if targets.is_empty() {
+            return (Utc::now(), Vec::new());
+        }
+        (targets, local_peer_identity(&rt))
+    };
+
+    let started_at = Utc::now();
+    let client = Arc::new(PeerClient::with_identity(
+        Duration::from_millis(1200),
+        Some(identity),
+    ));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (peer_id, base_url) in targets {
+        let client = Arc::clone(&client);
+        join_set.spawn(async move {
+            let fetched = client
+                .fetch_catalog_summary_json(&base_url)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|val| serde_json::from_value::<CatalogSummaryResponse>(val).ok());
+            (peer_id, fetched)
+        });
+    }
+
+    let mut refreshed = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((peer_id, Some(mut summary))) = joined {
+            summary.cached_offline = false;
+            refreshed.push((peer_id, summary));
+        }
+    }
+    (started_at, refreshed)
+}
+
+pub(super) async fn get_routes(
+    State(state): State<AppState>,
+    Query(query): Query<RoutesQuery>,
+) -> Json<Value> {
+    let refreshed = if query.refresh {
+        Some(fetch_remote_catalogs(&state).await)
+    } else {
+        None
+    };
+
     let mut rt = state.runtime.lock().expect("runtime mutex");
     let now = Utc::now();
+    if let Some((started_at, entries)) = refreshed {
+        for (peer_id, summary) in entries {
+            if rt
+                .remote_catalog_cache
+                .get(&peer_id)
+                .is_none_or(|(ts, _)| *ts < started_at)
+            {
+                rt.remote_catalog_cache
+                    .insert(peer_id, (started_at, summary));
+            }
+        }
+    }
     let local_id = rt.profile.device_id.clone();
     let local_name = rt.profile.device_name.clone();
 

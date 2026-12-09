@@ -29,6 +29,7 @@ import { detectClientRuntime } from "../lib/clientEnv";
 import { localizeDaemonMessage, useI18n } from "../lib/i18n";
 import { canPickNativeDirectory } from "../lib/nativeDialog";
 import {
+  formatAdapterScopeBadge,
   isMobilePlatform,
   isZeroSelectionScope,
   resolveDeviceName,
@@ -425,12 +426,7 @@ export function SourcesModule() {
                                 : "bg-[var(--loom-accent-soft)] text-[var(--loom-accent-text)]"
                             }`}
                           >
-                            {isAllScope
-                              ? t("sources.scopeBadgeAll")
-                              : t("sources.scopeBadgeSelected", {
-                                  workspaces: adapter.syncScope?.includeWorkspaces.length ?? 0,
-                                  sessions: adapter.syncScope?.includeSessions.length ?? 0
-                                })}
+                            {formatAdapterScopeBadge(adapter.syncScope, t)}
                           </span>
                         )}
 
@@ -540,7 +536,7 @@ export function SourcesModule() {
         preset={routePreset}
         catalogs={deviceCatalogs}
         localDeviceId={localDeviceId}
-        onRequestAddLocalApp={() => openWizard({ kind: "add" })}
+        onRequestAddLocalApp={(opts) => openWizard({ kind: "add", autoDiscover: Boolean(opts?.autoDiscover) })}
         disableEscape={Boolean(wizardInitial)}
         onClose={() => {
           setRouteModalOpen(false);

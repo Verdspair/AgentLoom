@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { translate, type MessageKey } from "../lib/i18n";
 import {
   applyTargetAdapterChange,
   applyTargetDeviceChange,
+  applyTargetKindChange,
   buildInitialRouteDraft,
   buildRouteDraftTarget,
   buildRouteUpsertPayload,
   canDeviceCrossApp,
+  countSelectableTargetApps,
   createAllFlowRule,
+  formatAdapterScopeBadge,
+  formatTargetDeviceOptionLabel,
+  getSelectableTargetApps,
   isInvalidFolderName,
   isOnlyStandaloneRouteSource,
   pickDefaultTargetApp,
@@ -626,5 +632,335 @@ describe("DemoLoomEngine simplified zero-admin workflows", () => {
     );
     expect(sanitizedCrossPayload.writeMode).toBe("new_copy");
     expect(sanitizedCrossPayload.baselineDeviceId).toBeNull();
+  });
+
+  it("formats adapter scope badges cleanly without rendering zero counters", () => {
+    const tZh = (key: MessageKey, params?: Record<string, string | number>) =>
+      translate("zh-CN", key, params);
+    const tEn = (key: MessageKey, params?: Record<string, string | number>) =>
+      translate("en", key, params);
+
+    expect(formatAdapterScopeBadge(null, tZh)).toBe("全部会话");
+    expect(formatAdapterScopeBadge(undefined, tEn)).toBe("All sessions");
+    expect(
+      formatAdapterScopeBadge(
+        { mode: "all", includeWorkspaces: [], includeSessions: [], includeStandalone: true },
+        tZh
+      )
+    ).toBe("全部会话");
+
+    const wsOnlyZh = formatAdapterScopeBadge(
+      { mode: "selected", includeWorkspaces: ["ws-1"], includeSessions: [], includeStandalone: false },
+      tZh
+    );
+    expect(wsOnlyZh).toBe("已选 1 个项目");
+    expect(wsOnlyZh).not.toContain("0 会话");
+    expect(
+      formatAdapterScopeBadge(
+        { mode: "selected", includeWorkspaces: ["ws-1"], includeSessions: [], includeStandalone: false },
+        tEn
+      )
+    ).toBe("Selected: 1 project(s)");
+
+    const sessOnlyZh = formatAdapterScopeBadge(
+      { mode: "selected", includeWorkspaces: [], includeSessions: ["s1", "s2"], includeStandalone: false },
+      tZh
+    );
+    expect(sessOnlyZh).toBe("已选 2 条会话");
+    expect(sessOnlyZh).not.toContain("0");
+    expect(
+      formatAdapterScopeBadge(
+        { mode: "selected", includeWorkspaces: [], includeSessions: ["s1", "s2"], includeStandalone: false },
+        tEn
+      )
+    ).toBe("Selected: 2 session(s)");
+
+    const standaloneOnlyZh = formatAdapterScopeBadge(
+      { mode: "selected", includeWorkspaces: [], includeSessions: [], includeStandalone: true },
+      tZh
+    );
+    expect(standaloneOnlyZh).toBe("已选 独立对话");
+    expect(standaloneOnlyZh).not.toContain("0");
+    expect(
+      formatAdapterScopeBadge(
+        { mode: "selected", includeWorkspaces: [], includeSessions: [], includeStandalone: true },
+        tEn
+      )
+    ).toBe("Selected: Standalone");
+
+    const combinedZh = formatAdapterScopeBadge(
+      {
+        mode: "selected",
+        includeWorkspaces: ["ws-1", "ws-2"],
+        includeSessions: ["s1", "s2", "s3"],
+        includeStandalone: true
+      },
+      tZh
+    );
+    expect(combinedZh).toBe("已选 2 个项目 · 3 条会话 · 独立对话");
+    expect(
+      formatAdapterScopeBadge(
+        {
+          mode: "selected",
+          includeWorkspaces: ["ws-1", "ws-2"],
+          includeSessions: ["s1", "s2", "s3"],
+          includeStandalone: true
+        },
+        tEn
+      )
+    ).toBe("Selected: 2 project(s) · 3 session(s) · Standalone");
+
+    expect(
+      formatAdapterScopeBadge(
+        { mode: "selected", includeWorkspaces: [], includeSessions: [], includeStandalone: false },
+        tZh
+      )
+    ).toBe("未选任何会话（未采集）");
+  });
+
+  it("counts selectable target apps, formats target options honestly, and smart-picks ready adapter targets", () => {
+    const now = new Date().toISOString();
+    const tZh = (key: MessageKey, params?: Record<string, string | number>) =>
+      translate("zh-CN", key, params);
+
+    const appA = {
+      adapterId: "claude-code",
+      displayName: "Claude Code",
+      sessionCount: 3,
+      latestUpdatedAt: now,
+      workspaces: [],
+      standaloneSessions: []
+    };
+    const appB = {
+      adapterId: "codex-cli",
+      displayName: "Codex",
+      sessionCount: 1,
+      latestUpdatedAt: now,
+      workspaces: [],
+      standaloneSessions: []
+    };
+
+    const localSingle = {
+      deviceId: "dev_mac",
+      deviceName: "MacBook",
+      isLocal: true,
+      online: true,
+      platform: "macos",
+      totalSessions: 3,
+      cachedOffline: false,
+      apps: [appA]
+    };
+    const localDual = { ...localSingle, apps: [appA, appB] };
+    const localEmpty = { ...localSingle, totalSessions: 0, apps: [] };
+    const remoteEmpty = {
+      deviceId: "dev_win",
+      deviceName: "Win-PC",
+      isLocal: false,
+      online: true,
+      platform: "windows",
+      totalSessions: 0,
+      cachedOffline: false,
+      apps: []
+    };
+    const remoteReady = {
+      deviceId: "dev_linux",
+      deviceName: "Linux-Box",
+      isLocal: false,
+      online: true,
+      platform: "linux",
+      totalSessions: 1,
+      cachedOffline: false,
+      apps: [appB]
+    };
+    const remoteDual = {
+      ...remoteEmpty,
+      totalSessions: 4,
+      apps: [appA, appB]
+    };
+    const remoteOfflineReady = {
+      ...remoteReady,
+      deviceId: "dev_offline",
+      deviceName: "Offline-Box",
+      online: false
+    };
+    const mobileOnline = {
+      deviceId: "dev_ios",
+      deviceName: "iPhone",
+      isLocal: false,
+      online: true,
+      platform: "ios",
+      totalSessions: 0,
+      cachedOffline: false,
+      apps: []
+    };
+    const mobileOffline = {
+      ...mobileOnline,
+      deviceId: "dev_android",
+      deviceName: "Pixel",
+      platform: "android",
+      online: false
+    };
+
+    expect(countSelectableTargetApps(null, false, "claude-code")).toBe(0);
+    expect(countSelectableTargetApps(remoteEmpty, false, "claude-code")).toBe(0);
+    expect(countSelectableTargetApps(localSingle, true, "claude-code")).toBe(0);
+    expect(countSelectableTargetApps(localSingle, true, "")).toBe(0);
+    expect(getSelectableTargetApps(localSingle, true, "")).toEqual([]);
+    expect(countSelectableTargetApps(localSingle, false, "claude-code")).toBe(1);
+    expect(countSelectableTargetApps(localDual, true, "claude-code")).toBe(1);
+    expect(countSelectableTargetApps(localDual, true, "")).toBe(2);
+    expect(getSelectableTargetApps(localDual, true, "").map((a) => a.adapterId)).toEqual([
+      "claude-code",
+      "codex-cli"
+    ]);
+    expect(countSelectableTargetApps(localDual, false, "claude-code")).toBe(2);
+
+    expect(
+      formatTargetDeviceOptionLabel(localSingle, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("MacBook（本机 · 需第 2 个应用）");
+    expect(
+      formatTargetDeviceOptionLabel(remoteEmpty, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("Win-PC · 暂无应用");
+    expect(
+      formatTargetDeviceOptionLabel(localEmpty, "dev_linux", "codex-cli", "adapter", tZh)
+    ).toBe("MacBook（本机 · 暂无应用）");
+    expect(
+      formatTargetDeviceOptionLabel(localDual, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("MacBook（本机） · 1 个应用");
+    expect(
+      formatTargetDeviceOptionLabel(remoteOfflineReady, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("Offline-Box · 1 个应用 · 离线");
+    expect(
+      formatTargetDeviceOptionLabel(remoteReady, "dev_mac", "claude-code", "library", tZh)
+    ).toBe("Linux-Box");
+    expect(
+      formatTargetDeviceOptionLabel(mobileOnline, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("iPhone");
+    expect(
+      formatTargetDeviceOptionLabel(mobileOffline, "dev_mac", "claude-code", "adapter", tZh)
+    ).toBe("Pixel · 离线");
+
+    const draftHonorsPinnedLocalEmpty = buildInitialRouteDraft(
+      [localEmpty, remoteDual, remoteReady],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_win",
+        sourceAdapterId: "claude-code",
+        targetDeviceId: "dev_mac",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftHonorsPinnedLocalEmpty.targetDeviceId).toBe("dev_mac");
+    expect(draftHonorsPinnedLocalEmpty.targetKind).toBe("adapter");
+    expect(draftHonorsPinnedLocalEmpty.targetAdapterId).toBe("");
+
+    const draftHonorsPinnedRemoteEmpty = buildInitialRouteDraft(
+      [localDual, remoteEmpty, remoteReady],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        targetDeviceId: "dev_win",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftHonorsPinnedRemoteEmpty.targetDeviceId).toBe("dev_win");
+    expect(draftHonorsPinnedRemoteEmpty.targetKind).toBe("adapter");
+    expect(draftHonorsPinnedRemoteEmpty.targetAdapterId).toBe("");
+
+    const draftPrefersReadyRemoteWhenUnpinned = buildInitialRouteDraft(
+      [localDual, remoteEmpty, remoteOfflineReady, remoteReady],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftPrefersReadyRemoteWhenUnpinned.targetDeviceId).toBe("dev_linux");
+    expect(draftPrefersReadyRemoteWhenUnpinned.targetAdapterId).toBe("codex-cli");
+    expect(draftPrefersReadyRemoteWhenUnpinned.targetKind).toBe("adapter");
+
+    const draftPrefersDesktopOverMobileFirst = buildInitialRouteDraft(
+      [localSingle, mobileOnline, remoteOfflineReady, remoteReady],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftPrefersDesktopOverMobileFirst.targetDeviceId).toBe("dev_linux");
+    expect(draftPrefersDesktopOverMobileFirst.targetAdapterId).toBe("codex-cli");
+    expect(draftPrefersDesktopOverMobileFirst.targetKind).toBe("adapter");
+
+    const draftPicksOfflineDesktopOverMobileFirst = buildInitialRouteDraft(
+      [localSingle, mobileOnline, remoteOfflineReady],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftPicksOfflineDesktopOverMobileFirst.targetDeviceId).toBe("dev_offline");
+    expect(draftPicksOfflineDesktopOverMobileFirst.targetAdapterId).toBe("codex-cli");
+    expect(draftPicksOfflineDesktopOverMobileFirst.targetKind).toBe("adapter");
+
+    const draftLocksMobileLibraryWhenNoReadyDesktop = buildInitialRouteDraft(
+      [localSingle, mobileOnline],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftLocksMobileLibraryWhenNoReadyDesktop.targetDeviceId).toBe("dev_ios");
+    expect(draftLocksMobileLibraryWhenNoReadyDesktop.targetKind).toBe("library");
+
+    const draftNeverHijacksRemoteToSameDevice = buildInitialRouteDraft(
+      [localEmpty, remoteDual],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_win",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftNeverHijacksRemoteToSameDevice.targetDeviceId).toBe("dev_mac");
+    expect(draftNeverHijacksRemoteToSameDevice.targetAdapterId).toBe("");
+    expect(draftNeverHijacksRemoteToSameDevice.targetKind).toBe("adapter");
+
+    const draftNeverHijacksLocalToSameDevice = buildInitialRouteDraft(
+      [localDual, remoteEmpty],
+      "dev_mac",
+      null,
+      {
+        sourceDeviceId: "dev_mac",
+        sourceAdapterId: "claude-code",
+        defaultTargetKind: "adapter"
+      }
+    );
+    expect(draftNeverHijacksLocalToSameDevice.targetDeviceId).toBe("dev_win");
+    expect(draftNeverHijacksLocalToSameDevice.targetAdapterId).toBe("");
+    expect(draftNeverHijacksLocalToSameDevice.targetKind).toBe("adapter");
+
+    const pausedToLibrary = applyTargetKindChange(
+      { ...draftHonorsPinnedRemoteEmpty, direction: "paused" },
+      "library",
+      "claude-code",
+      remoteEmpty
+    );
+    expect(pausedToLibrary.targetKind).toBe("library");
+    expect(pausedToLibrary.writeMode).toBe("library_only");
+    expect(pausedToLibrary.direction).toBe("paused");
   });
 });
