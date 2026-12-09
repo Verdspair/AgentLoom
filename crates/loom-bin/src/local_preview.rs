@@ -462,20 +462,43 @@ fn build_adapter_yaml_for_dir(dir: &Path) -> (String, String, String) {
     (adapter_id, display_name, yaml)
 }
 
+fn is_sensitive_dir_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_sensitive_component)
+}
+
+fn canonical_accessible_dir(path: &Path) -> Option<PathBuf> {
+    if is_sensitive_dir_path(path) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    if is_sensitive_dir_path(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
 pub fn preview_app_scope(raw_dir: &str) -> Result<AppScopePreview, String> {
     let trimmed = raw_dir.trim();
     if trimmed.is_empty() {
         return Err("directory path cannot be empty".to_string());
     }
     let dir = normalize_user_path(trimmed);
-    let meta = fs::symlink_metadata(&dir).map_err(|_| "Root is not accessible".to_string())?;
-    if !meta.is_dir() || meta.is_symlink() {
+    if is_sensitive_dir_path(&dir) {
+        return Err("The selected root is denied by a sensitive-name rule".to_string());
+    }
+    let meta = fs::metadata(&dir).map_err(|_| "Root is not accessible".to_string())?;
+    if !meta.is_dir() {
         return Err("Root is not an ordinary directory".to_string());
     }
-    if dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(is_sensitive_component)
+    if fs::canonicalize(&dir)
+        .ok()
+        .is_some_and(|c| is_sensitive_dir_path(&c))
     {
         return Err("The selected root is denied by a sensitive-name rule".to_string());
     }
@@ -577,18 +600,15 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
                 && !is_noise_directory(name)
             {
                 let path = entry.path();
-                if fs::symlink_metadata(&path)
-                    .map(|m| m.is_dir() && !m.is_symlink())
-                    .unwrap_or(false)
-                {
-                    dot_dirs.push(path);
+                if let Some(canonical) = canonical_accessible_dir(&path) {
+                    dot_dirs.push((path, canonical));
                 }
             }
         }
     }
-    dot_dirs.sort();
-    for p in dot_dirs {
-        if seen.insert(p.clone()) {
+    dot_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, canonical) in dot_dirs {
+        if seen.insert(canonical) {
             ordered.push(p);
         }
     }
@@ -618,16 +638,13 @@ fn candidate_user_app_roots_from_base(home: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let path = entry.path();
-            if fs::symlink_metadata(&path)
-                .map(|m| m.is_dir() && !m.is_symlink())
-                .unwrap_or(false)
-            {
-                tier.push(path);
+            if let Some(canonical) = canonical_accessible_dir(&path) {
+                tier.push((path, canonical));
             }
         }
-        tier.sort();
-        for p in tier {
-            if seen.insert(p.clone()) {
+        tier.sort_by(|a, b| a.0.cmp(&b.0));
+        for (p, canonical) in tier {
+            if seen.insert(canonical) {
                 ordered.push(p);
             }
         }
@@ -809,5 +826,31 @@ mod tests {
         let msg_entry = discovered.iter().find(|a| a.app_id == "msg-agent").unwrap();
         assert_eq!(Path::new(&msg_entry.data_dir), msg_app);
         assert_eq!(msg_entry.session_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_and_previews_top_level_symlinked_app_root_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_home = tmp.path().join("home");
+        let relocated = tmp.path().join("external-drive").join("tool-data");
+        let sessions = relocated.join("agent").join("sessions");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("s1.jsonl"),
+            "{\"type\":\"session\",\"id\":\"sess-link\",\"cwd\":\"/Users/alice/work/LinkedProj\",\"timestamp\":\"2026-12-08T10:00:00.000Z\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Verify symlinked root\"}}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&relocated, fake_home.join(".linked-tool")).unwrap();
+
+        let discovered = discover_local_apps_in_home(&fake_home, Duration::from_secs(2));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].app_id, "linked-tool");
+        assert_eq!(discovered[0].session_count, 1);
+
+        let preview = preview_app_scope(fake_home.join(".linked-tool").to_str().unwrap()).unwrap();
+        assert_eq!(preview.total_sessions, 1);
+        assert_eq!(preview.workspaces[0].workspace_name, "LinkedProj");
     }
 }
