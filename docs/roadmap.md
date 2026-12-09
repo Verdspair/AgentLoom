@@ -29,5 +29,6 @@
 ## 后续阶段
 
 - **真实 Agent 实战接入（需用户授权目录范围）**：只读 `loom inspect` 探测并配置日常 AI 编程工具（严格排除凭据文件与密钥表），验证跨机实战同步。
-- **实机升级/卸载验收与移动端真机**：在真实 Windows 上验收新版 PowerShell 幂等防火墙钩子 NSIS `Setup.exe` 覆盖安装与卸载清理流程，并完成 Tauri 2 Android APK / Termux `loom` 实机验证。
+- **已完成（Windows 11 官方 NSIS 热升级/热卸载实机验收）**：实机验证官方 `AgentLoom_0.1.0_x64-setup.exe` 在托盘驻留运行态下的热覆盖升级、热卸载清理（3 条防火墙规则与快捷方式归零且保留用户数据）及全新重装全流程通过。
+- **移动端真机**：完成 Tauri 2 Android APK / Termux `loom` 实机验证。
 - **Linux 桌面实机验证**：完成主流 Linux 发行版原生桌面 GUI 与 `.deb` / `.AppImage` 实机验收。
